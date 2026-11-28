@@ -36,6 +36,10 @@ extern fn kw_debug_run_ref(cpu: *kw.struct_kw_cpu, regs: *kw.struct_kw_regs) u32
 
 pub const max_args = 1024;
 
+/// Debug/test cap: stop with status 99 after this many guest instructions
+/// (0 = no cap). Set by the wasm harness through kwh_cap.
+pub var cap_insn: u64 = 0;
+
 const page: u64 = 4096;
 const pa_base: u64 = 0x8000_0000;
 
@@ -373,7 +377,13 @@ pub const Machine = struct {
 
     pub fn run(m: *Machine) u8 {
         const t0 = m.host.now_ns();
-        while (m.exit_code == null) m.service(m.step(m.opt.slice));
+        while (m.exit_code == null) {
+            if (cap_insn != 0 and m.cpu.icount >= cap_insn) {
+                m.exit_code = 99;
+                break;
+            }
+            m.service(m.step(m.opt.slice));
+        }
         const dt = @max(m.host.now_ns() - t0, 1);
         if (m.opt.stats) {
             const n = m.cpu.icount;
@@ -501,6 +511,14 @@ pub const Machine = struct {
             96 => blk: { // gettimeofday
                 const ns = m.now();
                 break :blk if (m.copyOut(a[0], std.mem.asBytes(&[2]u64{ @intCast(ns / 1_000_000_000), (ns % 1_000_000_000) / 1000 }))) 0 else neg(EFAULT);
+            },
+            100, 101 => blk: { // getresuid / getresgid: all zero
+                for (0..3) |i| {
+                    if (a[i] == 0) continue;
+                    var z: [4]u8 = .{ 0, 0, 0, 0 };
+                    _ = m.copyOut(a[i], &z);
+                }
+                break :blk 0;
             },
             102, 104, 107, 108 => 0, // get[e]uid/get[e]gid
             110 => 0, // getppid

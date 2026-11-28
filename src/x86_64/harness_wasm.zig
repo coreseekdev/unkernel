@@ -35,6 +35,10 @@ var phys: ?[]align(4096) u8 = null;
 var phys_used: usize = 0;
 const phys_size = 512 << 20;
 
+export fn kwh_cap(n: u64) void {
+    harness.cap_insn = n;
+}
+
 export fn kwh_buf(len: usize) ?[*]u8 {
     return if (len <= scratch.len) &scratch else null;
 }
