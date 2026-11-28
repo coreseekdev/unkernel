@@ -1200,12 +1200,12 @@ inline fn fromF64s(a: [2]f64) Vec {
     return .{ @bitCast(a[0]), @bitCast(a[1]) };
 }
 
-fn sseSrc(s: St, ins: *const Insn) Error!Vec {
+inline fn sseSrc(s: St, ins: *const Insn) Error!Vec {
     if (ins.mem) return common.readMem128(s, eaOf(s, ins), ins.pfx.seg);
     return s.r.xmm[ins.rm];
 }
 
-fn sseStore(s: St, ins: *const Insn, v: Vec) Error!void {
+inline fn sseStore(s: St, ins: *const Insn, v: Vec) Error!void {
     if (ins.mem) return common.writeMem128(s, eaOf(s, ins), ins.pfx.seg, v);
     s.r.xmm[ins.rm] = v;
 }

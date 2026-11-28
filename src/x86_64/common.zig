@@ -170,7 +170,7 @@ pub inline fn segBase(r: *Regs, seg: u8) u64 {
     };
 }
 
-pub fn readMem(s: St, ea: u64, sz: u8, seg: u8) Error!u64 {
+pub inline fn readMem(s: St, ea: u64, sz: u8, seg: u8) Error!u64 {
     const va = ea +% segBase(s.r, seg);
     return switch (sz) {
         1 => @as(u64, try s.m.load(u8, va)),
@@ -181,7 +181,7 @@ pub fn readMem(s: St, ea: u64, sz: u8, seg: u8) Error!u64 {
     };
 }
 
-pub fn writeMem(s: St, ea: u64, sz: u8, seg: u8, v: u64) Error!void {
+pub inline fn writeMem(s: St, ea: u64, sz: u8, seg: u8, v: u64) Error!void {
     const va = ea +% segBase(s.r, seg);
     switch (sz) {
         1 => try s.m.store(u8, va, @truncate(v)),
@@ -196,6 +196,10 @@ pub const Vec = [2]u64;
 
 pub fn readMem128(s: St, ea: u64, seg: u8) Error!Vec {
     const va = ea +% segBase(s.r, seg);
+    // 16 bytes inside one page with a read-TLB hit: one translation, two host loads.
+    if (s.m.readFast(va, 16)) |host| {
+        return .{ Cpu.hostRead(u64, host), Cpu.hostRead(u64, host + 8) };
+    }
     const lo = try s.m.load(u64, va);
     const hi = try s.m.load(u64, va + 8);
     return .{ lo, hi };
@@ -203,6 +207,12 @@ pub fn readMem128(s: St, ea: u64, seg: u8) Error!Vec {
 
 pub fn writeMem128(s: St, ea: u64, seg: u8, v: Vec) Error!void {
     const va = ea +% segBase(s.r, seg);
+    // 16 bytes inside one page with a write-TLB hit (no decoded code): one translation, two host stores.
+    if (s.m.writeFast(va, 16)) |host| {
+        Cpu.hostWrite(u64, host, v[0]);
+        Cpu.hostWrite(u64, host + 8, v[1]);
+        return;
+    }
     // Probe both halves before the first store: a fault leaves memory as it
     // was.
     try s.m.probe(va, .write);
