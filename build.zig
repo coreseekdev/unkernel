@@ -55,6 +55,9 @@ pub fn build(b: *std.Build) void {
     // only; off by default (the object then has no `unkernel` imports). The
     // tests build a JIT-enabled harness and unit-test module regardless.
     const jit = b.option(bool, "kwemu-jit", "kwemu: wasm JIT tier, needs the unkernel.kw_host_jit_* host imports (default: false)") orelse false;
+    // Experimental x86-64 wasm JIT (src/x86_64/jit.zig): compiles a decoded
+    // block prefix; off by default, wasm64 only, same host imports.
+    const x86_jit = b.option(bool, "x86-64-jit", "x86-64: experimental wasm JIT tier, needs the unkernel.kw_host_jit_* host imports (default: false)") orelse false;
     const jit_threshold = b.option(u32, "kwemu-jit-threshold", "kwemu: retired instructions in a block before it is compiled (default: 131072)") orelse 1 << 17;
     const jit_grow = b.option(u32, "kwemu-jit-grow", "kwemu: exits from a region towards a compiled block before it joins the region (default: 32768 per KiB of the region's module; 0 = never)") orelse 32768;
     // wasm atomics in the wasm64 objects, so that a kernel linked with
@@ -71,8 +74,11 @@ pub fn build(b: *std.Build) void {
     // in `zig build test`, and the first seed.
     const a64_fuzz = b.option(u32, "kwemu-a64-fuzz", "kwemu: programs in the A64 tier-vs-reference block fuzz of zig build test (default: 0 = 300)") orelse 0;
     const a64_fuzz_seed = b.option(u64, "kwemu-a64-fuzz-seed", "kwemu: first seed of the A64 block fuzz (default: 1)") orelse 1;
-    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
-    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed);
+    const kw_opts_mod = kwOptions(b, stats, jit, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed, false);
+    const kw_opts_jit_mod = if (jit) kw_opts_mod else kwOptions(b, stats, true, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed, false);
+    // The x86-64 JIT harness only differs in the x86-64 option (and never
+    // carries the A64 JIT core state).
+    const kw_opts_x86jit_mod = kwOptions(b, stats, false, jit_threshold, jit_grow, a64_ref, a64_fuzz, a64_fuzz_seed, true);
     const wasm64 = b.resolveTargetQuery(.{
         .cpu_arch = .wasm64,
         .os_tag = .freestanding,
@@ -186,6 +192,30 @@ pub fn build(b: *std.Build) void {
         harness_x86.root_module.linkLibrary(lib_x86);
         b.getInstallStep().dependOn(&b.addInstallArtifact(harness_x86, .{ .dest_dir = .{ .override = .{ .custom = "x86_64" } } }).step);
         if (!a64_primary) b.installArtifact(harness_x86);
+
+        // The same wasm64 harness with the experimental x86-64 JIT
+        // (-Dx86-64-jit): imports unkernel.kw_host_jit_* and exports its
+        // function table (test/x86-64-jit.mjs is the host).
+        if (x86_jit) {
+            const x86_jit_mod = kwemuModuleRoot(b, wasm64, lib_optimize, kw_h_x86_wasm, kw_opts_x86jit_mod, "src/libkwemu_x86_64.zig");
+            const lib_x86_jit = b.addLibrary(.{ .name = "kwemu", .linkage = .static, .root_module = x86_jit_mod });
+            b.getInstallStep().dependOn(&b.addInstallArtifact(lib_x86_jit, .{ .dest_dir = .{ .override = .{ .custom = "lib/x86_64" } } }).step);
+            const harness_x86_jit = b.addExecutable(.{
+                .name = "kwemu-harness-jit",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/x86_64/harness_wasm.zig"),
+                    .target = wasm64,
+                    .optimize = lib_optimize,
+                    .strip = lib_optimize != .Debug,
+                    .imports = &.{ .{ .name = "kw_h", .module = kw_h_x86_wasm }, .{ .name = "kwemu_options", .module = kw_opts_x86jit_mod } },
+                }),
+            });
+            harness_x86_jit.entry = .disabled;
+            harness_x86_jit.rdynamic = true;
+            harness_x86_jit.export_table = true;
+            harness_x86_jit.root_module.linkLibrary(lib_x86_jit);
+            b.getInstallStep().dependOn(&b.addInstallArtifact(harness_x86_jit, .{ .dest_dir = .{ .override = .{ .custom = "x86_64" } } }).step);
+        }
     }
 
     // A64 guests: ARMv8.0-A (the generic cpu: FP and AdvSIMD, no LSE), no
@@ -303,6 +333,20 @@ pub fn build(b: *std.Build) void {
     const x86_step = b.step("test-x86-64", "Run the x86-64 reference-interpreter unit tests (native)");
     x86_step.dependOn(&b.addRunArtifact(unit_x86).step);
 
+    // The experimental x86-64 JIT (-Dx86-64-jit): the same guests through
+    // the wasm64 JIT harness and a loop that fits the translated subset,
+    // against the same module with the JIT disabled.
+    const x86_jit_e2e = b.addSystemCommand(&.{"node"});
+    x86_jit_e2e.addFileArg(b.path("test/x86-64-jit.mjs"));
+    x86_jit_e2e.addArg(b.getInstallPath(.prefix, ""));
+    x86_jit_e2e.step.dependOn(b.getInstallStep());
+    x86_jit_e2e.has_side_effects = true;
+    const x86_jit_step = b.step("test-x86-64-jit", "Run the experimental x86-64 wasm JIT tests (-Dx86-64-jit)");
+    if (x86_jit) {
+        x86_jit_step.dependOn(&x86_jit_e2e.step);
+        x86_step.dependOn(&x86_jit_e2e.step);
+    }
+
     // x86-64 guests through the x86-64 harness; qemu-x86_64 is the oracle
     // when it is on PATH.
     const x86_e2e = b.addSystemCommand(&.{"node"});
@@ -320,13 +364,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&x86_e2e.step);
 }
 
-fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64) *std.Build.Module {
+fn kwOptions(b: *std.Build, stats: bool, jit: bool, jit_threshold: u32, jit_grow: u32, a64_ref: bool, a64_fuzz: u32, a64_fuzz_seed: u64, x86_jit: bool) *std.Build.Module {
     const o = b.addOptions();
     o.addOption(bool, "a64_ref", a64_ref);
     o.addOption(u32, "a64_fuzz", a64_fuzz);
     o.addOption(u64, "a64_fuzz_seed", a64_fuzz_seed);
     o.addOption(bool, "stats", stats);
     o.addOption(bool, "jit", jit);
+    o.addOption(bool, "x86_64_jit", x86_jit);
     o.addOption(u32, "jit_threshold", jit_threshold);
     o.addOption(u32, "jit_grow", jit_grow);
     return o.createModule();

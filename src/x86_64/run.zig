@@ -17,6 +17,7 @@ const decode = @import("decode.zig");
 const Op = decode.Op;
 const exec = @import("exec.zig");
 const xstate = @import("state.zig");
+const jit = @import("jit.zig");
 const kw_h = @import("kw_h");
 const options = @import("kwemu_options");
 
@@ -107,6 +108,8 @@ const BEntry = struct {
     n: u8 = 0,
     mask: u64 = 0,
     valid: bool = false,
+    /// `-Dx86-64-jit`: compiled module slot / countdown (jit.zig).
+    jx: jit.Meta = .{},
     ins: [block_insns]BIns = @splat(.{}),
 };
 var bcache: [block_sets * block_ways]BEntry = @splat(std.mem.zeroes(BEntry));
@@ -143,7 +146,7 @@ fn rawMatch(host: u64, raw: u64, len: u8) bool {
     return ((cur ^ raw) & mask) == 0;
 }
 
-fn blockGet(cpu: *Cpu, pc: u64, host: u64, gen: u64) ?*const BEntry {
+fn blockGet(cpu: *Cpu, pc: u64, host: u64, gen: u64) ?*BEntry {
     const set = bIndex(pc);
     for (0..block_ways) |w| {
         const e = &bcache[set + w];
@@ -191,7 +194,7 @@ fn followsInBlock(op: Op) bool {
     };
 }
 
-fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*const BEntry {
+fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
     const set = bIndex(pc);
     const e0 = &bcache[set];
     const e1 = &bcache[set + 1];
@@ -206,6 +209,7 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*const BEntry {
         break :replace w;
     };
     const e = &bcache[set + way];
+    if (e.jx.slot != 0) jit.drop(&e.jx);
     var n: usize = 0;
     var cur = pc;
     var local: decode.Insn = undefined;
@@ -234,6 +238,7 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*const BEntry {
     e.n = @intCast(n);
     e.mask = mask;
     e.valid = true;
+    if (comptime jit.enabled) e.jx = .{ .warm = jit.warmStart() };
     return e;
 }
 
@@ -261,6 +266,26 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
         var entry = blockGet(cpu, ipc, host, ea.gen);
         if (entry == null) entry = blockDecode(s, ipc, host, ea.gen);
         if (entry) |be| {
+            if (comptime jit.enabled) {
+                if (jit.maybeEnter(cpu, regs, be, left)) |r| {
+                    const kind: u8 = @truncate(r & 0xff);
+                    const retired: u64 = r >> 8;
+                    left = left -| retired;
+                    if (kind == 1) {
+                        // Handed back before an op at regs.rip: the
+                        // interpreter (or a new block) continues there.
+                        jit.handback(regs.rip);
+                        continue;
+                    }
+                    if (kind == 2) {
+                        if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, regs.rip);
+                        if (left == 0) return stopEvent(cpu, .budget, .compiled, regs.rip);
+                        continue;
+                    }
+                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, regs.rip);
+                    continue;
+                }
+            }
             var k: usize = 0;
             var brk = false;
             while (k < be.n) {
@@ -467,10 +492,15 @@ pub fn stopEvent(cpu: *Cpu, kind: core.Kind, tier: StopTier, block_pc: u64) u32 
 
 pub fn cpuInit(cpu: *Cpu) void {
     kwemu.cpuInit(cpu);
+    if (comptime jit.enabled) {
+        jit.releaseAll();
+        jit.init();
+    }
 }
 
 pub fn setIsa(cpu: *Cpu, isa: u64) u64 {
     cpu.priv.x86_64.isa = isa;
+    if (comptime jit.enabled) jit.releaseAll();
     cpu.resetCache();
     return cpu.priv.x86_64.isa;
 }
