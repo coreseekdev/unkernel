@@ -566,6 +566,8 @@ pub fn supported(ins: *const Insn) bool {
         },
         .test_ => idOk(ins),
         .inc, .dec, .neg, .not => idOk(ins),
+        .imul => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 2 or ins.form == 3),
+        .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => ins.opsz == 4 or ins.opsz == 8,
         .shl, .shr, .sar => (ins.opsz == 4 or ins.opsz == 8) and ins.form == 0,
         .cmovcc => (ins.opsz == 4 or ins.opsz == 8) and !isAh(ins.opsz, ins.pfx.rex != 0, ins.reg),
         .setcc => ins.opsz == 1 and !isAh(ins.opsz, ins.pfx.rex != 0, ins.rm),
@@ -1294,6 +1296,187 @@ fn emitNotNeg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     bump(e);
 }
 
+/// IMUL two/three-operand: dest = src * (imm), with CF/OF set when the
+/// signed product does not fit the operand size. Other flags are
+/// unchanged (exec.zig's imulTwo/imulThree set only CF|OF).
+fn emitImul(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const m = sizeMask(sz);
+    const rex = ins.pfx.rex != 0;
+    if (ins.form == 3) {
+        // imul r, r/m, imm
+        e.k64(ins.imm);
+        e.set(l_a);
+        readRm(e, ins, pc, next, sz);
+        e.set(l_b);
+    } else {
+        // imul r, r/m
+        getReg(e, ins.reg, sz, rex);
+        e.set(l_a);
+        readRm(e, ins, pc, next, sz);
+        e.set(l_b);
+    }
+    if (sz == 4) {
+        e.get(l_a);
+        signExtend(e, 32);
+        e.set(l_a);
+        e.get(l_b);
+        signExtend(e, 32);
+        e.set(l_b);
+    }
+    e.get(l_a);
+    e.get(l_b);
+    e.op(W.i64_mul);
+    e.tee(l_t1);
+    e.k64(m);
+    e.op(W.i64_and);
+    e.set(l_res);
+    // Overflow: 32-bit compares the signed product with the sign-extended
+    // result; 64-bit recovers the other factor by division (guarding 0 and
+    // MIN / -1, the only trapping cases).
+    if (sz == 4) {
+        e.get(l_t1);
+        e.get(l_res);
+        signExtend(e, 32);
+        e.op(W.i64_ne);
+    } else {
+        e.get(l_b);
+        e.op(W.i64_eqz);
+        e.open(W.@"if", W.i32_t);
+        e.k32(0);
+        e.op(W.@"else");
+        e.get(l_a);
+        e.k64(0x8000_0000_0000_0000);
+        e.op(W.i64_eq);
+        e.get(l_b);
+        e.k64(0xffff_ffff_ffff_ffff);
+        e.op(W.i64_eq);
+        e.op(W.i32_and);
+        e.open(W.@"if", W.i32_t);
+        e.k32(1);
+        e.op(W.@"else");
+        e.get(l_t1);
+        e.get(l_b);
+        e.op(W.i64_div_s);
+        e.get(l_a);
+        e.op(W.i64_ne);
+        e.close();
+        e.close();
+    }
+    e.op(W.i64_ext_u);
+    e.k64(state.CF | state.OF);
+    e.op(W.i64_mul);
+    e.set(l_t0);
+    e.get(l_flags);
+    e.k64(~(state.CF | state.OF));
+    e.op(W.i64_and);
+    e.get(l_t0);
+    e.op(W.i64_or);
+    e.set(l_flags);
+    e.get(l_res);
+    setReg(e, ins.reg, sz, rex);
+    bump(e);
+}
+
+/// BSF/BSR/TZCNT/LZCNT/POPCNT, with exec.zig's flag rules: BSF/BSR set ZF
+/// (and leave the destination unchanged on zero); TZCNT/LZCNT set CF/ZF;
+/// POPCNT sets ZF and clears CF.
+fn emitBitScan(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const rex = ins.pfx.rex != 0;
+    const width: u64 = @as(u64, sz) * 8;
+    readRm(e, ins, pc, next, sz);
+    e.set(l_val);
+    switch (ins.op) {
+        .bsf, .bsr => {
+            // ZF = (v == 0); other flags unchanged.
+            e.get(l_flags);
+            e.k64(~state.ZF);
+            e.op(W.i64_and);
+            e.get(l_val);
+            e.op(W.i64_eqz);
+            e.op(W.i64_ext_u);
+            e.k64(state.ZF);
+            e.op(W.i64_mul);
+            e.op(W.i64_or);
+            e.set(l_flags);
+            e.get(l_val);
+            e.op(W.i64_eqz);
+            e.open(W.@"if", W.void_t); // zero: destination unchanged
+            e.op(W.@"else");
+            if (ins.op == .bsf) {
+                e.get(l_val);
+                e.op(W.i64_ctz);
+            } else {
+                e.k64(63);
+                e.get(l_val);
+                e.op(W.i64_clz);
+                e.op(W.i64_sub);
+            }
+            setReg(e, ins.reg, sz, rex);
+            e.close();
+        },
+        .tzcnt, .lzcnt => {
+            // r = width on zero, else ctz / width-1-clz; CF = (v == 0),
+            // ZF = (r == 0).
+            e.get(l_val);
+            e.op(W.i64_eqz);
+            e.open(W.@"if", W.void_t);
+            e.k64(width);
+            e.set(l_res);
+            e.op(W.@"else");
+            if (ins.op == .tzcnt) {
+                e.get(l_val);
+                e.op(W.i64_ctz);
+            } else {
+                e.k64(width - 1);
+                e.get(l_val);
+                e.op(W.i64_clz);
+                e.op(W.i64_sub);
+            }
+            e.set(l_res);
+            e.close();
+            e.get(l_flags);
+            e.k64(~(state.CF | state.ZF));
+            e.op(W.i64_and);
+            e.get(l_val);
+            e.op(W.i64_eqz);
+            e.op(W.i64_ext_u);
+            e.k64(state.CF);
+            e.op(W.i64_mul);
+            e.get(l_res);
+            e.op(W.i64_eqz);
+            e.op(W.i64_ext_u);
+            e.k64(state.ZF);
+            e.op(W.i64_mul);
+            e.op(W.i64_or);
+            e.op(W.i64_or);
+            e.set(l_flags);
+            e.get(l_res);
+            setReg(e, ins.reg, sz, rex);
+        },
+        .popcnt => {
+            e.get(l_val);
+            e.op(W.i64_popcnt);
+            e.set(l_res);
+            e.get(l_flags);
+            e.k64(~(state.CF | state.ZF));
+            e.op(W.i64_and);
+            e.get(l_res);
+            e.op(W.i64_eqz);
+            e.op(W.i64_ext_u);
+            e.k64(state.ZF);
+            e.op(W.i64_mul);
+            e.op(W.i64_or);
+            e.set(l_flags);
+            e.get(l_res);
+            setReg(e, ins.reg, sz, rex);
+        },
+        else => unreachable,
+    }
+    bump(e);
+}
+
 fn emitMov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const sz = ins.opsz;
     const rex = ins.pfx.rex != 0;
@@ -1622,6 +1805,8 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
         .test_ => emitTest(e, ins, pc, next),
         .inc, .dec => emitIncDec(e, ins, pc, next),
         .neg, .not => emitNotNeg(e, ins, pc, next),
+        .imul => emitImul(e, ins, pc, next),
+        .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => emitBitScan(e, ins, pc, next),
         .shl, .shr, .sar => emitShift(e, ins, pc, next),
         .cmovcc => emitCmov(e, ins, pc, next),
         .setcc => emitSetcc(e, ins, pc, next),

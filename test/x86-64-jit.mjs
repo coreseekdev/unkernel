@@ -276,6 +276,114 @@ function callCode(n) {
   return b;
 }
 
+// IMUL two/three-operand, 32/64-bit, register and memory sources, with
+// SETO/SETC after each to fold CF/OF into the exit status.
+function imulCode() {
+  const { b, u8, u32, u64, movabs } = codeBuilder();
+  movabs(8, 0);
+  movabs(0, 0x123456789abcdefn);
+  movabs(3, 0x0fedcba987654321n);
+  movabs(9, 0x100000001n);
+  movabs(15, 200_000); // r15 = loop count
+  u8(0x48); u8(0x83); u8(0xec); u8(0x10); // sub rsp,16
+  u8(0x4c); u8(0x89); u8(0x4c); u8(0x24); u8(0xf8); // mov [rsp-8],r9
+  const loopAt = b.length;
+  const fold = () => { // add r8, rcx/rdx after setcc
+    u8(0x49); u8(0x01); u8(0xc8); // add r8,rcx
+    u8(0x49); u8(0x01); u8(0xd0); // add r8,rdx
+  };
+  // imul rax, rbx; seto cl; setc dl
+  u8(0x48); u8(0x0f); u8(0xaf); u8(0xc3); // imul rax,rbx
+  u8(0x0f); u8(0x90); u8(0xc1); // seto cl
+  u8(0x0f); u8(0x92); u8(0xc2); // setc dl
+  fold();
+  // imul rax, rbx, 7
+  u8(0x48); u8(0x6b); u8(0xc3); u8(0x07);
+  u8(0x0f); u8(0x90); u8(0xc1);
+  u8(0x0f); u8(0x92); u8(0xc2);
+  fold();
+  // imul eax, ebx
+  u8(0x0f); u8(0xaf); u8(0xc3);
+  u8(0x0f); u8(0x90); u8(0xc1);
+  u8(0x0f); u8(0x92); u8(0xc2);
+  fold();
+  // imul eax, ebx, 0x100
+  u8(0x69); u8(0xc3); u32(0x100);
+  u8(0x0f); u8(0x90); u8(0xc1);
+  u8(0x0f); u8(0x92); u8(0xc2);
+  fold();
+  // imul rax, [rsp-8]
+  u8(0x48); u8(0x0f); u8(0xaf); u8(0x44); u8(0x24); u8(0xf8);
+  u8(0x0f); u8(0x90); u8(0xc1);
+  u8(0x0f); u8(0x92); u8(0xc2);
+  fold();
+  // imul r8, rax, 3 (dest is the checksum too, then fold)
+  u8(0x4c); u8(0x6b); u8(0xc0); u8(0x03); // imul r8,rax,3
+  u8(0x0f); u8(0x90); u8(0xc1);
+  u8(0x0f); u8(0x92); u8(0xc2);
+  fold();
+  u8(0x49); u8(0x83); u8(0xef); u8(0x01); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0x00); // cmp r15,0
+  u8(0x75); const jp = b.length; u8(0);
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7); // mov rdi,r8
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// BSF/BSR/TZCNT/LZCNT/POPCNT, 32/64-bit, zero and non-zero, register and
+// memory sources, with SETZ/SETC/SETO folded into the exit status.
+function bitsCode() {
+  const { b, u8, u32, u64, movabs } = codeBuilder();
+  movabs(8, 0);
+  movabs(0, 0x0000_0000_8000_0010n);
+  movabs(9, 0xffff_ffff_ffff_ffffn);
+  movabs(15, 200_000);
+  u8(0x48); u8(0x83); u8(0xec); u8(0x10);
+  u8(0x4c); u8(0x89); u8(0x4c); u8(0x24); u8(0xf8); // [rsp-8]=r9
+  const loopAt = b.length;
+  const fold = () => {
+    u8(0x49); u8(0x01); u8(0xd8); // add r8,rbx
+    u8(0x49); u8(0x01); u8(0xc8); // add r8,rcx
+    u8(0x49); u8(0x01); u8(0xd0); // add r8,rdx
+  };
+  const setz = () => { u8(0x0f); u8(0x94); u8(0xc1); }; // setz cl
+  const setc = () => { u8(0x0f); u8(0x92); u8(0xc1); }; // setc cl
+  // bsf rbx, rax; setz
+  u8(0x48); u8(0x0f); u8(0xbc); u8(0xd8); setz(); fold();
+  // bsr rbx, rax; setz
+  u8(0x48); u8(0x0f); u8(0xbd); u8(0xd8); setz(); fold();
+  // tzcnt rbx, rax; setc; setz
+  u8(0xf3); u8(0x48); u8(0x0f); u8(0xbc); u8(0xd8); setc(); setz(); fold();
+  // lzcnt rbx, rax; setc; setz
+  u8(0xf3); u8(0x48); u8(0x0f); u8(0xbd); u8(0xd8); setc(); setz(); fold();
+  // popcnt rbx, rax; setz
+  u8(0xf3); u8(0x48); u8(0x0f); u8(0xb8); u8(0xd8); setz(); fold();
+  // memory sources
+  u8(0x48); u8(0x0f); u8(0xbc); u8(0x5c); u8(0x24); u8(0xf8); setz(); fold();
+  u8(0xf3); u8(0x48); u8(0x0f); u8(0xb8); u8(0x5c); u8(0x24); u8(0xf8); setz(); fold();
+  // zero source: bsf/bsr leave dest, tzcnt/lzcnt give 64/32, CF=1
+  u8(0x48); u8(0x31); u8(0xc0); // xor rax,rax
+  u8(0x48); u8(0x0f); u8(0xbc); u8(0xd8); setz(); fold();
+  u8(0x48); u8(0x0f); u8(0xbd); u8(0xd8); setz(); fold();
+  u8(0xf3); u8(0x48); u8(0x0f); u8(0xbc); u8(0xd8); setc(); setz(); fold();
+  u8(0xf3); u8(0x48); u8(0x0f); u8(0xbd); u8(0xd8); setc(); setz(); fold();
+  u8(0xf3); u8(0x48); u8(0x0f); u8(0xb8); u8(0xd8); setz(); fold();
+  // 32-bit forms
+  u8(0x0f); u8(0xbc); u8(0xd8); setz(); fold();
+  u8(0x0f); u8(0xbd); u8(0xd8); setz(); fold();
+  u8(0xf3); u8(0x0f); u8(0xb8); u8(0xd8); setz(); fold();
+  u8(0x49); u8(0x83); u8(0xef); u8(0x01); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0x00); // cmp r15,0
+  u8(0x75); const bp = b.length; u8(0);
+  b[bp] = (loopAt - (bp + 1)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
 async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const path = join(prefix, "x86_64", `jitloop-${name}.elf`);
   await writeFile(path, elfFromCode(code));
@@ -290,7 +398,7 @@ async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const share = jitted.stats
     ? (100 * Number(jitted.stats.compiled_insns) / Number(jitted.stats.compiled_insns + jitted.stats.interpreted_insns)).toFixed(1)
     : "?";
-  console.log(`${name}: expected=${expectedInsns.toLocaleString()} insns, status ${expectedStatus ?? "interpreter"}`);
+  console.log(`${name}: expected=${expectedInsns === null ? "interpreter" : expectedInsns.toLocaleString()} insns, status ${expectedStatus ?? "interpreter"}`);
   console.log(`  interpreter: status=${interp.status} insns=${interpInsn.toLocaleString()} ${interp.ms.toFixed(0)}ms (${(interpInsn / interp.ms / 1000).toFixed(1)} MIPS)`);
   console.log(`  jit:         status=${jitted.status} insns=${jitInsn.toLocaleString()} ${jitted.ms.toFixed(0)}ms (${(jitInsn / jitted.ms / 1000).toFixed(1)} MIPS), ${share}% compiled, ${jitted.jit.compiles} compiles`);
   if (opts.printStats && jitted.stats) {
@@ -300,8 +408,8 @@ async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const ok =
     (expectedStatus === null || interp.status === expectedStatus) &&
     jitted.status === wantStatus &&
-    interpInsn === expectedInsns &&
-    jitInsn === expectedInsns &&
+    (expectedInsns === null || interpInsn === expectedInsns) &&
+    jitInsn === interpInsn &&
     jitted.jit.compiles > 0 &&
     jitted.jit.errors.length === 0;
   if (!ok) {
@@ -317,5 +425,7 @@ await measure("jne", loopCode(N, 0x75), N & 0xff, 2 + 6 * N + 3);
 await measure("jg", loopCode(N, 0x7f), N & 0xff, 2 + 6 * N + 3);
 await measure("mix", mixCode(2_000_001), null, 7 + mixBody * 2_000_001, { printStats: true });
 await measure("call", callCode(5_000_001), 5_000_001 & 0xff, 5 + callPerIter * 5_000_001);
+await measure("imul", imulCode(), null, null, { printStats: true });
+await measure("bits", bitsCode(), null, null, { printStats: true });
 
 process.exit(failed === 0 ? 0 : 1);
