@@ -10,6 +10,7 @@
 const std = @import("std");
 const t = std.testing;
 const mach = @import("machine.zig");
+const common = @import("common.zig");
 const state = @import("state.zig");
 const Machine = mach.Machine;
 
@@ -574,6 +575,358 @@ test "x86_64: backward rep movsb after std copies an overlapping range" {
     // SYSCALL leaves the return rip in rcx, so check the copy itself.
     try t.expectEqual(@as(u64, 0x2000f), m.regs.rdi);
     try t.expectEqual(@as(u64, 0x1ffff), m.regs.rsi);
+}
+
+// ---- REP MOVS/STOS batching ------------------------------------------------------
+//
+// The fast path moves up to a page per step; the reference below is the
+// element-by-element semantics (read the element, then write it, then step
+// both index registers), which is what a faulting REP leaves as progress.
+// One machine is reused for all the cases (its CPU state is 9 MiB): every
+// case gets an empty TLB and block cache again, like a fresh machine.
+
+const RepKind = enum { movs, stos };
+
+const RepCase = struct {
+    kind: RepKind = .movs,
+    e: u8 = 1,
+    df: bool = false,
+    addr32: bool = false,
+    fs: bool = false,
+    count: u64 = 0,
+    src: u64 = 0, // data offset of the first element (highest one if df)
+    dst: u64 = 0, // data offset of the first element (highest one if df)
+    rax: u64 = 0x1122_3344_5566_7788,
+};
+
+/// Tiny x86-64 assembler for the test programs: mov of an immediate into
+/// rsi/rdi/rcx/rax (64- or 32-bit form), the direction flag, one REP string
+/// instruction, a stash of rcx (SYSCALL overwrites it) and SYSCALL.
+const Asm = struct {
+    b: [256]u8 = undefined,
+    n: usize = 0,
+
+    fn put(a: *Asm, bytes: []const u8) void {
+        @memcpy(a.b[a.n..][0..bytes.len], bytes);
+        a.n += bytes.len;
+    }
+    /// `mov r64, imm64` (rex != 0) or `mov r32, imm32` (rex == 0).
+    fn movImm(a: *Asm, rex: u8, op: u8, v: u64) void {
+        if (rex != 0) {
+            a.put(&.{ rex, op });
+            var imm: [8]u8 = undefined;
+            std.mem.writeInt(u64, &imm, v, .little);
+            a.put(&imm);
+        } else {
+            a.put(&.{op});
+            var imm: [4]u8 = undefined;
+            std.mem.writeInt(u32, &imm, @truncate(v), .little);
+            a.put(&imm);
+        }
+    }
+};
+
+const rep_data_base: u64 = 0x20000;
+const rep_code_base: u64 = 0x1000;
+const rep_data_pages: usize = 8;
+const rep_data_len: usize = rep_data_pages * 4096;
+
+const RepFixture = struct {
+    m: Machine,
+    pristine: [rep_data_len]u8,
+
+    fn init() !RepFixture {
+        var m = try Machine.init(t.allocator);
+        m.mapData(rep_data_base, rep_data_pages);
+        const pa = m.frame();
+        m.map(rep_code_base, pa, 2 | 8 | 16 | 64); // R X U A D
+        var fx: RepFixture = .{ .m = m, .pristine = undefined };
+        for (&fx.pristine, 0..) |*x, i| x.* = @truncate(i *% 37 +% 11);
+        return fx;
+    }
+    fn deinit(fx: *RepFixture) void {
+        fx.m.deinit();
+    }
+};
+
+/// The architectural, element-at-a-time reference over `buf`.
+fn repRef(buf: []u8, c: RepCase) void {
+    const e: u64 = c.e;
+    // With an address-size override the test loads rax with `mov eax, imm32`,
+    // which zero-extends.
+    const loaded = if (c.addr32) c.rax & 0xffff_ffff else c.rax;
+    var val: [8]u8 = undefined;
+    std.mem.writeInt(u64, &val, loaded, .little);
+    var i: u64 = 0;
+    while (i < c.count) : (i += 1) {
+        const dp: usize = @intCast(if (c.df) c.dst - i * e else c.dst + i * e);
+        switch (c.kind) {
+            .movs => {
+                const sp: usize = @intCast(if (c.df) c.src - i * e else c.src + i * e);
+                var tmp: [8]u8 = undefined;
+                @memcpy(tmp[0..c.e], buf[sp..][0..c.e]);
+                @memcpy(buf[dp..][0..c.e], tmp[0..c.e]);
+            },
+            .stos => for (0..c.e) |k| {
+                buf[dp + k] = val[k];
+            },
+        }
+    }
+}
+
+fn runRepCase(fx: *RepFixture, c: RepCase) !void {
+    const e: u64 = c.e;
+    const si0: u64 = if (c.kind == .movs) (if (c.fs) c.src else rep_data_base + c.src) else 0;
+    const di0: u64 = rep_data_base + c.dst;
+
+    var a = Asm{};
+    const reg64 = !c.addr32;
+    switch (c.kind) {
+        .movs => {
+            a.movImm(if (reg64) 0x48 else 0, 0xbe, si0); // mov (r|e)si
+            a.movImm(if (reg64) 0x48 else 0, 0xbf, di0); // mov (r|e)di
+            a.movImm(if (reg64) 0x48 else 0, 0xb9, c.count); // mov (r|e)cx
+        },
+        .stos => {
+            a.movImm(if (reg64) 0x48 else 0, 0xbf, di0);
+            a.movImm(if (reg64) 0x48 else 0, 0xb9, c.count);
+            a.movImm(if (reg64) 0x48 else 0, 0xb8, c.rax);
+        },
+    }
+    a.put(&.{if (c.df) 0xfd else 0xfc}); // std / cld
+    if (c.e == 2) a.put(&.{0x66});
+    if (c.addr32) a.put(&.{0x67});
+    if (c.fs) a.put(&.{0x64}); // fs:
+    a.put(&.{0xf3}); // rep
+    if (c.e == 8) a.put(&.{0x48}); // REX.W last, right before the opcode
+    a.put(&.{switch (c.kind) {
+        .movs => if (c.e == 1) 0xa4 else 0xa5,
+        .stos => if (c.e == 1) 0xaa else 0xab,
+    }});
+    a.put(&.{ 0x48, 0x89, 0xca }); // mov rdx, rcx (SYSCALL overwrites rcx)
+    a.put(&syscall);
+
+    const m = &fx.m;
+    m.cpu.resetCache();
+    m.cpu.flushAll();
+    m.cpu.priv.smc = 0;
+    m.regs.rsi = 0;
+    m.regs.rdi = 0;
+    m.regs.rcx = 0;
+    m.regs.rdx = 0;
+    m.regs.rax = 0;
+    m.regs.eflags = 0x202;
+    m.regs.fs_base = if (c.fs) rep_data_base else 0;
+    m.regs.rip = rep_code_base;
+    @memcpy(m.at(rep_code_base)[0..a.n], a.b[0..a.n]);
+    for (0..rep_data_pages) |p| {
+        @memcpy(m.at(rep_data_base + p * 4096)[0..4096], fx.pristine[p * 4096 ..][0..4096]);
+    }
+
+    try t.expectEqual(EV_SYSCALL, m.run(200));
+
+    var want = fx.pristine;
+    repRef(&want, c);
+
+    var bad: usize = 0;
+    for (0..rep_data_pages) |p| {
+        const got = m.at(rep_data_base + p * 4096)[0..4096];
+        for (got, 0..) |g, k| {
+            const x = want[p * 4096 + k];
+            if (g != x) {
+                bad += 1;
+                if (bad <= 4) std.debug.print(
+                    "rep case mismatch kind={s} e={d} df={} fs={} addr32={} count={d} src={d} dst={d} off=0x{x}: got 0x{x} want 0x{x}\n",
+                    .{ @tagName(c.kind), c.e, c.df, c.fs, c.addr32, c.count, c.src, c.dst, p * 4096 + k, g, x },
+                );
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 0), bad);
+
+    const width: u8 = if (c.addr32) 4 else 8;
+    const wm = common.mask(width);
+    const total = c.count * e;
+    const d = if (c.df) 0 -% total else total;
+    if (c.kind == .movs) {
+        try t.expectEqual((si0 +% d) & wm, m.regs.rsi);
+        try t.expectEqual((di0 +% d) & wm, m.regs.rdi);
+    } else {
+        try t.expectEqual((di0 +% d) & wm, m.regs.rdi);
+    }
+    try t.expectEqual(@as(u64, 0), m.regs.rdx & wm);
+}
+
+test "x86_64: rep movs/stos batch every size, direction and page edge" {
+    var fx = try RepFixture.init();
+    defer fx.deinit();
+    const places = [_][2]u64{
+        .{ 0, 16384 }, // disjoint, page-aligned
+        .{ 16384, 0 }, // disjoint the other way
+        .{ 4096, 4096 }, // same address
+        .{ 4096, 4097 }, // dst ahead by one byte
+        .{ 4097, 4096 }, // dst behind by one byte
+        .{ 4096, 4104 }, // one element ahead
+        .{ 8152, 16384 }, // source crosses its page end in a step
+        .{ 16384, 8184 },
+    };
+    const counts = [_]u64{ 0, 1, 2, 3, 7, 8, 9, 17, 33, 40 };
+    for ([_]u8{ 1, 2, 4, 8 }) |e| {
+        for ([_]bool{ false, true }) |df| {
+            for ([_]bool{ false, true }) |addr32| {
+                for (places) |pl| {
+                    for (counts) |count| {
+                        const total = count * e;
+                        const start: u64 = if (df and count > 0) total - e else 0;
+                        if (pl[0] + total > rep_data_len or pl[1] + total > rep_data_len) continue;
+                        for ([_]RepKind{ .movs, .stos }) |kind| {
+                            try runRepCase(&fx, .{
+                                .kind = kind,
+                                .e = e,
+                                .df = df,
+                                .addr32 = addr32,
+                                .count = count,
+                                .src = pl[0] + start,
+                                .dst = pl[1] + start,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "x86_64: rep movs with an fs source segment batch" {
+    var fx = try RepFixture.init();
+    defer fx.deinit();
+    for ([_]u8{ 1, 2, 4, 8 }) |e| {
+        for ([_]bool{ false, true }) |df| {
+            for ([_]bool{ false, true }) |addr32| {
+                for ([_]u64{ 1, 7, 40, 600 }) |count| {
+                    const total = count * e;
+                    const start: u64 = if (df) total - e else 0;
+                    for ([_][2]u64{ .{ 0, 16384 }, .{ 4096, 4100 }, .{ 8152, 16384 } }) |pl| {
+                        if (pl[0] + total > rep_data_len or pl[1] + total > rep_data_len) continue;
+                        try runRepCase(&fx, .{
+                            .e = e,
+                            .df = df,
+                            .addr32 = addr32,
+                            .fs = true,
+                            .count = count,
+                            .src = pl[0] + start,
+                            .dst = pl[1] + start,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "x86_64: rep movs/stos batch whole pages across several pages" {
+    var fx = try RepFixture.init();
+    defer fx.deinit();
+    const cases = [_]RepCase{
+        .{ .kind = .movs, .e = 1, .count = 12000, .src = 0, .dst = 16384 },
+        .{ .kind = .movs, .e = 1, .fs = true, .count = 12000, .src = 3, .dst = 16390 },
+        .{ .kind = .movs, .e = 2, .count = 6000, .src = 1, .dst = 16385 },
+        .{ .kind = .movs, .e = 4, .count = 3000, .src = 2, .dst = 16386 },
+        .{ .kind = .movs, .e = 8, .count = 1500, .src = 4, .dst = 16388 },
+        .{ .kind = .movs, .e = 8, .addr32 = true, .count = 1500, .src = 4, .dst = 16388 },
+        .{ .kind = .stos, .e = 1, .count = 12000, .dst = 16384 },
+        .{ .kind = .stos, .e = 8, .count = 1500, .dst = 16388 },
+        .{ .kind = .movs, .e = 1, .df = true, .count = 12000, .src = 12287, .dst = 24575 },
+        .{ .kind = .movs, .e = 8, .df = true, .count = 1500, .src = 12287, .dst = 24575 },
+        .{ .kind = .movs, .e = 8, .df = true, .addr32 = true, .count = 1500, .src = 12287, .dst = 24575 },
+        .{ .kind = .stos, .e = 1, .df = true, .count = 12000, .dst = 24575 },
+        .{ .kind = .stos, .e = 8, .df = true, .count = 1500, .dst = 24575 },
+        // Overlapping memmove-style copies, one page of elements.
+        .{ .kind = .movs, .e = 1, .df = true, .count = 8000, .src = 12287, .dst = 20479 },
+        .{ .kind = .movs, .e = 8, .df = true, .count = 1000, .src = 12287, .dst = 20479 },
+        .{ .kind = .movs, .e = 8, .count = 1000, .src = 16384, .dst = 20000 },
+        .{ .kind = .movs, .e = 4, .df = true, .count = 2000, .src = 8191, .dst = 16383 },
+    };
+    for (cases) |c| try runRepCase(&fx, c);
+}
+
+test "x86_64: rep movs keeps elementary progress on a destination fault" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 3); // 0x20000..0x22fff
+    for (0..0x3000) |i| m.at(0x20000 + i)[0] = @truncate(i *% 7 +% 3);
+    // dst = last 16 bytes of the mapped area: two qwords fit, the third
+    // would be in the unmapped page.
+    m.regs.rsi = 0x20000;
+    m.regs.rdi = 0x22ff0;
+    m.regs.rcx = 8;
+    m.code(0x1000, &([_]u8{
+        0xf3, 0x48, 0xa5, // rep movsq
+    } ++ syscall));
+    try t.expectEqual(EV_FAULT, m.run(200));
+    try t.expectEqual(@as(u64, 0x20010), m.regs.rsi);
+    try t.expectEqual(@as(u64, 0x23000), m.regs.rdi);
+    try t.expectEqual(@as(u64, 6), m.regs.rcx);
+    for (0..16) |i| try t.expectEqual(@as(u8, @truncate(i *% 7 +% 3)), m.at(0x22ff0)[i]);
+}
+
+test "x86_64: rep movs keeps elementary progress on a source fault" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 3);
+    m.mapData(0x24000, 1); // destination, separate from the source's pages
+    for (0..0x3000) |i| m.at(0x20000 + i)[0] = @truncate(i *% 11 +% 5);
+    m.regs.rsi = 0x22ff0; // two qwords fit, the third read is unmapped
+    m.regs.rdi = 0x24000;
+    m.regs.rcx = 8;
+    m.code(0x1000, &([_]u8{
+        0xf3, 0x48, 0xa5, // rep movsq
+    } ++ syscall));
+    try t.expectEqual(EV_FAULT, m.run(200));
+    try t.expectEqual(@as(u64, 0x23000), m.regs.rsi);
+    try t.expectEqual(@as(u64, 0x24010), m.regs.rdi);
+    try t.expectEqual(@as(u64, 6), m.regs.rcx);
+    for (0..16) |i| try t.expectEqual(@as(u8, @truncate((0x2ff0 + i) *% 11 +% 5)), m.at(0x24000)[i]);
+    try t.expectEqual(@as(u8, 0), m.at(0x24010)[0]); // the faulting element wrote nothing
+}
+
+test "x86_64: rep stos into the running code page ends the block" {
+    // The first pass runs a mov eax, imm32 at 0x1060; the modifier code then
+    // overwrites it with mov eax, 42 through REP STOSQ and jumps back. The
+    // store hits chunks of the page the block was decoded from, so the block
+    // must end and the second pass must see the new bytes.
+    const pattern: u64 = 0x9090_9000_0000_2ab8; // b8 2a 00 00 00 90 90 90
+    var a = Asm{};
+    a.movImm(0, 0xbb, 0); // mov ebx, 0
+    a.put(&.{0xe9}); // jmp 0x1060
+    var rel: [4]u8 = undefined;
+    std.mem.writeInt(u32, &rel, @bitCast(@as(i32, 0x1060) - @as(i32, @intCast(0x1000 + a.n + 4))), .little);
+    a.put(&rel);
+    while (a.n < 0x60) a.put(&.{0x90});
+    a.put(&.{ 0xb8, 0x11, 0x11, 0x11, 0x11 }); // 0x1060: mov eax, 0x11111111
+    a.put(&.{ 0x90, 0x90, 0x90 });
+    a.put(&.{ 0x85, 0xdb }); // test ebx, ebx
+    a.put(&.{ 0x74, 0x04 }); // jz 0x1070
+    a.put(&.{ 0x0f, 0x05 }); // syscall
+    a.put(&.{ 0x90, 0x90 }); // 0x106e, 0x106f
+    a.movImm(0x48, 0xbf, 0x1060); // mov rdi, 0x1060
+    a.movImm(0x48, 0xb8, pattern); // mov rax, pattern
+    a.movImm(0x48, 0xb9, 1); // mov rcx, 1
+    a.put(&.{ 0x48, 0xf3, 0xab }); // rep stosq
+    a.put(&.{ 0xff, 0xc3 }); // inc ebx
+    a.put(&.{0xe9}); // jmp 0x1060 (backwards)
+    std.mem.writeInt(u32, &rel, @bitCast(@as(i32, 0x1060) - @as(i32, @intCast(0x1000 + a.n + 4))), .little);
+    a.put(&rel);
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    // A read-write-execute page, so the REP store can hit its own code.
+    const pa = m.frame();
+    @memcpy(m.bytes(pa)[0..a.n], a.b[0..a.n]);
+    m.map(0x1000, pa, 2 | 4 | 8 | 16 | 64 | 128); // R W X U A D
+    m.regs.rip = 0x1000;
+    try t.expectEqual(EV_SYSCALL, m.run(200));
+    try t.expectEqual(@as(u64, 42), m.regs.rax);
 }
 
 test "x86_64: SSE scalar float, conversion and MXCSR" {

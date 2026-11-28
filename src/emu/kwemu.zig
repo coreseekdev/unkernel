@@ -404,15 +404,26 @@ pub const Cpu = extern struct {
     /// Host address of `va` if the read TLB maps all `len` bytes from it
     /// within one page (else null: take the per-access path).
     pub inline fn readFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
+        return self.readFastLen(va, len);
+    }
+    /// `readFast` with a runtime length (string instructions pick a chunk
+    /// that fits both pages). The check is the same: the read TLB entry for
+    /// `va`'s page must also map `va + len - 1`, so the whole span is one
+    /// mapped page and no access below can fault.
+    pub inline fn readFastLen(self: *Cpu, va: u64, len: u64) ?u64 {
         const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
-        return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
+        return if (len != 0 and e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
     }
     /// Host address of `va` if the write TLB maps all `len` bytes from it
     /// within one page and the page holds no decoded code (else null: take
     /// the per-access path, which tracks stores into code).
     pub inline fn writeFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
+        return self.writeFastLen(va, len);
+    }
+    /// `writeFast` with a runtime length (see `readFastLen`).
+    pub inline fn writeFastLen(self: *Cpu, va: u64, len: u64) ?u64 {
         const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
-        return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
+        return if (len != 0 and e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
     }
     pub inline fn hostRead(comptime T: type, addr: u64) T {
         return hostLoad(T, addr);
