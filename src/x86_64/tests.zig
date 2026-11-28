@@ -100,6 +100,32 @@ test "x86_64: ALU flags (add/sub/cmp, CF, OF, ZF, SF, PF, AF)" {
     try t.expect(flags(&n) & state.OF == 0);
 }
 
+test "x86_64: add CF is the carry out of the operand width" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x1000, &([_]u8{
+        0xb0, 0xff, // mov al, 0xff
+        0x04, 0x01, // add al, 1
+    } ++ syscall));
+    try t.expectEqual(EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 0), m.regs.rax & 0xff);
+    try t.expect(flags(&m) & state.CF != 0);
+    try t.expect(flags(&m) & state.ZF != 0);
+    try t.expect(flags(&m) & state.OF == 0);
+
+    var n = try Machine.init(t.allocator);
+    defer n.deinit();
+    n.code(0x1000, &([_]u8{
+        0xb8, 0xff, 0xff, 0xff, 0xff, // mov eax, 0xffffffff
+        0x83, 0xc0, 0x02, // add eax, 2
+    } ++ syscall));
+    try t.expectEqual(EV_SYSCALL, n.run(100));
+    try t.expectEqual(@as(u64, 1), n.regs.rax);
+    try t.expect(flags(&n) & state.CF != 0);
+    try t.expect(flags(&n) & state.ZF == 0);
+    try t.expect(flags(&n) & state.OF == 0);
+}
+
 test "x86_64: adc and sbb consume carry" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();

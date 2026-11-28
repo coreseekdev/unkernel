@@ -251,7 +251,9 @@ pub inline fn flagsAdd(r: *Regs, sz: u8, a0: u64, b0: u64, carry: u1) void {
     const s1 = @addWithOverflow(a, b);
     const s2 = @addWithOverflow(s1[0], @as(u64, carry));
     const res: u64 = s2[0] & m;
-    const cf = s1[1] != 0 or s2[1] != 0;
+    // Carry out of the operand width, not out of u64: 0xff + 1 in a byte
+    // sets CF even though the u64 sum does not overflow.
+    const cf = s1[1] != 0 or s2[1] != 0 or (s2[0] & ~m) != 0;
     const of = ((a ^ res) & (b ^ res) & signbit(sz)) != 0;
     const af = ((a ^ b ^ res) & 0x10) != 0;
     r.eflags = (r.eflags & ~(state.CF | state.OF | state.AF | state.SF | state.ZF | state.PF)) |
