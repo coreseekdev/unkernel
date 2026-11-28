@@ -77,6 +77,12 @@ pub const Priv = extern struct {
     stop_block: u64 = 0,
 };
 
+/// Epoch of the decoded-block cache in src/x86_64/run.zig. That cache is a
+/// module global (not in kw_cpu), so `kwemu.resetCache` bumps this instead
+/// of clearing it: an entry is trusted only under the epoch it was decoded
+/// in, and a new CPU or a restored snapshot retires every entry at once.
+pub var bcache_epoch: u64 = 0;
+
 /// RFLAGS bits this CPU models.
 pub const CF: u64 = 1 << 0;
 pub const PF: u64 = 1 << 2;

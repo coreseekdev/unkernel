@@ -24,7 +24,7 @@ const Error = common.Error;
 const Exit = common.Exit;
 const Regs = common.Regs;
 
-pub fn one(s: St, ins: *const Insn) Error!Exit {
+pub inline fn one(s: St, ins: *const Insn) Error!Exit {
     return switch (ins.op) {
         .invalid => common.ill(s, ins.raw),
         .nop, .endbr, .pause, .mfence, .lfence, .sfence => .next,

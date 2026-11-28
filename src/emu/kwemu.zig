@@ -39,8 +39,15 @@ const page_mask: u64 = page_size - 1;
 const tlb_bits = 8;
 const tlb_n = 1 << tlb_bits;
 /// Data TLB entries (read and write each). The JIT derives its index mask
-/// from the array length.
-const dtlb_bits = 10;
+/// from the array length. The x86-64 guest has no JIT state in kw_cpu, so
+/// it has the room for 4096 entries (64 KiB per TLB): 7-Zip's LZMA match
+/// finder reads a 57 MB window at random, and against 1024 direct-mapped
+/// entries page walks fall from 7.98M to 2.44M (wall time on the native
+/// harness is within noise: a walk is rare next to the interpreter's
+/// per-instruction cost). A64 keeps 1024: its JIT leaves only ~11 KiB of
+/// the 9 MiB spare.
+const is_x86_64 = @hasDecl(c, "KW_USER_ISA_X86_64");
+const dtlb_bits = if (is_x86_64) 12 else 10;
 const dtlb_n = 1 << dtlb_bits;
 const invalid_tag = std.math.maxInt(u64);
 /// Write-TLB tag flag: the page holds decoded code, so stores must take the
@@ -49,6 +56,9 @@ const code_flag: u64 = 1 << 63;
 
 /// Data TLB entry: host address = va +% add.
 const Tlb = extern struct { tag: u64, add: u64 };
+/// An exec-TLB hit for the x86-64 decoded tier: the host address of the
+/// code and the generation of the mapping (`execHostGen`).
+pub const ExecAddr = struct { host: u64, gen: u64 };
 /// Exec TLB entry. `gen` is unique per fill (0 = invalid); a block is only
 /// trusted on the fast path while the exec entry for its page still has
 /// the generation the block was validated under. The exec TLB is 2-way set
@@ -499,6 +509,18 @@ pub const Cpu = extern struct {
         return (try self.translate(va, .exec)) + (va & page_mask);
     }
 
+    /// Host address and generation of `va` for an exec fetch, in one
+    /// exec-TLB lookup (runDecoded trusts a decoded block while the
+    /// generation of its page's mapping is unchanged).
+    pub inline fn execHostGen(self: *Cpu, va: u64) core.Error!ExecAddr {
+        const vpn = va >> page_shift;
+        const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+        if (x[0].tag == vpn) return .{ .host = va +% x[0].add, .gen = x[0].gen };
+        if (x[1].tag == vpn) return .{ .host = va +% x[1].add, .gen = x[1].gen };
+        const host = (try self.translate(va, .exec)) + (va & page_mask);
+        return .{ .host = host, .gen = self.execGen(va) };
+    }
+
     /// Generation of pc's exec-TLB entry (0 if it has none).
     inline fn execGen(self: *Cpu, pc: u64) u64 {
         const vpn = pc >> page_shift;
@@ -616,6 +638,9 @@ pub const Cpu = extern struct {
     /// kw_set_isa, kw_host_reset, tests).
     pub fn resetCache(self: *Cpu) void {
         count(self, "resets", 1);
+        // The x86-64 decoded-block cache lives outside kw_cpu (run.zig);
+        // retire its entries along with the block table.
+        if (is_x86_64) x86_state.bcache_epoch +%= 1;
         if (stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
         if (jc.enabled) jc.releaseAll(self);
         // Volatile stores: no memset import in the wasm object.

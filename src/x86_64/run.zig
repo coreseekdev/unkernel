@@ -16,6 +16,7 @@ const c = @import("common.zig");
 const decode = @import("decode.zig");
 const Op = decode.Op;
 const exec = @import("exec.zig");
+const xstate = @import("state.zig");
 const kw_h = @import("kw_h");
 const options = @import("kwemu_options");
 
@@ -66,22 +67,28 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
 //
 // A decoded basic-block cache. A block is up to 24 instructions in one page,
 // decoded into stateless `Insn`s (the decoder no longer computes an absolute
-// effective address; `eaOf` reads base/index at execution). A hit validates
-// the raw bytes at the host address and runs the cached `Insn`s without
-// decoding; a self-modifying store or a remapped page changes the raw bytes
-// or the host tag and forces a re-decode. Conditional branches do not end a
+// effective address; `eaOf` reads base/index at execution). A hit is trusted
+// while the exec-TLB generation of the block's page is the one it was
+// decoded under, and only a changed generation (a store into decoded code, a
+// flush, a remap) makes it compare the raw bytes at the host address; then a
+// changed block is decoded again. Conditional branches do not end a
 // block: a taken branch to another instruction of the block re-enters it in
 // place, so a loop runs in one cached block instead of a lookup and a
 // validation per iteration. Only calls, returns and indirect/unconditional
 // jumps leave it (an unconditional jump may still loop back in).
 //
 // This is the decoded-op tier (HANDOFF phase 4), not the wasm JIT. The cache
-// is global and its entries are immutable after decode; the checks make it
-// safe across CPUs and address spaces. SMP builds fall back to the reference
-// loop until the cache is made per-CPU.
+// is a module global, 2-way with 1024 sets; it is safe across CPUs and
+// address spaces because a hit needs the same pc, host address, exec
+// generation and cache epoch (`kwemu.resetCache` bumps the epoch). SMP builds
+// fall back to the reference loop until the cache is made per-CPU.
 
 const block_insns = 24;
-const block_sets = 256;
+/// Sets and ways of the decoded-block cache (4 MiB of BEntry: it is a
+/// module global; zeroed entries are unused). Two ways keep two hot blocks
+/// whose pcs share a set from evicting each other.
+const block_sets = 1024;
+const block_ways = 2;
 const BIns = struct {
     /// Offset of the instruction from the block's first byte.
     off: u16 = 0,
@@ -92,39 +99,75 @@ const BIns = struct {
 const BEntry = struct {
     pc: u64 = 0,
     host: u64 = 0,
+    /// Exec-TLB generation of `pc`'s page when this entry was decoded or
+    /// last revalidated (never 0 for a valid entry), and the cache epoch
+    /// (`x86_64.state.bcache_epoch`): a hit needs both unchanged.
+    tgen: u64 = 0,
+    epoch: u64 = 0,
     n: u8 = 0,
     mask: u64 = 0,
     valid: bool = false,
     ins: [block_insns]BIns = @splat(.{}),
 };
-var bcache: [block_sets]BEntry = @splat(.{});
+var bcache: [block_sets * block_ways]BEntry = @splat(std.mem.zeroes(BEntry));
+/// Per set: the way a new block replaces (bumped on every replacement).
+var bvictim: [block_sets]u1 = @splat(0);
 
+/// Index of way 0 of pc's set (way 1 follows it).
 inline fn bIndex(pc: u64) usize {
-    return @intCast(((pc >> 1) ^ (pc >> 13)) & (block_sets - 1));
+    return @intCast((((pc >> 1) ^ (pc >> 13)) & (block_sets - 1)) * block_ways);
 }
 
 fn rawMatch(host: u64, raw: u64, len: u8) bool {
     const mask: u64 = if (len == 8) 0xffff_ffff_ffff_ffff else (@as(u64, 1) << @intCast(len * 8)) - 1;
+    // An 8-byte read would leave the page in its last bytes (a block may end
+    // there: decode only refuses an instruction that itself crosses the
+    // page). Read exactly len bytes then, so those blocks are cached too
+    // instead of falling back to the one-instruction path on every entry.
+    if ((host & 4095) + 8 > 4096) {
+        var cur: u64 = 0;
+        var i: u8 = 0;
+        while (i < len) : (i += 1) {
+            const sh: u6 = @intCast(i * 8);
+            cur |= @as(u64, Cpu.hostRead(u8, host + i)) << sh;
+        }
+        return ((cur ^ raw) & mask) == 0;
+    }
     const cur: u64 = switch (len) {
         1 => Cpu.hostRead(u8, host),
         2 => Cpu.hostRead(u16, host),
         3 => Cpu.hostRead(u16, host) | (@as(u64, Cpu.hostRead(u8, host + 2)) << 16),
         4 => Cpu.hostRead(u32, host),
-        else => Cpu.hostRead(u64, host), // len 5..8; decode stopped if the page lacks 8
+        else => Cpu.hostRead(u64, host), // len 5..8, inside the page
     };
     return ((cur ^ raw) & mask) == 0;
 }
 
-fn blockGet(cpu: *Cpu, pc: u64, host: u64) ?*const BEntry {
-    const e = &bcache[bIndex(pc)];
-    if (!e.valid or e.pc != pc or e.host != host or e.n == 0) return null;
-    var off: u64 = 0;
-    for (e.ins[0..@as(usize, e.n)]) |*bi| {
-        if (!rawMatch(host + off, bi.raw, bi.len)) return null;
-        off += bi.len;
+fn blockGet(cpu: *Cpu, pc: u64, host: u64, gen: u64) ?*const BEntry {
+    const set = bIndex(pc);
+    for (0..block_ways) |w| {
+        const e = &bcache[set + w];
+        if (!e.valid or e.pc != pc or e.host != host or e.n == 0 or e.epoch != xstate.bcache_epoch) continue;
+        // Trusted while the exec mapping of the block's page is the one it
+        // was decoded under: any store into decoded code retires the
+        // generation (kwemu's `codeStore`), and so does a flush or remap.
+        // Only then is the raw instruction bytes check needed (as the A64
+        // tier's revalidation).
+        if (e.tgen == gen) return e;
+        var off: u64 = 0;
+        for (e.ins[0..@as(usize, e.n)]) |*bi| {
+            if (!rawMatch(host + off, bi.raw, bi.len)) {
+                e.valid = false;
+                break;
+            }
+            off += bi.len;
+        } else {
+            e.tgen = gen;
+            cpu.markCode(host & ~@as(u64, 4095), e.mask);
+            return e;
+        }
     }
-    cpu.markCode(host & ~@as(u64, 4095), e.mask);
-    return e;
+    return null;
 }
 
 /// A conditional branch does not end a block: both its fallthrough (the
@@ -148,8 +191,21 @@ fn followsInBlock(op: Op) bool {
     };
 }
 
-fn blockDecode(s: c.St, pc: u64, host: u64) ?*const BEntry {
-    const e = &bcache[bIndex(pc)];
+fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*const BEntry {
+    const set = bIndex(pc);
+    const e0 = &bcache[set];
+    const e1 = &bcache[set + 1];
+    const way: usize = if (!e0.valid or e0.epoch != xstate.bcache_epoch or e0.pc == pc)
+        0
+    else if (!e1.valid or e1.epoch != xstate.bcache_epoch or e1.pc == pc)
+        1
+    else replace: {
+        const v = &bvictim[set / block_ways];
+        const w = v.*;
+        v.* ^= 1;
+        break :replace w;
+    };
+    const e = &bcache[set + way];
     var n: usize = 0;
     var cur = pc;
     var local: decode.Insn = undefined;
@@ -159,7 +215,6 @@ fn blockDecode(s: c.St, pc: u64, host: u64) ?*const BEntry {
         decode.one(s, &local) catch break;
         if (local.len == 0 or local.len > 8) break;
         if (off + local.len > 4096) break;
-        if (local.len >= 5 and off + 8 > 4096) break;
         e.ins[n] = .{ .off = @intCast(cur - pc), .len = local.len, .raw = local.raw, .ins = local };
         n += 1;
         cur +%= local.len;
@@ -174,6 +229,8 @@ fn blockDecode(s: c.St, pc: u64, host: u64) ?*const BEntry {
     s.m.markCode(host & ~@as(u64, 4095), mask);
     e.pc = pc;
     e.host = host;
+    e.tgen = gen;
+    e.epoch = xstate.bcache_epoch;
     e.n = @intCast(n);
     e.mask = mask;
     e.valid = true;
@@ -196,12 +253,13 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
     while (true) {
         if (left == 0) return stopEvent(cpu, .budget, .decoded, regs.rip);
         const ipc = regs.rip;
-        const host = cpu.execHost(ipc) catch {
+        const ea = cpu.execHostGen(ipc) catch {
             cpu.priv.smc = 0;
             return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
         };
-        var entry = blockGet(cpu, ipc, host);
-        if (entry == null) entry = blockDecode(s, ipc, host);
+        const host = ea.host;
+        var entry = blockGet(cpu, ipc, host, ea.gen);
+        if (entry == null) entry = blockDecode(s, ipc, host, ea.gen);
         if (entry) |be| {
             var k: usize = 0;
             var brk = false;

@@ -52,9 +52,11 @@ block is shaped is the ISA's (a64/tier.md).
   vpn` and `add = host - va`, and the tag is compared against the vpn of
   the access's last byte, so page-straddling accesses take the slow path
   for free (still about 15 wasm instructions per access). Read and write
-  TLBs are direct-mapped, 1024 entries each (32 KiB). Against 256 (riscv64
-  guest, 2026-11-15): apk, sort, gzip and an ash loop 1.5-3% faster; 4096
-  gained nothing (Rejected designs).
+  TLBs are direct-mapped, 1024 entries each (32 KiB) in an A64 build and
+  4096 (64 KiB) in an x86-64 one, which has no JIT state in kw_cpu and the
+  room (see Sizes). Against 256 (riscv64 guest, 2026-11-15): apk, sort,
+  gzip and an ash loop 1.5-3% faster; 4096 gained nothing there (Rejected
+  designs).
 - **Ops.** The op arena is an array of 16-byte slots (`kwemu.Slot`) the
   ISA views as its own op type (`Cpu.opArena`). One guest instruction is
   one op, so an op index is a count of retired instructions; what the ISA
@@ -491,7 +493,8 @@ JIT: no errors, and each CPU still collects what it frees.
 of `KW_CPU_SIZE` spare, 3,312 in a `-Dkwemu-stats` build (`jc.State` is
 117,376 bytes, of them the 32 KiB emit buffer and `members` and
 `member_op` 64 KiB at 16 members; every block carries an 8-byte `jx`):
-check the headroom before growing JIT tables.
+check the headroom before growing JIT tables. An x86-64 build (no JIT
+state) with its 4096-entry data TLBs leaves 293,032 bytes of the 9 MiB.
 
 ## Rejected designs
 
