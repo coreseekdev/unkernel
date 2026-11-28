@@ -906,6 +906,21 @@ fn stringOp(s: St, ins: *const Insn) Error!Exit {
         (ins.op == .lods and rep == 0xf3) or (ins.op == .scas and rep != 0) or (ins.op == .cmps and rep != 0);
     const count: u64 = if (have_rep) common.regRead(s.r, 1, if (addr32) 4 else 8, false) else 1;
     if (have_rep and count == 0) return .next;
+    // REP MOVSB/STOSB forward: copy/memset eight bytes per step when both
+    // sides stay in one page and the TLB has the translation. The per-byte
+    // fallback keeps the same register progress on a fault; overlapping
+    // MOVS (dst ahead of src) stays per byte.
+    if (have_rep and s.r.eflags & state.DF == 0 and ins.opsz == 1) {
+        const width: u8 = if (addr32) 4 else 8;
+        if (ins.op == .movs) {
+            try repMovsByte(s, ins, count, width);
+            return .next;
+        }
+        if (ins.op == .stos) {
+            try repStosByte(s, ins, count, width);
+            return .next;
+        }
+    }
     var i: u64 = 0;
     while (i < count) : (i += 1) {
         const si = common.regRead(s.r, 6, if (addr32) 4 else 8, false);
@@ -948,6 +963,63 @@ fn stringOp(s: St, ins: *const Insn) Error!Exit {
         }
     }
     return .next;
+}
+
+
+/// Forward REP MOVSB with an 8-byte chunk fast path. Both chunk loads and
+/// stores happen only on TLB hits with no code page; otherwise one byte at
+/// a time through common.readMem/writeMem (which fault and track SMC).
+fn repMovsByte(s: St, ins: *const Insn, count: u64, width: u8) Error!void {
+    var n = count;
+    const sbase = common.segBase(s.r, ins.pfx.seg);
+    while (n > 0) {
+        const si = common.regRead(s.r, 6, width, false);
+        const di = common.regRead(s.r, 7, width, false);
+        const sva = si +% sbase;
+        if (n >= 8 and (sva & 4095) <= 4088 and (di & 4095) <= 4088 and
+            !(di > sva and di -% sva < n))
+        {
+            if (s.m.readFast(sva, 8)) |sh| {
+                if (s.m.writeFast(di, 8)) |dh| {
+                    common.Cpu.hostWrite(u64, dh, common.Cpu.hostRead(u64, sh));
+                    common.regWrite(s.r, 6, width, false, si +% 8);
+                    common.regWrite(s.r, 7, width, false, di +% 8);
+                    n -= 8;
+                    common.regWrite(s.r, 1, width, false, n);
+                    continue;
+                }
+            }
+        }
+        const v = try common.readMem(s, si, 1, ins.pfx.seg);
+        try common.writeMem(s, di, 1, 0, v);
+        common.regWrite(s.r, 6, width, false, si +% 1);
+        common.regWrite(s.r, 7, width, false, di +% 1);
+        n -= 1;
+        common.regWrite(s.r, 1, width, false, n);
+    }
+}
+
+/// Forward REP STOSB with an 8-byte chunk fast path (same rules).
+fn repStosByte(s: St, ins: *const Insn, count: u64, width: u8) Error!void {
+    const v = common.regRead(s.r, 0, 1, ins.pfx.rex != 0);
+    const word = v *% 0x0101_0101_0101_0101;
+    var n = count;
+    while (n > 0) {
+        const di = common.regRead(s.r, 7, width, false);
+        if (n >= 8 and (di & 4095) <= 4088) {
+            if (s.m.writeFast(di, 8)) |dh| {
+                common.Cpu.hostWrite(u64, dh, word);
+                common.regWrite(s.r, 7, width, false, di +% 8);
+                n -= 8;
+                common.regWrite(s.r, 1, width, false, n);
+                continue;
+            }
+        }
+        try common.writeMem(s, di, 1, 0, v);
+        common.regWrite(s.r, 7, width, false, di +% 1);
+        n -= 1;
+        common.regWrite(s.r, 1, width, false, n);
+    }
 }
 
 // ---- compare-exchange / exchange-add --------------------------------------------
