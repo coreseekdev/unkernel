@@ -226,13 +226,11 @@ else
 	echo "debian: no wlandr for this guest ISA (no Wayland relay in the image)" >&2
 fi
 [ ! -f "$stage/usr/lib/kw/wlandr" ] || chmod 755 "$stage/usr/lib/kw/wlandr"
-# xwayland-satellite (pins.sh), out of Fedora's RPM: X apps as windows in
-# the page, through the relay. No x86-64 pin yet (pins-x86_64.sh).
-if [ "${KW_USER_ISA:-aarch64}" != x86_64 ]; then
-	fetch_verified "$XWS_URL" "$dl/$XWS_RPM" "$XWS_SHA256"
-	python3 -I "$here/tools/rpmfile.py" "$dl/$XWS_RPM" ./usr/bin/xwayland-satellite > "$stage/usr/lib/kw/xwayland-satellite"
-	chmod 755 "$stage/usr/lib/kw/xwayland-satellite"
-fi
+# xwayland-satellite (pins.sh / pins-x86_64.sh), out of Fedora's RPM: X
+# apps as windows in the page, through the relay.
+fetch_verified "$XWS_URL" "$dl/$XWS_RPM" "$XWS_SHA256"
+python3 -I "$here/tools/rpmfile.py" "$dl/$XWS_RPM" ./usr/bin/xwayland-satellite > "$stage/usr/lib/kw/xwayland-satellite"
+chmod 755 "$stage/usr/lib/kw/xwayland-satellite"
 
 # --- in the image: apt's source cache, the baked packages ----------------------------
 # The packages the image comes with, on top of the tarball's (with their
