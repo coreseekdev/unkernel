@@ -284,8 +284,10 @@ function imulCode() {
   movabs(0, 0x123456789abcdefn);
   movabs(3, 0x0fedcba987654321n);
   movabs(9, 0x100000001n);
+  movabs(15, 200_000); // r15 = loop count
   u8(0x48); u8(0x83); u8(0xec); u8(0x10); // sub rsp,16
   u8(0x4c); u8(0x89); u8(0x4c); u8(0x24); u8(0xf8); // mov [rsp-8],r9
+  const loopAt = b.length;
   const fold = () => { // add r8, rcx/rdx after setcc
     u8(0x49); u8(0x01); u8(0xc8); // add r8,rcx
     u8(0x49); u8(0x01); u8(0xd0); // add r8,rdx
@@ -320,6 +322,10 @@ function imulCode() {
   u8(0x0f); u8(0x90); u8(0xc1);
   u8(0x0f); u8(0x92); u8(0xc2);
   fold();
+  u8(0x49); u8(0x83); u8(0xef); u8(0x01); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0x00); // cmp r15,0
+  u8(0x75); const jp = b.length; u8(0);
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
   u8(0x4c); u8(0x89); u8(0xc7); // mov rdi,r8
   movabs(0, 60);
   u8(0x0f); u8(0x05);
@@ -333,8 +339,10 @@ function bitsCode() {
   movabs(8, 0);
   movabs(0, 0x0000_0000_8000_0010n);
   movabs(9, 0xffff_ffff_ffff_ffffn);
+  movabs(15, 200_000);
   u8(0x48); u8(0x83); u8(0xec); u8(0x10);
   u8(0x4c); u8(0x89); u8(0x4c); u8(0x24); u8(0xf8); // [rsp-8]=r9
+  const loopAt = b.length;
   const fold = () => {
     u8(0x49); u8(0x01); u8(0xd8); // add r8,rbx
     u8(0x49); u8(0x01); u8(0xc8); // add r8,rcx
@@ -366,6 +374,10 @@ function bitsCode() {
   u8(0x0f); u8(0xbc); u8(0xd8); setz(); fold();
   u8(0x0f); u8(0xbd); u8(0xd8); setz(); fold();
   u8(0xf3); u8(0x0f); u8(0xb8); u8(0xd8); setz(); fold();
+  u8(0x49); u8(0x83); u8(0xef); u8(0x01); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0x00); // cmp r15,0
+  u8(0x75); const bp = b.length; u8(0);
+  b[bp] = (loopAt - (bp + 1)) & 0xff;
   u8(0x4c); u8(0x89); u8(0xc7);
   movabs(0, 60);
   u8(0x0f); u8(0x05);
