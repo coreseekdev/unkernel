@@ -564,6 +564,7 @@ fn idOk(ins: *const Insn) bool {
 pub fn supported(ins: *const Insn) bool {
     return switch (ins.op) {
         .nop, .endbr, .pause => true,
+        .bswap => (ins.opsz == 4 or ins.opsz == 8) and !ins.mem,
         .mov => blk: {
             if (ins.cc != 0 or !idOk(ins)) break :blk false;
             if (ins.mem) break :blk ins.form == 0 or ins.form == 1 or ins.form == 2 or ins.form == 3 or ins.form == 0xc6;
@@ -578,7 +579,7 @@ pub fn supported(ins: *const Insn) bool {
             if (ins.op != .movsxd and ssz != 1 and ssz != 2 and ssz != 4) break :blk false;
             break :blk (ins.opsz == 4 or ins.opsz == 8) and !isAh(ins.opsz, ins.pfx.rex != 0, ins.reg);
         },
-        .add, .sub, .and_, .or_, .xor_, .cmp => idOk(ins) and switch (ins.form) {
+        .add, .sub, .adc, .sbb, .and_, .or_, .xor_, .cmp => idOk(ins) and switch (ins.form) {
             0, 1, 2, 3, 0x10, 0x11 => true,
             else => false,
         },
@@ -588,7 +589,7 @@ pub fn supported(ins: *const Insn) bool {
         .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => ins.opsz == 4 or ins.opsz == 8,
         .shl, .shr, .sar, .rol, .ror => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 0 or ins.form == 1),
         .cmovcc => (ins.opsz == 4 or ins.opsz == 8) and !isAh(ins.opsz, ins.pfx.rex != 0, ins.reg),
-        .setcc => ins.opsz == 1 and !isAh(ins.opsz, ins.pfx.rex != 0, ins.rm),
+        .setcc => ins.opsz == 1,
         .jmp => !ins.pfx.opsz16,
         .jcc => true,
         .call => !ins.pfx.opsz16,
@@ -708,6 +709,137 @@ fn updateFlags(e: *Emit, mask: u64) void {
     e.get(l_t0);
     e.op(W.i64_or);
     e.set(l_flags);
+}
+
+/// ADC/SBB: result and flags with the incoming CF. l_a/l_b are the
+/// operands; l_res is written.
+fn emitFlagsCarry(e: *Emit, sz: u8, add: bool) void {
+    const m = sizeMask(sz);
+    const sb = signBit(sz);
+    // incoming carry in l_t0 (0 or 1)
+    e.get(l_flags);
+    e.k64(state.CF);
+    e.op(W.i64_and);
+    e.set(l_t0);
+    if (add) {
+        e.get(l_a);
+        e.get(l_b);
+        e.op(W.i64_add);
+        e.set(l_t1);
+        if (sz == 8) {
+            e.get(l_t1);
+            e.get(l_a);
+            e.op(W.i64_lt_u);
+        } else {
+            e.get(l_t1);
+            e.k64(m);
+            e.op(W.i64_gt_u);
+        }
+        e.op(W.i64_ext_u);
+        e.set(l_t2);
+        e.get(l_t1);
+        e.get(l_t0);
+        e.op(W.i64_add);
+        e.set(l_res);
+        // second carry: s2 < s1
+        e.get(l_res);
+        e.get(l_t1);
+        e.op(W.i64_lt_u);
+        e.op(W.i64_ext_u);
+        e.get(l_t2);
+        e.op(W.i64_or);
+        e.set(l_t2);
+        e.get(l_res);
+        e.k64(m);
+        e.op(W.i64_and);
+        e.set(l_res);
+    } else {
+        e.get(l_a);
+        e.get(l_b);
+        e.op(W.i64_sub);
+        e.set(l_t1);
+        e.get(l_a);
+        e.get(l_b);
+        e.op(W.i64_lt_u);
+        e.op(W.i64_ext_u);
+        e.set(l_t2);
+        e.get(l_t1);
+        e.get(l_t0);
+        e.op(W.i64_sub);
+        e.set(l_res);
+        e.get(l_t1);
+        e.get(l_t0);
+        e.op(W.i64_lt_u);
+        e.op(W.i64_ext_u);
+        e.get(l_t2);
+        e.op(W.i64_or);
+        e.set(l_t2);
+        e.get(l_res);
+        e.k64(m);
+        e.op(W.i64_and);
+        e.set(l_res);
+    }
+    e.k64(0);
+    e.set(l_t0);
+    e.get(l_t2);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.CF);
+    // PF
+    e.get(l_res);
+    e.k64(0xff);
+    e.op(W.i64_and);
+    e.op(W.i64_popcnt);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    flagOr(e, state.PF);
+    // AF
+    e.get(l_a);
+    e.get(l_b);
+    e.op(W.i64_xor);
+    e.get(l_res);
+    e.op(W.i64_xor);
+    e.k64(0x10);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.AF);
+    // ZF
+    e.get(l_res);
+    e.op(W.i64_eqz);
+    flagOr(e, state.ZF);
+    // SF
+    e.get(l_res);
+    e.k64(sb);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.SF);
+    // OF
+    if (add) {
+        e.get(l_a);
+        e.get(l_res);
+        e.op(W.i64_xor);
+        e.get(l_b);
+        e.get(l_res);
+        e.op(W.i64_xor);
+        e.op(W.i64_and);
+    } else {
+        e.get(l_a);
+        e.get(l_b);
+        e.op(W.i64_xor);
+        e.get(l_a);
+        e.get(l_res);
+        e.op(W.i64_xor);
+        e.op(W.i64_and);
+    }
+    e.k64(sb);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.OF);
+    updateFlags(e, arith_mask);
 }
 
 /// CF = OF = AF = 0; ZF, SF, PF from l_res (logical ops and TEST).
@@ -1172,7 +1304,9 @@ fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         }
     }
 
-    if (logic) {
+    if (ins.op == .adc or ins.op == .sbb) {
+        emitFlagsCarry(e, sz, ins.op == .adc);
+    } else if (logic) {
         e.get(l_a);
         e.get(l_b);
         e.op(switch (ins.op) {
@@ -1883,6 +2017,38 @@ fn emitCmov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     bump(e);
 }
 
+fn emitBswap(e: *Emit, ins: *const Insn) void {
+    const sz = ins.opsz;
+    const rex = ins.pfx.rex != 0;
+    getReg(e, ins.rm, sz, rex);
+    e.set(l_a);
+    const nbytes: u8 = if (sz == 8) 8 else 4;
+    var first = true;
+    var i: u8 = 0;
+    while (i < nbytes) : (i += 1) {
+        e.get(l_a);
+        if (i != 0) {
+            e.k64(@as(u64, 8) * i);
+            e.op(W.i64_shr_u);
+        }
+        e.k64(0xff);
+        e.op(W.i64_and);
+        if (i != nbytes - 1) {
+            e.k64(@as(u64, 8) * (nbytes - 1 - i));
+            e.op(W.i64_shl);
+        }
+        if (!first) {
+            e.get(l_t0);
+            e.op(W.i64_or);
+        }
+        e.set(l_t0);
+        first = false;
+    }
+    e.get(l_t0);
+    setReg(e, ins.rm, sz, rex);
+    bump(e);
+}
+
 fn emitSetcc(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const rex = ins.pfx.rex != 0;
     if (ins.mem) {
@@ -1911,7 +2077,7 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
         .mov => emitMov(e, ins, pc, next),
         .movzx, .movsx, .movsxd => emitMovx(e, ins, pc, next),
         .lea => emitLea(e, ins, next),
-        .add, .sub, .and_, .or_, .xor_, .cmp => emitAlu(e, ins, pc, next),
+        .add, .sub, .adc, .sbb, .and_, .or_, .xor_, .cmp => emitAlu(e, ins, pc, next),
         .test_ => emitTest(e, ins, pc, next),
         .inc, .dec => emitIncDec(e, ins, pc, next),
         .neg, .not => emitNotNeg(e, ins, pc, next),
@@ -1920,6 +2086,7 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
         .shl, .shr, .sar, .rol, .ror => emitShift(e, ins, pc, next),
         .cmovcc => emitCmov(e, ins, pc, next),
         .setcc => emitSetcc(e, ins, pc, next),
+        .bswap => emitBswap(e, ins),
         .push => emitPush(e, ins, pc),
         .pop => emitPop(e, ins, pc),
         .call => emitCall(e, ins, pc, next),

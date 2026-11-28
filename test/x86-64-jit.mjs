@@ -203,7 +203,7 @@ function loopCode(n, jcc) {
 // test, inc, dec, shl, shr, sar, memory add/sub, push, pop and two compares.
 // The 26-instruction body is longer than a decoded block and loops back into
 // the middle of the first one, so it also checks the interior back-edge stop.
-const mixBody = 26;
+const mixBody = 30;
 function mixCode(n) {
   const { b, u8, u64, movabs } = codeBuilder();
   movabs(0, 0x11223344);
@@ -222,6 +222,8 @@ function mixCode(n) {
     [0x4c,0x09,0xe0], // or rax,r12
     [0x48,0x21,0xd0], // and rax,rdx
     [0x48,0xa9,0x01,0x00,0x00,0x00], // test rax,1
+    [0x48,0x0f,0xc8], // bswap rax
+    [0x0f,0x94,0xc4], // setz ah
     [0x48,0xff,0xc0], // inc rax
     [0x48,0xff,0xca], // dec rdx
     [0x48,0xd1,0xe0], // shl rax,1
@@ -229,6 +231,8 @@ function mixCode(n) {
     [0x48,0xd1,0xf8], // sar rax,1
     [0x48,0x01,0x44,0x24,0xf0], // add [rsp-16],rax
     [0x48,0x83,0x6c,0x24,0xf0,0x01], // sub qword [rsp-16],1
+    [0x48,0x11,0xd0], // adc rax,rdx
+    [0x48,0x19,0xd0], // sbb rax,rdx
     [0x4c,0x8b,0x6c,0x24,0xf0], // mov r13,[rsp-16]
     [0x4d,0x01,0xe8], // add r8,r13
     [0x50], // push rax
