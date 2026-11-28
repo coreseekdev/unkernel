@@ -827,6 +827,32 @@ pub const Cpu = extern struct {
         return @ptrFromInt(@as(usize, @intCast(try self.writeHost(va, @sizeOf(T)))));
     }
 
+    /// Host address for a read-modify-write of `len` bytes at `va`: one
+    /// write translation covers both accesses (a valid writable PTE is
+    /// readable too), and a store into a page with decoded code is tracked
+    /// here, as in `writeHost`. Null when the access crosses a page: the
+    /// caller then does the two accesses separately. The read has no
+    /// permission of its own to check; a read-only page faults on the write,
+    /// which is the fault the instruction would take anyway.
+    pub inline fn rmwHost(self: *Cpu, va: u64, comptime len: u64) core.Error!?u64 {
+        const vpn = va >> page_shift;
+        const e = &self.priv.tlb_w[@intCast(vpn & (dtlb_n - 1))];
+        // One compare covers both "all len bytes in one page" and the tag.
+        if (e.tag == (va +% (len - 1)) >> page_shift) return va +% e.add;
+        if ((va & page_mask) + len > page_size) return null;
+        const host = try self.rmwTranslate(va, len);
+        return host;
+    }
+
+    noinline fn rmwTranslate(self: *Cpu, va: u64, len: u64) core.Error!u64 {
+        // The read half of the instruction comes first: take the fault it
+        // would take (same address, read access) before requiring the
+        // write, so a not-present page reports the access a plain read did
+        // before this path existed.
+        _ = try self.readHost(va);
+        return self.writeHost(va, len);
+    }
+
     /// Fault now unless the byte at `va` may be accessed as `access`; fills
     /// the TLB and has no other effect (a write probe does not count as a
     /// store into decoded code). Instructions with several accesses (A64

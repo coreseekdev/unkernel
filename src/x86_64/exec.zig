@@ -197,10 +197,52 @@ inline fn rmWrite(s: St, ins: *const Insn, sz: u8, v: u64) Error!void {
     common.regWrite(s.r, ins.rm, sz, ins.pfx.rex != 0, v);
 }
 
+/// A memory read-modify-write: the old value and, when `Cpu.rmwHost`
+/// translated the whole access once (a writable page, no decoded code), the
+/// host address for the store. A store into a decoded code page has already
+/// set cpu.priv.smc. A null `host` means the access crosses a page: it is
+/// read and written through the per-access path, which translates both
+/// before the first byte.
+const RmwMem = struct {
+    va: u64,
+    host: ?u64,
+    old: u64,
+};
+
+/// Read the destination of a memory read-modify-write, translating once for
+/// the store (write access, which a writable PTE makes readable). A
+/// read-only page faults here on the write, before any architectural
+/// effect: the fault the instruction takes anyway. Specialized on the width
+/// so the caller does one size test.
+inline fn rmwMemBegin(s: St, va: u64, comptime T: type) Error!RmwMem {
+    if (try s.m.rmwHost(va, @sizeOf(T))) |host|
+        return .{ .va = va, .host = host, .old = @as(u64, common.Cpu.hostRead(T, host)) };
+    // A page-crossing access: a plain read, then the store below (which
+    // translates both pages before it writes a byte).
+    return .{ .va = va, .host = null, .old = @as(u64, try s.m.load(T, va)) };
+}
+
+inline fn rmwMemEnd(s: St, rm: RmwMem, comptime T: type, v: u64) Error!void {
+    if (rm.host) |host| {
+        common.Cpu.hostWrite(T, host, @truncate(v));
+        return;
+    }
+    try s.m.store(T, rm.va, @truncate(v));
+}
+
 // ---- ALU / test ------------------------------------------------------------------
 
 inline fn alu(s: St, ins: *const Insn) Error!Exit {
     const sz = ins.opsz;
+    // A memory destination that is also written: compute the effective
+    // address once and translate once for the read and the store.
+    if (ins.mem and ins.op != .cmp and (ins.form == 0 or ins.form == 1 or ins.form == 0x10)) {
+        const va = eaOf(s, ins) +% common.segBase(s.r, ins.pfx.seg);
+        if (sz == 8) return aluMem(s, ins, va, u64);
+        if (sz == 4) return aluMem(s, ins, va, u32);
+        if (sz == 2) return aluMem(s, ins, va, u16);
+        return aluMem(s, ins, va, u8);
+    }
     var a: u64 = undefined;
     var b: u64 = undefined;
     var dst_rm = false;
@@ -271,6 +313,37 @@ inline fn alu(s: St, ins: *const Insn) Error!Exit {
     };
     if (ins.op == .cmp) return .next;
     if (dst_rm) try rmWrite(s, ins, sz, res) else common.regWrite(s.r, ins.reg, sz, ins.pfx.rex != 0, res);
+    return .next;
+}
+
+/// `add/or/... [mem], reg/imm`: the store happens before the flags update,
+/// so a faulting store leaves RFLAGS as it was.
+fn aluMem(s: St, ins: *const Insn, va: u64, comptime T: type) Error!Exit {
+    const sz: u8 = @sizeOf(T);
+    const m = common.mask(sz);
+    const rm = try rmwMemBegin(s, va, T);
+    const a = rm.old;
+    const b = if (ins.form == 0x10) ins.imm else common.regRead(s.r, ins.reg, sz, ins.pfx.rex != 0);
+    const carry: u1 = @intCast(@intFromBool(s.r.eflags & state.CF != 0));
+    const res: u64 = switch (ins.op) {
+        .add => (a +% b) & m,
+        .adc => (a +% b +% carry) & m,
+        .sub => (a -% b) & m,
+        .sbb => (a -% b -% carry) & m,
+        .or_ => (a | b) & m,
+        .and_ => (a & b) & m,
+        .xor_ => (a ^ b) & m,
+        else => unreachable,
+    };
+    try rmwMemEnd(s, rm, T, res);
+    switch (ins.op) {
+        .add => common.flagsAdd(s.r, sz, a, b, 0),
+        .adc => common.flagsAdd(s.r, sz, a, b, carry),
+        .sub => common.flagsSub(s.r, sz, a, b, 0),
+        .sbb => common.flagsSub(s.r, sz, a, b, carry),
+        .or_, .and_, .xor_ => common.flagsLogic(s.r, sz, res),
+        else => unreachable,
+    }
     return .next;
 }
 
