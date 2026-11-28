@@ -281,6 +281,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     if (kind == jit.kind_prefix or kind >= jit.kind_hb_read) {
                         // Handed back before an op at regs.rip: the
                         // interpreter (or a new block) continues there.
+                        if (kind == jit.kind_prefix) jit.notePrefix(be);
                         jit.noteHandback(kind);
                         jit.handback(regs.rip);
                         continue;

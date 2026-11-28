@@ -82,6 +82,21 @@ pub const Stats = extern struct {
 
 var stats: Stats = .{};
 
+/// Dynamic prefix hand-backs by the first untranslated op (decode.Op).
+const op_count = @typeInfo(decode.Op).@"enum".fields.len;
+var hb_hist: [op_count]u64 = @splat(0);
+
+pub fn notePrefix(e: anytype) void {
+    const u: usize = e.jx.len;
+    if (u < e.n) hb_hist[@intFromEnum(e.ins[u].ins.op)] += 1;
+}
+
+fn histExport(out: [*]u64, n: u32) callconv(.c) u32 {
+    const len = @min(@as(usize, n), op_count);
+    for (0..len) |i| out[i] = hb_hist[i];
+    return @intCast(len);
+}
+
 pub fn noteCompiled(n: u64) void {
     stats.compiled_insns += n;
 }
@@ -115,7 +130,10 @@ fn statsExport(out: [*]u64) callconv(.c) u32 {
 }
 
 comptime {
-    if (enabled) @export(&statsExport, .{ .name = "x86_jit_stats" });
+    if (enabled) {
+        @export(&statsExport, .{ .name = "x86_jit_stats" });
+        @export(&histExport, .{ .name = "x86_jit_handback_hist" });
+    }
 }
 
 const buf_size = 32 * 1024;
@@ -568,12 +586,12 @@ pub fn supported(ins: *const Insn) bool {
         .inc, .dec, .neg, .not => idOk(ins),
         .imul => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 2 or ins.form == 3),
         .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => ins.opsz == 4 or ins.opsz == 8,
-        .shl, .shr, .sar => (ins.opsz == 4 or ins.opsz == 8) and ins.form == 0,
+        .shl, .shr, .sar, .rol, .ror => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 0 or ins.form == 1),
         .cmovcc => (ins.opsz == 4 or ins.opsz == 8) and !isAh(ins.opsz, ins.pfx.rex != 0, ins.reg),
         .setcc => ins.opsz == 1 and !isAh(ins.opsz, ins.pfx.rex != 0, ins.rm),
-        .jmp => !ins.has_modrm,
+        .jmp => !ins.pfx.opsz16,
         .jcc => true,
-        .call => !ins.has_modrm,
+        .call => !ins.pfx.opsz16,
         .ret => ins.imm == 0,
         .leave => true,
         .push => ins.opsz == 8 and switch (ins.form) {
@@ -1607,20 +1625,26 @@ fn emitLeave(e: *Emit, pc: u64) void {
     bump(e);
 }
 
-fn emitCall(e: *Emit, ins: *const Insn, pc: u64) void {
-    const target = pc +% ins.len +% ins.imm;
-    e.k64(target);
-    e.set(l_npc);
+fn emitCall(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    // Target first: an indirect load may hand back before the push.
+    if (ins.has_modrm) {
+        readRm(e, ins, pc, next, 8);
+    } else {
+        e.k64(next +% ins.imm);
+    }
+    e.set(l_t2);
     e.get(gprLocal(4));
     e.k64(8);
     e.op(W.i64_sub);
     e.set(l_va);
     tlbWriteCheck(e, pc, 8);
-    e.k64(pc +% ins.len);
+    e.k64(next);
     e.set(l_val);
     e.get(l_va);
     e.set(gprLocal(4));
     memStore(e, 8);
+    e.get(l_t2);
+    e.set(l_npc);
     bump(e);
     e.k64(kind_done);
     e.set(l_kind);
@@ -1631,14 +1655,22 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const sz = ins.opsz;
     const bits: u8 = sz * 8;
     const mask: u64 = if (sz == 8) 63 else 31;
-    const count: u8 = @intCast(ins.imm & mask);
-    if (count == 0) {
-        bump(e);
-        return;
-    }
     const m = sizeMask(sz);
     const rex = ins.pfx.rex != 0;
     const mem = ins.mem;
+    // Count from CL (form 1) or the immediate, masked as x86 does.
+    if (ins.form == 1) {
+        getReg(e, 1, 1, false);
+    } else e.k64(ins.imm);
+    e.k64(mask);
+    e.op(W.i64_and);
+    e.set(l_t2);
+    // count == 0: the instruction retires, no flags and no memory access.
+    e.get(l_t2);
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    bump(e);
+    e.op(W.@"else");
     if (mem) {
         emitEa(e, ins, next, true);
         e.set(l_va);
@@ -1653,14 +1685,16 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     switch (ins.op) {
         .shl => {
             e.get(l_a);
-            e.k64(count);
+            e.get(l_t2);
             e.op(W.i64_shl);
             e.k64(m);
             e.op(W.i64_and);
             e.set(l_res);
-            // CF = bit (bits-count) of the old value.
+            // CF = bit (bits-count) of the old value
             e.get(l_a);
-            e.k64(bits - count);
+            e.k64(bits);
+            e.get(l_t2);
+            e.op(W.i64_sub);
             e.op(W.i64_shr_u);
             e.k64(1);
             e.op(W.i64_and);
@@ -1669,31 +1703,75 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         },
         .shr => {
             e.get(l_a);
-            e.k64(count);
+            e.get(l_t2);
             e.op(W.i64_shr_u);
             e.k64(m);
             e.op(W.i64_and);
             e.set(l_res);
             e.get(l_a);
-            e.k64(count - 1);
+            e.get(l_t2);
+            e.k64(1);
+            e.op(W.i64_sub);
             e.op(W.i64_shr_u);
             e.k64(1);
             e.op(W.i64_and);
             e.op(W.i64_eqz);
             e.op(W.i32_eqz);
         },
-        else => { // sar
+        .sar => {
             e.get(l_a);
             signExtend(e, bits);
             e.set(l_b);
             e.get(l_b);
-            e.k64(count);
+            e.get(l_t2);
             e.op(W.i64_shr_s);
             e.k64(m);
             e.op(W.i64_and);
             e.set(l_res);
             e.get(l_b);
-            e.k64(count - 1);
+            e.get(l_t2);
+            e.k64(1);
+            e.op(W.i64_sub);
+            e.op(W.i64_shr_u);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+        },
+        .rol => {
+            e.get(l_a);
+            e.get(l_t2);
+            e.op(W.i64_shl);
+            e.get(l_a);
+            e.k64(bits);
+            e.get(l_t2);
+            e.op(W.i64_sub);
+            e.op(W.i64_shr_u);
+            e.op(W.i64_or);
+            e.k64(m);
+            e.op(W.i64_and);
+            e.set(l_res);
+            e.get(l_res);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+        },
+        else => { // ror
+            e.get(l_a);
+            e.get(l_t2);
+            e.op(W.i64_shr_u);
+            e.get(l_a);
+            e.k64(bits);
+            e.get(l_t2);
+            e.op(W.i64_sub);
+            e.op(W.i64_shl);
+            e.op(W.i64_or);
+            e.k64(m);
+            e.op(W.i64_and);
+            e.set(l_res);
+            e.get(l_res);
+            e.k64(bits - 1);
             e.op(W.i64_shr_u);
             e.k64(1);
             e.op(W.i64_and);
@@ -1701,35 +1779,66 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
             e.op(W.i32_eqz);
         },
     }
-    // CF condition is on the stack now.
     e.k64(0);
     e.set(l_t0);
     flagOr(e, state.CF);
-    // OF is defined only when count == 1.
-    if (count == 1) {
-        switch (ins.op) {
-            .shl => {
-                e.get(l_res);
-                e.k64(signBit(sz));
-                e.op(W.i64_and);
-                e.op(W.i64_eqz);
-                e.op(W.i32_eqz);
-                e.get(l_t0);
-                e.k64(state.CF);
-                e.op(W.i64_and);
-                e.op(W.i64_eqz);
-                e.op(W.i32_eq);
-            },
-            .shr => {
-                e.get(l_a);
-                e.k64(signBit(sz));
-                e.op(W.i64_and);
-                e.op(W.i64_eqz);
-                e.op(W.i32_eqz);
-            },
-            else => e.k32(0),
-        }
-    } else e.k32(0);
+    // OF is defined only for count == 1.
+    e.get(l_t2);
+    e.k64(1);
+    e.op(W.i64_eq);
+    e.open(W.@"if", W.i32_t);
+    switch (ins.op) {
+        .shl => {
+            e.get(l_res);
+            e.k64(signBit(sz));
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+            e.get(l_t0);
+            e.k64(state.CF);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eq);
+        },
+        .shr => {
+            e.get(l_a);
+            e.k64(signBit(sz));
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+        },
+        .sar => e.k32(0),
+        .rol => {
+            e.get(l_res);
+            e.k64(signBit(sz));
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+            e.get(l_t0);
+            e.k64(state.CF);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eq);
+        },
+        else => { // ror
+            e.get(l_res);
+            e.k64(signBit(sz));
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+            e.get(l_res);
+            e.k64(1);
+            e.op(W.i64_shl);
+            e.k64(signBit(sz));
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+            e.op(W.i32_eq);
+        },
+    }
+    e.op(W.@"else");
+    e.k32(0);
+    e.close();
     flagOr(e, state.OF);
     e.get(l_res);
     e.k64(0xff);
@@ -1758,6 +1867,7 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         setReg(e, ins.rm, sz, rex);
     }
     bump(e);
+    e.close();
 }
 
 fn emitCmov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -1807,17 +1917,26 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
         .neg, .not => emitNotNeg(e, ins, pc, next),
         .imul => emitImul(e, ins, pc, next),
         .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => emitBitScan(e, ins, pc, next),
-        .shl, .shr, .sar => emitShift(e, ins, pc, next),
+        .shl, .shr, .sar, .rol, .ror => emitShift(e, ins, pc, next),
         .cmovcc => emitCmov(e, ins, pc, next),
         .setcc => emitSetcc(e, ins, pc, next),
         .push => emitPush(e, ins, pc),
         .pop => emitPop(e, ins, pc),
-        .call => emitCall(e, ins, pc),
+        .call => emitCall(e, ins, pc, next),
         .leave => emitLeave(e, pc),
         .jmp => {
-            const target = next +% ins.imm;
-            bump(e);
-            emitBranch(e, entry, u, k, target, next);
+            if (ins.has_modrm) {
+                readRm(e, ins, pc, next, 8);
+                e.set(l_npc);
+                bump(e);
+                e.k64(kind_done);
+                e.set(l_kind);
+                e.brExit();
+            } else {
+                const target = next +% ins.imm;
+                bump(e);
+                emitBranch(e, entry, u, k, target, next);
+            }
         },
         .jcc => {
             const target = next +% ins.imm;
