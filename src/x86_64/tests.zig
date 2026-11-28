@@ -1033,6 +1033,132 @@ test "x86_64: a remapped code page is decoded again" {
     try t.expectEqual(@as(u64, 2), m.regs.rax);
 }
 
+test "x86_64: memory ALU read-modify-write updates every width" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 1);
+    m.at(0x20010)[0] = 0xff;
+    m.at(0x20020)[0] = 0xff;
+    m.at(0x20021)[0] = 0xff;
+    m.at(0x20030)[0] = 0xff;
+    m.at(0x20031)[0] = 0xff;
+    m.at(0x20032)[0] = 0xff;
+    m.at(0x20033)[0] = 0xff;
+    @memset(m.at(0x20040)[0..8], 0xff);
+    m.at(0x20048)[0] = 5;
+    m.code(0x1000, &([_]u8{
+        0xb9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1
+        0x00, 0x0c, 0x25, 0x10, 0x00, 0x02, 0x00, // add byte [0x20010], cl
+        0x66, 0x01, 0x0c, 0x25, 0x20, 0x00, 0x02, 0x00, // add word [0x20020], cx
+        0x01, 0x0c, 0x25, 0x30, 0x00, 0x02, 0x00, // add dword [0x20030], ecx
+        0x48, 0x01, 0x0c, 0x25, 0x40, 0x00, 0x02, 0x00, // add qword [0x20040], rcx
+        0x48, 0x83, 0x04, 0x25, 0x48, 0x00, 0x02, 0x00, 0x05, // add qword [0x20048], 5
+    } ++ syscall));
+    try t.expectEqual(EV_SYSCALL, m.run(100));
+    // 0xff + 1 and 0xffff + 1 wrap to 0 in their width only.
+    try t.expectEqual(@as(u8, 0x00), m.at(0x20010)[0]);
+    try t.expectEqual(@as(u16, 0), std.mem.readInt(u16, m.at(0x20020)[0..2], .little));
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, m.at(0x20030)[0..4], .little));
+    try t.expectEqual(@as(u64, 0), std.mem.readInt(u64, m.at(0x20040)[0..8], .little));
+    try t.expectEqual(@as(u64, 10), std.mem.readInt(u64, m.at(0x20048)[0..8], .little));
+    // 5 + 5: no carry, not zero, positive, even parity.
+    try t.expect(flags(&m) & state.CF == 0);
+    try t.expect(flags(&m) & state.ZF == 0);
+    try t.expect(flags(&m) & state.OF == 0);
+    try t.expect(flags(&m) & state.SF == 0);
+    try t.expect(flags(&m) & state.PF != 0);
+}
+
+test "x86_64: memory ALU read-modify-write uses the FS/GS base" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x30000, 1);
+    m.mapData(0x40000, 1);
+    m.at(0x30010)[0] = 1;
+    m.at(0x40020)[0] = 1;
+    m.regs.fs_base = 0x30000;
+    m.regs.gs_base = 0x40000;
+    m.code(0x1000, &([_]u8{
+        0xb9, 0x02, 0x00, 0x00, 0x00, // mov ecx, 2
+        0x64, 0x48, 0x01, 0x0c, 0x25, 0x10, 0x00, 0x00, 0x00, // add qword fs:[0x10], rcx
+        0x65, 0x48, 0x01, 0x0c, 0x25, 0x20, 0x00, 0x00, 0x00, // add qword gs:[0x20], rcx
+    } ++ syscall));
+    try t.expectEqual(EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u8, 3), m.at(0x30010)[0]);
+    try t.expectEqual(@as(u8, 3), m.at(0x40020)[0]);
+}
+
+test "x86_64: memory ALU read-modify-write across a page boundary" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 2);
+    // The qword at 0x20ffc is 0x0000_0000_ffff_ffff: low half in one page,
+    // high half in the next.
+    @memset(m.at(0x20ffc)[0..4], 0xff);
+    @memset(m.at(0x21000)[0..4], 0);
+    m.code(0x1000, &([_]u8{
+        0xb9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1
+        0x48, 0x01, 0x0c, 0x25, 0xfc, 0x0f, 0x02, 0x00, // add qword [0x20ffc], rcx
+    } ++ syscall));
+    try t.expectEqual(EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, m.at(0x20ffc)[0..4], .little));
+    try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, m.at(0x21000)[0..4], .little));
+}
+
+test "x86_64: a read-only page faults a memory ALU read-modify-write" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.map(0x20000, m.frame(), 2); // R only
+    m.at(0x20000)[0] = 7;
+    m.code(0x1000, &([_]u8{
+        0xf9, // stc
+        0xb9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1
+        0x48, 0x01, 0x0c, 0x25, 0x00, 0x00, 0x02, 0x00, // add qword [0x20000], rcx
+    } ++ syscall));
+    try t.expectEqual(EV_FAULT, m.run(100));
+    try t.expectEqual(@as(u64, 0x1006), m.regs.rip);
+    try t.expectEqual(@as(u64, 0x20000), m.cpu.ev.addr);
+    try t.expectEqual(@as(u32, 1), m.cpu.ev.access); // write, not read
+    try t.expectEqual(@as(u8, 7), m.at(0x20000)[0]);
+    try t.expect(flags(&m) & state.CF != 0); // stc's CF survived the fault
+}
+
+test "x86_64: a page-crossing ALU read-modify-write faults before storing" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 1);
+    m.map(0x21000, m.frame(), 2); // second page: R only
+    @memset(m.at(0x20ffc)[0..4], 0xff);
+    m.at(0x21000)[0] = 0x5a;
+    m.code(0x1000, &([_]u8{
+        0xf9, // stc
+        0xb9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1
+        0x48, 0x01, 0x0c, 0x25, 0xfc, 0x0f, 0x02, 0x00, // add qword [0x20ffc], rcx
+    } ++ syscall));
+    try t.expectEqual(EV_FAULT, m.run(100));
+    try t.expectEqual(@as(u64, 0x21000), m.cpu.ev.addr);
+    try t.expectEqual(@as(u32, 1), m.cpu.ev.access); // write
+    // Neither page changed (the store translates both before writing).
+    try t.expectEqual(@as(u32, 0xffff_ffff), std.mem.readInt(u32, m.at(0x20ffc)[0..4], .little));
+    try t.expectEqual(@as(u8, 0x5a), m.at(0x21000)[0]);
+    try t.expect(flags(&m) & state.CF != 0);
+}
+
+test "x86_64: a memory ALU store into a decoded code page is seen" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    // A writable code page: `add byte [rip+1], 2` patches the immediate of
+    // the next `mov eax, 1`, which must re-decode and run as 3.
+    m.map(0x1000, m.frame(), 2 | 4 | 8); // R | W | X
+    @memcpy(m.at(0x1000)[0..14], &[_]u8{
+        0x80, 0x05, 0x01, 0x00, 0x00, 0x00, 0x02, // add byte [rip+1], 2
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+    } ++ syscall);
+    m.regs.rip = 0x1000;
+    try t.expectEqual(EV_SYSCALL, m.run(100));
+    try t.expectEqual(@as(u64, 3), m.regs.rax);
+}
+
 test "x86_64: ud2 and int3 report illegal/breakpoint at the instruction" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
