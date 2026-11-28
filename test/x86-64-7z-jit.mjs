@@ -66,6 +66,16 @@ const t0 = performance.now();
 const status = ex.kwh_run(BigInt(image.length), BigInt(argv.length), progress ? 3 : 1);
 const ms = performance.now() - t0;
 
+const opNames = ["invalid","add","or_","adc","sbb","and_","sub","xor_","cmp","test_","mov","movzx","movsx","movsxd","lea","xchg","push","pop","inc","dec","neg","not","mul","imul","div","idiv","shl","shr","sar","rol","ror","rcl","rcr","shld","shrd","bt","bts","btr","btc","bsf","bsr","tzcnt","lzcnt","popcnt","jmp","jcc","call","ret","loopne","loope","loop","jrcxz","cmovcc","setcc","movs","stos","lods","scas","cmps","cmpxchg","xadd","cmpxchg8b","cmpxchg16b","cbw","cwd","pushf","popf","sahf","lahf","leave","enter","int3","int_n","hlt","ud2","endbr","syscall","cpuid","rdtsc","rdtscp","xgetbv","clc","stc","cmc","cld","std","cli","sti","nop","bswap","mfence","lfence","sfence","fxsave","fxrstor","xsave","xrstor","pause","xlat","movnti","rdssp","sse","fpu"];
+
+function readHist(ex, mem) {
+  if (!ex.x86_jit_handback_hist) return null;
+  const p = Number(ex.kwh_buf(BigInt(opNames.length * 8)));
+  const n = Number(ex.x86_jit_handback_hist(BigInt(p), opNames.length));
+  const a = new BigUint64Array(mem.buffer, p, n);
+  return Array.from(a);
+}
+
 const names = [
   "modules", "compile_fails", "translated_insns", "entries", "compiled_insns", "interpreted_insns",
   "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget",
@@ -86,6 +96,11 @@ if (stats) {
   const share = totalInsn ? (100 * Number(stats.compiled_insns) / Number(totalInsn)).toFixed(2) : "0";
   console.log(`jit: compiled ${stats.compiled_insns.toLocaleString()} / interpreted ${stats.interpreted_insns.toLocaleString()} = ${share}% compiled`);
   for (const k of names) console.log(`  ${k}=${stats[k].toLocaleString()}`);
+  const hist = readHist(ex, mem);
+  if (hist) {
+    const top = hist.map((n, i) => [opNames[i], n]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
+    if (top.length) console.log(`  top prefix hand-backs: ${top.map(([n, v]) => `${n}=${v}`).join(" ")}`);
+  }
 }
 console.log(`host: compiles=${host.stats.compiles} frees=${host.stats.frees} bytes=${host.stats.bytes} compileMs=${(Number(host.stats.compileNs) / 1e6).toFixed(1)}`);
 if (host.stats.errors.length) console.log(`host errors: ${host.stats.errors.join("; ")}`);

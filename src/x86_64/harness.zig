@@ -40,6 +40,24 @@ pub const max_args = 1024;
 /// (0 = no cap). Set by the wasm harness through kwh_cap.
 pub var cap_insn: u64 = 0;
 
+/// x86-64 `struct sysinfo` (112 bytes), enough for 7-Zip's RAM probe.
+const Sysinfo = extern struct {
+    uptime: i64 = 0,
+    loads: [3]u64 = .{ 0, 0, 0 },
+    totalram: u64 = 0,
+    freeram: u64 = 0,
+    sharedram: u64 = 0,
+    bufferram: u64 = 0,
+    totalswap: u64 = 0,
+    freeswap: u64 = 0,
+    procs: u16 = 0,
+    pad: u16 = 0,
+    totalhigh: u64 = 0,
+    freehigh: u64 = 0,
+    mem_unit: u32 = 1,
+    _pad: u32 = 0,
+};
+
 const page: u64 = 4096;
 const pa_base: u64 = 0x8000_0000;
 
@@ -512,14 +530,22 @@ pub const Machine = struct {
                 const ns = m.now();
                 break :blk if (m.copyOut(a[0], std.mem.asBytes(&[2]u64{ @intCast(ns / 1_000_000_000), (ns % 1_000_000_000) / 1000 }))) 0 else neg(EFAULT);
             },
-            100, 101 => blk: { // getresuid / getresgid: all zero
-                for (0..3) |i| {
-                    if (a[i] == 0) continue;
-                    var z: [4]u8 = .{ 0, 0, 0, 0 };
-                    _ = m.copyOut(a[i], &z);
-                }
-                break :blk 0;
+            99 => blk: { // sysinfo: 512 MiB total, 400 MiB free, 1-byte units
+                var si: Sysinfo = .{
+                    .uptime = @intCast(m.now() / 1_000_000_000),
+                    .totalram = 512 << 20,
+                    .freeram = 400 << 20,
+                    .procs = 1,
+                };
+                break :blk if (m.copyOut(a[0], std.mem.asBytes(&si))) 0 else neg(EFAULT);
             },
+            100 => blk: { // times: 100 Hz ticks and a zeroed tms
+                const ticks: i64 = @intCast(m.now() / 10_000_000);
+                const tms = [4]i64{ ticks, 0, 0, 0 };
+                if (a[0] != 0 and !m.copyOut(a[0], std.mem.asBytes(&tms))) break :blk neg(EFAULT);
+                break :blk @as(u64, @intCast(ticks));
+            },
+            101 => neg(ENOSYS), // ptrace
             102, 104, 107, 108 => 0, // get[e]uid/get[e]gid
             110 => 0, // getppid
             131 => 0, // sigaltstack

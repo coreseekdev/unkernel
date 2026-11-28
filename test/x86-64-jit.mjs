@@ -203,7 +203,7 @@ function loopCode(n, jcc) {
 // test, inc, dec, shl, shr, sar, memory add/sub, push, pop and two compares.
 // The 26-instruction body is longer than a decoded block and loops back into
 // the middle of the first one, so it also checks the interior back-edge stop.
-const mixBody = 26;
+const mixBody = 30;
 function mixCode(n) {
   const { b, u8, u64, movabs } = codeBuilder();
   movabs(0, 0x11223344);
@@ -222,6 +222,8 @@ function mixCode(n) {
     [0x4c,0x09,0xe0], // or rax,r12
     [0x48,0x21,0xd0], // and rax,rdx
     [0x48,0xa9,0x01,0x00,0x00,0x00], // test rax,1
+    [0x48,0x0f,0xc8], // bswap rax
+    [0x0f,0x94,0xc4], // setz ah
     [0x48,0xff,0xc0], // inc rax
     [0x48,0xff,0xca], // dec rdx
     [0x48,0xd1,0xe0], // shl rax,1
@@ -229,6 +231,8 @@ function mixCode(n) {
     [0x48,0xd1,0xf8], // sar rax,1
     [0x48,0x01,0x44,0x24,0xf0], // add [rsp-16],rax
     [0x48,0x83,0x6c,0x24,0xf0,0x01], // sub qword [rsp-16],1
+    [0x48,0x11,0xd0], // adc rax,rdx
+    [0x48,0x19,0xd0], // sbb rax,rdx
     [0x4c,0x8b,0x6c,0x24,0xf0], // mov r13,[rsp-16]
     [0x4d,0x01,0xe8], // add r8,r13
     [0x50], // push rax
@@ -384,6 +388,67 @@ function bitsCode() {
   return b;
 }
 
+// ROL/ROR (immediate and CL) and SHL/SHR/SAR with CL. R15 is the loop
+// counter so RCX can hold the shift count.
+const rotBody = 13;
+function rotCode(n) {
+  const { b, u8, u64, movabs } = codeBuilder();
+  movabs(0, 0x123456789abcdefn);
+  movabs(15, n);
+  u8(0xb9); u8(3); u8(0); u8(0); u8(0); // mov ecx,3
+  movabs(8, 0);
+  const loopAt = b.length;
+  const body = [
+    [0x48,0xd1,0xc0], // rol rax,1
+    [0x48,0xd1,0xc8], // ror rax,1
+    [0x48,0xc1,0xc0,0x05], // rol rax,5
+    [0x48,0xc1,0xc8,0x07], // ror rax,7
+    [0x48,0xd3,0xe0], // shl rax,cl
+    [0x48,0xd3,0xe8], // shr rax,cl
+    [0x48,0xd3,0xf8], // sar rax,cl
+    [0x48,0xd3,0xc0], // rol rax,cl
+    [0x48,0xd3,0xc8], // ror rax,cl
+    [0x49,0x01,0xc0], // add r8,rax
+    [0x49,0x83,0xef,0x01], // sub r15,1
+    [0x49,0x83,0xff,0x00], // cmp r15,0
+    [0x75,0x00], // jne loop (patched)
+  ];
+  for (const x of body) for (const v of x) u8(v);
+  const jp = b.length - 1;
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7); // mov rdi,r8
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// Same call/ret function as callCode, entered through an indirect call to a
+// RIP-relative function address in r9.
+function callIndCode(n) {
+  const { b, u8, u32, u64, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(15, n);
+  u8(0x4c); u8(0x8d); u8(0x0d); const leaDisp = b.length; u32(0); // lea r9,[rip+func]
+  const loopAt = b.length;
+  u8(0x41); u8(0xff); u8(0xd1); // call r9
+  u8(0x49); u8(0x83); u8(0xef); u8(1); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0); // cmp r15,0
+  u8(0x75); const jp = b.length; u8(0);
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x48); u8(0x89); u8(0xc7); // mov rdi,rax
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  const funcAt = b.length;
+  u8(0x55);
+  u8(0x48); u8(0x89); u8(0xe5);
+  u8(0x48); u8(0x83); u8(0xc0); u8(1);
+  u8(0xc9); // leave
+  u8(0xc3); // ret
+  const d = funcAt - (leaDisp + 4);
+  for (let i = 0; i < 4; i++) b[leaDisp + i] = (d >> (8 * i)) & 0xff;
+  return b;
+}
+
 async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const path = join(prefix, "x86_64", `jitloop-${name}.elf`);
   await writeFile(path, elfFromCode(code));
@@ -427,5 +492,7 @@ await measure("mix", mixCode(2_000_001), null, 7 + mixBody * 2_000_001, { printS
 await measure("call", callCode(5_000_001), 5_000_001 & 0xff, 5 + callPerIter * 5_000_001);
 await measure("imul", imulCode(), null, null, { printStats: true });
 await measure("bits", bitsCode(), null, null, { printStats: true });
+await measure("rot", rotCode(200_000), null, 7 + rotBody * 200_000, { printStats: true });
+await measure("callind", callIndCode(5_000_001), 5_000_001 & 0xff, 6 + 9 * 5_000_001, { printStats: true });
 
 process.exit(failed === 0 ? 0 : 1);
