@@ -13,19 +13,26 @@
 //! instead compiles a straight-line prefix of a cached `BEntry` directly,
 //! with a small self-contained emitter. See `.agents/x86_64-jit.md`.
 //!
-//! Supported subset: mov (register/immediate, 32/64-bit), add/sub/cmp
-//! (register/register and register/immediate, 32/64-bit), jmp/jcc (direct),
-//! ret, and 64-bit load/store with a base register or RIP-relative address.
-//! Everything else ends the compiled prefix and is handed back to the
-//! interpreter before it, so the tier is always exact.
+//! Supported subset: mov/add/sub/and/or/xor/cmp/test/inc/dec/neg/not/lea,
+//! movzx/movsx/movsxd, shifts by an immediate, cmovcc/setcc, push/pop,
+//! direct call/ret/leave, and direct jmp/jcc, with 8/16/32/64-bit
+//! register and memory operands where the encoding allows them. Everything
+//! else ends the compiled prefix and is handed back to the interpreter
+//! before it, so the tier is always exact. No SSE, x87 or system
+//! instructions, no multiply/divide and no indirect branches.
 //!
 //! Generated function: f(x, cpu, irqp, jl) -> i64, x = &struct kw_regs,
 //! irqp = *irq_pending (or a zero word), jl = the remaining budget in
 //! instructions. It returns (retired << 8) | kind:
 //!   0  the compiled prefix finished (pc in x[rip]); retired instructions
-//!   1  handed back before an op (pc in x[rip] = that op, retired before it)
-//!   2  stopped at the block start (interrupt or budget; pc in x[rip])
-//! Registers and RFLAGS are written back at every exit.
+//!   1  handed back at the end of the translated prefix
+//!   2  stopped before the next iteration (interrupt or budget)
+//!   3  handed back before a load (data-TLB miss or page straddle)
+//!   4  handed back before a store (write-TLB miss or page straddle)
+//!   5  handed back before a store into a page holding decoded code
+//! Registers and RFLAGS are written back at every exit. `x86_jit_stats`
+//! reports modules, compiled/interpreted instructions and hand-back
+//! reasons (see `Stats`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,11 +49,77 @@ const W = jc.W;
 pub const enabled = options.x86_64_jit and builtin.cpu.arch == .wasm64;
 
 pub const kind_done: u64 = 0;
-pub const kind_handback: u64 = 1;
+/// Handed back at the end of the translated prefix (the next op is not
+/// translated, or is a call/indirect branch the module leaves to `run`).
+pub const kind_prefix: u64 = 1;
 pub const kind_stop: u64 = 2;
+/// Handed back before a load (data-TLB miss or page straddle).
+pub const kind_hb_read: u64 = 3;
+/// Handed back before a store (write-TLB miss or page straddle).
+pub const kind_hb_write: u64 = 4;
+/// Handed back before a store into a page that holds decoded code (SMC).
+pub const kind_hb_code: u64 = 5;
+
+/// Coverage counters (`-Dx86-64-jit`; exported as x86_jit_stats).
+pub const Stats = extern struct {
+    modules: u64 = 0,
+    compile_fails: u64 = 0,
+    /// Static instructions in all compiled prefixes (recompiles included).
+    translated_insns: u64 = 0,
+    /// Calls into compiled code and instructions they retired.
+    entries: u64 = 0,
+    compiled_insns: u64 = 0,
+    /// Instructions executed by the interpreter (runDecoded).
+    interpreted_insns: u64 = 0,
+    /// Hand-backs by reason (kind_prefix, kind_hb_read/write/code).
+    hb_prefix: u64 = 0,
+    hb_read: u64 = 0,
+    hb_write: u64 = 0,
+    hb_code: u64 = 0,
+    stops_irq: u64 = 0,
+    stops_budget: u64 = 0,
+};
+
+var stats: Stats = .{};
+
+pub fn noteCompiled(n: u64) void {
+    stats.compiled_insns += n;
+}
+
+pub fn noteHandback(reason: u8) void {
+    switch (reason) {
+        kind_prefix => stats.hb_prefix += 1,
+        kind_hb_read => stats.hb_read += 1,
+        kind_hb_write => stats.hb_write += 1,
+        kind_hb_code => stats.hb_code += 1,
+        else => {},
+    }
+}
+
+pub fn noteStop(irq: bool) void {
+    if (irq) stats.stops_irq += 1 else stats.stops_budget += 1;
+}
+
+pub fn endRun(executed: u64, compiled: u64) void {
+    if (executed > compiled) stats.interpreted_insns += executed - compiled;
+}
+
+fn statsExport(out: [*]u64) callconv(.c) u32 {
+    const fields = [_]*const u64{
+        &stats.modules,        &stats.compile_fails,     &stats.translated_insns, &stats.entries,
+        &stats.compiled_insns, &stats.interpreted_insns, &stats.hb_prefix,        &stats.hb_read,
+        &stats.hb_write,       &stats.hb_code,           &stats.stops_irq,        &stats.stops_budget,
+    };
+    for (fields, 0..) |p, i| out[i] = p.*;
+    return fields.len;
+}
+
+comptime {
+    if (enabled) @export(&statsExport, .{ .name = "x86_jit_stats" });
+}
 
 const buf_size = 32 * 1024;
-const npool = 64;
+const npool = 256;
 const reg_rip = @offsetOf(Regs, "rip");
 const reg_eflags = @offsetOf(Regs, "eflags");
 const tlb_r_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_r");
@@ -57,9 +130,7 @@ const code_flag: u64 = 1 << 63;
 
 const JitFn = *const fn (x: u64, cpu: u64, irqp: u64, jl: u64) callconv(.c) u64;
 
-/// Per-block JIT metadata, embedded in run.zig's `BEntry` as `jx`. Kept
-/// here so that this file does not import the block cache (run.zig imports
-/// this file).
+/// Per-block JIT metadata, embedded in run.zig's `BEntry` as `jx`.
 pub const Meta = extern struct {
     /// Pool entry + 1, 0 = not compiled.
     slot: u32 = 0,
@@ -86,14 +157,16 @@ const l_b = 11;
 const l_res = 12;
 const l_t0 = 13;
 const l_t1 = 14;
-const l_idx = 32; // i32
-const n_i64_locals = 28; // locals 4..31
+const l_val = 15;
+const l_fs = 16;
+const l_gs = 17;
+const l_t2 = 18;
+const l_idx = 36; // i32
+const n_i64_locals = 32; // locals 4..35
 
 extern "unkernel" fn kw_host_jit_caps() u32;
 extern "unkernel" fn kw_host_jit_compile(ptr: [*]const u8, len: usize, slot: u32, flags: u32) i32;
 extern "unkernel" fn kw_host_jit_free(slot: u32) void;
-
-// ---- host state ------------------------------------------------------------------
 
 var caps: u32 = 0;
 var available: bool = false;
@@ -228,6 +301,7 @@ pub fn maybeEnter(cpu: *Cpu, regs: *Regs, e: anytype, left: u64) ?u64 {
         if (e.pc == skip_pc) return null;
     }
     const slot = m.slot - 1;
+    stats.entries += 1;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&zero_irq);
     return pool[slot](@intFromPtr(regs), @intFromPtr(cpu), irqp, left);
 }
@@ -333,7 +407,7 @@ const Emit = struct {
 };
 
 fn gprLocal(r: u4) u32 {
-    return 16 + @as(u32, r);
+    return 20 + @as(u32, r);
 }
 
 inline fn gprOff(r: u4) u64 {
@@ -358,74 +432,154 @@ inline fn gprOff(r: u4) u64 {
 }
 
 inline fn sizeMask(sz: u8) u64 {
-    return if (sz == 4) 0xffff_ffff else 0xffff_ffff_ffff_ffff;
+    return switch (sz) {
+        1 => 0xff,
+        2 => 0xffff,
+        4 => 0xffff_ffff,
+        else => 0xffff_ffff_ffff_ffff,
+    };
 }
 
 inline fn signBit(sz: u8) u64 {
-    return if (sz == 4) 0x8000_0000 else 0x8000_0000_0000_0000;
+    return switch (sz) {
+        1 => 0x80,
+        2 => 0x8000,
+        4 => 0x8000_0000,
+        else => 0x8000_0000_0000_0000,
+    };
+}
+
+inline fn sizeAlign(sz: u8) u8 {
+    return switch (sz) {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        else => 3,
+    };
+}
+
+fn loadOp(sz: u8) u8 {
+    return switch (sz) {
+        1 => W.i64_load8_u,
+        2 => W.i64_load16_u,
+        4 => W.i64_load32_u,
+        else => W.i64_load,
+    };
+}
+
+fn storeOp(sz: u8) u8 {
+    return switch (sz) {
+        1 => W.i64_store8,
+        2 => W.i64_store16,
+        4 => W.i64_store32,
+        else => W.i64_store,
+    };
 }
 
 const arith_mask: u64 = state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF;
 
-fn getReg(e: *Emit, r: u4, sz: u8) void {
+inline fn isAh(sz: u8, rex: bool, r: u4) bool {
+    return sz == 1 and !rex and r >= 4 and r < 8;
+}
+
+/// Push the `sz`-byte value of register `r` (AH/CH/DH/BH included).
+fn getReg(e: *Emit, r: u4, sz: u8, rex: bool) void {
+    if (isAh(sz, rex, r)) {
+        e.get(gprLocal(r - 4));
+        e.k64(8);
+        e.op(W.i64_shr_u);
+        e.k64(0xff);
+        e.op(W.i64_and);
+        return;
+    }
     e.get(gprLocal(r));
-    if (sz == 4) {
-        e.k64(0xffff_ffff);
+    if (sz != 8) {
+        e.k64(sizeMask(sz));
         e.op(W.i64_and);
     }
 }
 
-fn setReg(e: *Emit, r: u4, sz: u8) void {
-    // Values are already masked by the caller.
-    _ = sz;
+/// Pop the value on the stack into register `r` with x86 write semantics
+/// (8/16-bit partial writes keep the rest, 32-bit writes zero-extend).
+fn setReg(e: *Emit, r: u4, sz: u8, rex: bool) void {
+    if (sz == 8) {
+        e.set(gprLocal(r));
+        return;
+    }
+    if (sz == 4) {
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+        e.set(gprLocal(r));
+        return;
+    }
+    const m = sizeMask(sz);
+    if (isAh(sz, rex, r)) {
+        e.k64(0xff);
+        e.op(W.i64_and);
+        e.k64(8);
+        e.op(W.i64_shl);
+        const base = gprLocal(r - 4);
+        e.get(base);
+        e.k64(~@as(u64, 0xff00));
+        e.op(W.i64_and);
+        e.op(W.i64_or);
+        e.set(base);
+        return;
+    }
+    e.k64(m);
+    e.op(W.i64_and);
+    e.get(gprLocal(r));
+    e.k64(~m);
+    e.op(W.i64_and);
+    e.op(W.i64_or);
     e.set(gprLocal(r));
 }
 
 // ---- supported subset ------------------------------------------------------------
 
-fn memOk(ins: *const Insn) bool {
-    if (!ins.mem) return false;
-    if (ins.pfx.seg != 0) return false;
-    if (ins.addr32) return false;
-    if (ins.has_index) return false;
-    return true;
-}
-
-fn regOk(ins: *const Insn) bool {
-    return ins.opsz == 4 or ins.opsz == 8;
+fn idOk(ins: *const Insn) bool {
+    return ins.opsz == 1 or ins.opsz == 2 or ins.opsz == 4 or ins.opsz == 8;
 }
 
 /// Whether the instruction is translated. Conservative: anything not in the
 /// subset keeps the block (or the rest of it) interpreted.
 pub fn supported(ins: *const Insn) bool {
     return switch (ins.op) {
-        .nop => true,
+        .nop, .endbr, .pause => true,
         .mov => blk: {
-            if (ins.cc != 0) break :blk false;
-            if (ins.mem) {
-                if (ins.opsz != 8 or !memOk(ins)) break :blk false;
-                // 0x89 form 1: r/m <- reg (store); 0x8b form 3: reg <- r/m.
-                break :blk ins.form == 1 or ins.form == 3;
-            }
+            if (ins.cc != 0 or !idOk(ins)) break :blk false;
+            if (ins.mem) break :blk ins.form == 0 or ins.form == 1 or ins.form == 2 or ins.form == 3 or ins.form == 0xc6;
             switch (ins.form) {
-                0, 1, 2, 3 => break :blk regOk(ins),
-                0xb8 => break :blk regOk(ins),
-                0xc6 => break :blk regOk(ins),
+                0, 1, 2, 3, 0xb0, 0xb8, 0xc6 => break :blk true,
                 else => break :blk false,
             }
         },
-        .add, .sub, .cmp => blk: {
-            if (!regOk(ins)) break :blk false;
-            if (ins.mem) break :blk false; // register forms only in the prototype
-            switch (ins.form) {
-                0, 1, 2, 3, 0x10 => break :blk true,
-                0x11 => break :blk true,
-                else => break :blk false,
-            }
+        .lea => (ins.opsz == 4 or ins.opsz == 8) and ins.mem and !(ins.addr32 and ins.rip_rel),
+        .movzx, .movsx, .movsxd => blk: {
+            const ssz: u8 = if (ins.op == .movsxd) 4 else ins.src_sz;
+            if (ins.op != .movsxd and ssz != 1 and ssz != 2 and ssz != 4) break :blk false;
+            break :blk (ins.opsz == 4 or ins.opsz == 8) and !isAh(ins.opsz, ins.pfx.rex != 0, ins.reg);
         },
+        .add, .sub, .and_, .or_, .xor_, .cmp => idOk(ins) and switch (ins.form) {
+            0, 1, 2, 3, 0x10, 0x11 => true,
+            else => false,
+        },
+        .test_ => idOk(ins),
+        .inc, .dec, .neg, .not => idOk(ins),
+        .shl, .shr, .sar => (ins.opsz == 4 or ins.opsz == 8) and ins.form == 0,
+        .cmovcc => (ins.opsz == 4 or ins.opsz == 8) and !isAh(ins.opsz, ins.pfx.rex != 0, ins.reg),
+        .setcc => ins.opsz == 1 and !isAh(ins.opsz, ins.pfx.rex != 0, ins.rm),
         .jmp => !ins.has_modrm,
         .jcc => true,
+        .call => !ins.has_modrm,
         .ret => ins.imm == 0,
+        .leave => true,
+        .push => ins.opsz == 8 and switch (ins.form) {
+            0x50, 0x68 => true,
+            0xff => !ins.mem,
+            else => false,
+        },
+        .pop => ins.opsz == 8 and ins.form == 0x58 and !ins.mem,
         else => false,
     };
 }
@@ -525,6 +679,88 @@ fn emitFlags(e: *Emit, sz: u8, add: bool) void {
     e.get(l_t0);
     e.op(W.i64_or);
     e.set(l_flags);
+}
+
+fn updateFlags(e: *Emit, mask: u64) void {
+    e.get(l_flags);
+    e.k64(~mask);
+    e.op(W.i64_and);
+    e.get(l_t0);
+    e.op(W.i64_or);
+    e.set(l_flags);
+}
+
+/// CF = OF = AF = 0; ZF, SF, PF from l_res (logical ops and TEST).
+fn emitFlagsLogic(e: *Emit, sz: u8) void {
+    e.k64(0);
+    e.set(l_t0);
+    e.get(l_res);
+    e.k64(0xff);
+    e.op(W.i64_and);
+    e.op(W.i64_popcnt);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    flagOr(e, state.PF);
+    e.get(l_res);
+    e.op(W.i64_eqz);
+    flagOr(e, state.ZF);
+    e.get(l_res);
+    e.k64(signBit(sz));
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.SF);
+    updateFlags(e, arith_mask);
+}
+
+/// INC/DEC: CF is preserved; OF, AF, SF, ZF, PF from l_a/l_res.
+fn emitFlagsIncDec(e: *Emit, sz: u8, dec: bool) void {
+    const sb = signBit(sz);
+    e.k64(0);
+    e.set(l_t0);
+    e.get(l_res);
+    e.k64(0xff);
+    e.op(W.i64_and);
+    e.op(W.i64_popcnt);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    flagOr(e, state.PF);
+    e.get(l_a);
+    e.k64(1);
+    e.op(W.i64_xor);
+    e.get(l_res);
+    e.op(W.i64_xor);
+    e.k64(0x10);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.AF);
+    e.get(l_res);
+    e.op(W.i64_eqz);
+    flagOr(e, state.ZF);
+    e.get(l_res);
+    e.k64(sb);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.SF);
+    if (dec) {
+        e.get(l_a);
+        e.k64(sb);
+        e.op(W.i64_and);
+        e.k64(sb);
+        e.op(W.i64_eq);
+    } else {
+        e.get(l_res);
+        e.k64(sb);
+        e.op(W.i64_and);
+        e.k64(sb);
+        e.op(W.i64_eq);
+    }
+    flagOr(e, state.OF);
+    updateFlags(e, state.OF | state.AF | state.ZF | state.SF | state.PF);
 }
 
 /// Push an i32 for condition `cc` from l_flags.
@@ -648,15 +884,16 @@ fn emitCond(e: *Emit, cc: u8) void {
 
 // ---- memory ----------------------------------------------------------------------
 
-fn handBack(e: *Emit, pc: u64) void {
+fn handBack(e: *Emit, pc: u64, reason: u64) void {
     e.k64(pc);
     e.set(l_npc);
-    e.k64(kind_handback);
+    e.k64(reason);
     e.set(l_kind);
     e.brExit();
 }
 
-fn tlbRead(e: *Emit, pc: u64, size: u64) void {
+/// Data-TLB read fast path for `size` bytes at the address in l_va.
+fn tlbRead(e: *Emit, pc: u64, size: u8) void {
     e.get(l_cpu);
     e.get(l_va);
     e.k64(8);
@@ -675,11 +912,14 @@ fn tlbRead(e: *Emit, pc: u64, size: u64) void {
     e.op(W.i64_shr_u);
     e.op(W.i64_ne);
     e.open(W.@"if", W.void_t);
-    handBack(e, pc);
+    handBack(e, pc, kind_hb_read);
     e.close();
 }
 
-fn tlbWrite(e: *Emit, pc: u64, size: u64) void {
+/// Write-TLB fast path for `size` bytes at l_va; also rejects pages holding
+/// decoded code. No store happens here, so it can run before flags/value
+/// updates (fault-before-write).
+fn tlbWriteCheck(e: *Emit, pc: u64, size: u8) void {
     e.get(l_cpu);
     e.get(l_va);
     e.k64(8);
@@ -699,7 +939,7 @@ fn tlbWrite(e: *Emit, pc: u64, size: u64) void {
     e.op(W.i64_shr_u);
     e.op(W.i64_ne);
     e.open(W.@"if", W.void_t);
-    handBack(e, pc);
+    handBack(e, pc, kind_hb_write);
     e.close();
     // tag & code_flag != 0: the page holds decoded code, take the slow path.
     e.get(l_t0);
@@ -708,48 +948,59 @@ fn tlbWrite(e: *Emit, pc: u64, size: u64) void {
     e.op(W.i64_eqz);
     e.op(W.i32_eqz);
     e.open(W.@"if", W.void_t);
-    handBack(e, pc);
+    handBack(e, pc, kind_hb_code);
     e.close();
 }
 
-fn emitEa(e: *Emit, ins: *const Insn, next: u64) void {
+/// Push the effective address of an instruction's memory operand.
+fn emitEa(e: *Emit, ins: *const Insn, next: u64, with_seg: bool) void {
     if (ins.rip_rel) {
         e.k64(next +% @as(u64, @bitCast(ins.disp)));
-        return;
+    } else {
+        if (ins.has_base) e.get(gprLocal(ins.base)) else e.k64(0);
+        if (ins.has_index) {
+            e.get(gprLocal(ins.index));
+            if (ins.scale != 0) {
+                e.k64(ins.scale);
+                e.op(W.i64_shl);
+            }
+            e.op(W.i64_add);
+        }
+        if (ins.disp != 0) {
+            e.k64(@bitCast(ins.disp));
+            e.op(W.i64_add);
+        }
     }
-    if (ins.has_base) {
-        e.get(gprLocal(ins.base));
-    } else e.k64(0);
-    if (ins.disp != 0) {
-        e.k64(@bitCast(ins.disp));
+    if (ins.addr32) {
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+    }
+    if (with_seg and ins.pfx.seg == 0x64) {
+        e.get(l_fs);
+        e.op(W.i64_add);
+    } else if (with_seg and ins.pfx.seg == 0x65) {
+        e.get(l_gs);
         e.op(W.i64_add);
     }
 }
 
-fn emitLoad(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
-    emitEa(e, ins, next);
-    e.set(l_va);
-    tlbRead(e, pc, 8);
+/// Load `size` bytes at l_va (after tlbRead); leaves the value on the stack.
+fn memLoad(e: *Emit, size: u8) void {
     e.get(l_e);
     e.mem(W.i64_load, 3, tlb_r_off + 8);
     e.get(l_va);
     e.op(W.i64_add);
-    e.mem(W.i64_load, 3, 0);
-    setReg(e, ins.reg, 8);
-    bump(e);
+    e.mem(loadOp(size), sizeAlign(size), 0);
 }
 
-fn emitStore(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
-    emitEa(e, ins, next);
-    e.set(l_va);
-    tlbWrite(e, pc, 8);
+/// Store l_val to l_va (after tlbWriteCheck).
+fn memStore(e: *Emit, size: u8) void {
     e.get(l_e);
     e.mem(W.i64_load, 3, tlb_w_off + 8);
     e.get(l_va);
     e.op(W.i64_add);
-    e.get(gprLocal(ins.reg));
-    e.mem(W.i64_store, 3, 0);
-    bump(e);
+    e.get(l_val);
+    e.mem(storeOp(size), sizeAlign(size), 0);
 }
 
 fn bump(e: *Emit) void {
@@ -770,15 +1021,19 @@ fn findInsn(entry: anytype, u: usize, target: u64) ?usize {
     return null;
 }
 
-fn stopAtBlock(e: *Emit, entry: anytype) void {
-    e.k64(entry.pc);
+/// Stop before the next iteration at `pc`: a backward branch may target an
+/// instruction after the block's first one (a prologue outside the loop),
+/// so re-entering the block start would re-execute instructions that are
+/// not part of the loop.
+fn stopAt(e: *Emit, pc: u64) void {
+    e.k64(pc);
     e.set(l_npc);
     e.k64(kind_stop);
     e.set(l_kind);
     e.brExit();
 }
 
-fn backEdgeCheck(e: *Emit, entry: anytype, u: u64) void {
+fn backEdgeCheck(e: *Emit, pc: u64, u: u64) void {
     // jl -= u; if jl < u stop. jl is the mutable parameter.
     e.get(l_jl);
     e.k64(u);
@@ -787,13 +1042,13 @@ fn backEdgeCheck(e: *Emit, entry: anytype, u: u64) void {
     e.k64(u);
     e.op(W.i64_lt_u);
     e.open(W.@"if", W.void_t);
-    stopAtBlock(e, entry);
+    stopAt(e, pc);
     e.close();
-    // An interrupt pending at the back edge stops at the block start.
+    // An interrupt pending at the back edge stops before the next iteration.
     e.get(l_irq);
     e.mem(W.i32_load, 2, 0);
     e.open(W.@"if", W.void_t);
-    stopAtBlock(e, entry);
+    stopAt(e, pc);
     e.close();
 }
 
@@ -803,7 +1058,7 @@ fn emitBranch(e: *Emit, entry: anytype, u: usize, k: usize, target: u64, next: u
         if (t > k) {
             e.brTo(e.block_nest[t]);
         } else {
-            backEdgeCheck(e, entry, u);
+            backEdgeCheck(e, target, u);
             e.k32(@intCast(t));
             e.set(l_idx);
             e.brTo(e.loop_nest);
@@ -819,53 +1074,536 @@ fn emitBranch(e: *Emit, entry: anytype, u: usize, k: usize, target: u64, next: u
 
 // ---- instruction emission --------------------------------------------------------
 
-fn emitAlu(e: *Emit, ins: *const Insn) void {
+fn readRm(e: *Emit, ins: *const Insn, pc: u64, next: u64, sz: u8) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, sz);
+        memLoad(e, sz);
+    } else {
+        getReg(e, ins.rm, sz, ins.pfx.rex != 0);
+    }
+}
+
+fn signExtend(e: *Emit, bits: u8) void {
+    const sh = 64 - @as(u32, bits);
+    e.k64(sh);
+    e.op(W.i64_shl);
+    e.k64(sh);
+    e.op(W.i64_shr_s);
+}
+
+fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const sz = ins.opsz;
     const m = sizeMask(sz);
-    var dst_reg: u4 = 0;
-    switch (ins.form) {
-        0, 1 => { // r/m op reg: destination is r/m (register only)
-            dst_reg = ins.rm;
-            getReg(e, ins.rm, sz);
+    const rex = ins.pfx.rex != 0;
+    const logic = ins.op == .and_ or ins.op == .or_ or ins.op == .xor_;
+    var reg_dst: u4 = 0;
+    var mem_dst = false;
+
+    if (ins.form == 0x11) {
+        // accumulator op imm
+        getReg(e, 0, sz, rex);
+        e.set(l_a);
+        e.k64(ins.imm & m);
+        e.set(l_b);
+        reg_dst = 0;
+    } else if (ins.form == 2 or ins.form == 3) {
+        // reg op r/m
+        getReg(e, ins.reg, sz, rex);
+        e.set(l_a);
+        if (ins.mem) {
+            emitEa(e, ins, next, true);
+            e.set(l_va);
+            tlbRead(e, pc, sz);
+            memLoad(e, sz);
+        } else getReg(e, ins.rm, sz, rex);
+        e.set(l_b);
+        reg_dst = ins.reg;
+    } else {
+        // r/m is the destination:
+        //   0,1   r/m op reg
+        //   0x10  r/m op imm
+        mem_dst = ins.mem;
+        if (mem_dst) {
+            emitEa(e, ins, next, true);
+            e.set(l_va);
+            tlbRead(e, pc, sz);
+            memLoad(e, sz);
             e.set(l_a);
-            getReg(e, ins.reg, sz);
+            if (ins.form == 0 or ins.form == 1) {
+                getReg(e, ins.reg, sz, rex);
+            } else {
+                e.k64(ins.imm & m);
+            }
             e.set(l_b);
-        },
-        2, 3 => { // reg op r/m
-            dst_reg = ins.reg;
-            getReg(e, ins.reg, sz);
+            // Probe the store before any architectural change.
+            if (ins.op != .cmp) tlbWriteCheck(e, pc, sz);
+        } else {
+            getReg(e, ins.rm, sz, rex);
             e.set(l_a);
-            getReg(e, ins.rm, sz);
+            if (ins.form == 0 or ins.form == 1) {
+                getReg(e, ins.reg, sz, rex);
+            } else {
+                e.k64(ins.imm & m);
+            }
             e.set(l_b);
-        },
-        0x10 => { // r/m op imm
-            dst_reg = ins.rm;
-            getReg(e, ins.rm, sz);
-            e.set(l_a);
-            e.k64(ins.imm & m);
-            e.set(l_b);
-        },
-        0x11 => { // accumulator op imm
-            dst_reg = 0;
-            getReg(e, 0, sz);
-            e.set(l_a);
-            e.k64(ins.imm & m);
-            e.set(l_b);
-        },
-        else => unreachable,
+            reg_dst = ins.rm;
+        }
     }
-    // t1 = a +/- b; res = t1 & m
+
+    if (logic) {
+        e.get(l_a);
+        e.get(l_b);
+        e.op(switch (ins.op) {
+            .and_ => W.i64_and,
+            .or_ => W.i64_or,
+            else => W.i64_xor,
+        });
+        e.k64(m);
+        e.op(W.i64_and);
+        e.set(l_res);
+        emitFlagsLogic(e, sz);
+    } else {
+        e.get(l_a);
+        e.get(l_b);
+        e.op(if (ins.op == .add) W.i64_add else W.i64_sub);
+        e.tee(l_t1);
+        e.k64(m);
+        e.op(W.i64_and);
+        e.set(l_res);
+        emitFlags(e, sz, ins.op == .add);
+    }
+    if (ins.op == .cmp) {
+        bump(e);
+        return;
+    }
+    if (mem_dst) {
+        e.get(l_res);
+        e.set(l_val);
+        memStore(e, sz);
+    } else {
+        e.get(l_res);
+        setReg(e, reg_dst, sz, rex);
+    }
+    bump(e);
+}
+
+fn emitTest(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const m = sizeMask(sz);
+    const rex = ins.pfx.rex != 0;
+    if (ins.form == 0xa8) {
+        getReg(e, 0, sz, rex);
+        e.set(l_a);
+        e.k64(ins.imm & m);
+        e.set(l_b);
+    } else {
+        readRm(e, ins, pc, next, sz);
+        e.set(l_a);
+        if (ins.form == 0x84) {
+            getReg(e, ins.reg, sz, rex);
+        } else {
+            e.k64(ins.imm & m);
+        }
+        e.set(l_b);
+    }
     e.get(l_a);
     e.get(l_b);
-    e.op(if (ins.op == .add) W.i64_add else W.i64_sub);
-    e.tee(l_t1);
+    e.op(W.i64_and);
     e.k64(m);
     e.op(W.i64_and);
     e.set(l_res);
-    emitFlags(e, sz, ins.op == .add);
-    if (ins.op != .cmp) {
+    emitFlagsLogic(e, sz);
+    bump(e);
+}
+
+fn emitIncDec(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const m = sizeMask(sz);
+    const rex = ins.pfx.rex != 0;
+    const dec = ins.op == .dec;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, sz);
+        memLoad(e, sz);
+        e.set(l_a);
+        tlbWriteCheck(e, pc, sz);
+    } else {
+        getReg(e, ins.rm, sz, rex);
+        e.set(l_a);
+    }
+    e.get(l_a);
+    e.k64(1);
+    e.op(if (dec) W.i64_sub else W.i64_add);
+    e.k64(m);
+    e.op(W.i64_and);
+    e.set(l_res);
+    emitFlagsIncDec(e, sz, dec);
+    if (ins.mem) {
         e.get(l_res);
-        setReg(e, dst_reg, sz);
+        e.set(l_val);
+        memStore(e, sz);
+    } else {
+        e.get(l_res);
+        setReg(e, ins.rm, sz, rex);
+    }
+    bump(e);
+}
+
+fn emitNotNeg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const m = sizeMask(sz);
+    const rex = ins.pfx.rex != 0;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, sz);
+        memLoad(e, sz);
+        e.set(l_a);
+        tlbWriteCheck(e, pc, sz);
+    } else {
+        getReg(e, ins.rm, sz, rex);
+        e.set(l_a);
+    }
+    if (ins.op == .not) {
+        e.get(l_a);
+        e.k64(m);
+        e.op(W.i64_xor);
+        e.set(l_res);
+    } else {
+        e.k64(0);
+        e.set(l_b);
+        e.get(l_b);
+        e.get(l_a);
+        e.op(W.i64_sub);
+        e.k64(m);
+        e.op(W.i64_and);
+        e.set(l_res);
+        emitFlags(e, sz, false);
+    }
+    if (ins.mem) {
+        e.get(l_res);
+        e.set(l_val);
+        memStore(e, sz);
+    } else {
+        e.get(l_res);
+        setReg(e, ins.rm, sz, rex);
+    }
+    bump(e);
+}
+
+fn emitMov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const rex = ins.pfx.rex != 0;
+    const m = sizeMask(sz);
+    switch (ins.form) {
+        0, 1 => { // r/m <- reg
+            if (ins.mem) {
+                emitEa(e, ins, next, true);
+                e.set(l_va);
+                tlbWriteCheck(e, pc, sz);
+                getReg(e, ins.reg, sz, rex);
+                e.set(l_val);
+                memStore(e, sz);
+            } else {
+                getReg(e, ins.reg, sz, rex);
+                setReg(e, ins.rm, sz, rex);
+            }
+        },
+        2, 3 => { // reg <- r/m
+            if (ins.mem) {
+                emitEa(e, ins, next, true);
+                e.set(l_va);
+                tlbRead(e, pc, sz);
+                memLoad(e, sz);
+            } else getReg(e, ins.rm, sz, rex);
+            setReg(e, ins.reg, sz, rex);
+        },
+        0xb0, 0xb8 => { // reg <- imm
+            e.k64(ins.imm & m);
+            setReg(e, ins.rm, sz, rex);
+        },
+        0xc6 => { // r/m <- imm
+            if (ins.mem) {
+                emitEa(e, ins, next, true);
+                e.set(l_va);
+                tlbWriteCheck(e, pc, sz);
+                e.k64(ins.imm & m);
+                e.set(l_val);
+                memStore(e, sz);
+            } else {
+                e.k64(ins.imm & m);
+                setReg(e, ins.rm, sz, rex);
+            }
+        },
+        else => unreachable,
+    }
+    bump(e);
+}
+
+fn emitMovx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const ssz: u8 = if (ins.op == .movsxd) 4 else ins.src_sz;
+    const rex = ins.pfx.rex != 0;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, ssz);
+        memLoad(e, ssz);
+    } else {
+        getReg(e, ins.rm, ssz, rex);
+    }
+    if (ins.op != .movzx) signExtend(e, ssz * 8);
+    setReg(e, ins.reg, ins.opsz, rex);
+    bump(e);
+}
+
+fn emitLea(e: *Emit, ins: *const Insn, next: u64) void {
+    emitEa(e, ins, next, false);
+    setReg(e, ins.reg, ins.opsz, ins.pfx.rex != 0);
+    bump(e);
+}
+
+fn emitPush(e: *Emit, ins: *const Insn, pc: u64) void {
+    const rex = ins.pfx.rex != 0;
+    switch (ins.form) {
+        0x50 => getReg(e, ins.rm, 8, rex),
+        0x68 => e.k64(ins.imm),
+        else => getReg(e, ins.rm, 8, rex),
+    }
+    e.set(l_val);
+    e.get(gprLocal(4));
+    e.k64(8);
+    e.op(W.i64_sub);
+    e.set(l_va);
+    tlbWriteCheck(e, pc, 8);
+    e.get(l_va);
+    e.set(gprLocal(4));
+    memStore(e, 8);
+    bump(e);
+}
+
+fn emitPop(e: *Emit, ins: *const Insn, pc: u64) void {
+    e.get(gprLocal(4));
+    e.set(l_va);
+    tlbRead(e, pc, 8);
+    memLoad(e, 8);
+    e.set(l_val);
+    if (ins.rm == 4) {
+        // POP rSP: the loaded value is the new stack pointer.
+        e.get(l_val);
+        e.set(gprLocal(4));
+    } else {
+        e.get(gprLocal(4));
+        e.k64(8);
+        e.op(W.i64_add);
+        e.set(gprLocal(4));
+        e.get(l_val);
+        setReg(e, ins.rm, 8, ins.pfx.rex != 0);
+    }
+    bump(e);
+}
+
+fn emitLeave(e: *Emit, pc: u64) void {
+    // mov rsp,rbp; pop rbp, with the pop's read done first: a fault must
+    // leave rsp and rbp unchanged.
+    e.get(gprLocal(5));
+    e.set(l_va);
+    tlbRead(e, pc, 8);
+    memLoad(e, 8);
+    e.set(l_val);
+    e.get(gprLocal(5));
+    e.set(gprLocal(4));
+    e.get(gprLocal(4));
+    e.k64(8);
+    e.op(W.i64_add);
+    e.set(gprLocal(4));
+    e.get(l_val);
+    setReg(e, 5, 8, true);
+    bump(e);
+}
+
+fn emitCall(e: *Emit, ins: *const Insn, pc: u64) void {
+    const target = pc +% ins.len +% ins.imm;
+    e.k64(target);
+    e.set(l_npc);
+    e.get(gprLocal(4));
+    e.k64(8);
+    e.op(W.i64_sub);
+    e.set(l_va);
+    tlbWriteCheck(e, pc, 8);
+    e.k64(pc +% ins.len);
+    e.set(l_val);
+    e.get(l_va);
+    e.set(gprLocal(4));
+    memStore(e, 8);
+    bump(e);
+    e.k64(kind_done);
+    e.set(l_kind);
+    e.brExit();
+}
+
+fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const bits: u8 = sz * 8;
+    const mask: u64 = if (sz == 8) 63 else 31;
+    const count: u8 = @intCast(ins.imm & mask);
+    if (count == 0) {
+        bump(e);
+        return;
+    }
+    const m = sizeMask(sz);
+    const rex = ins.pfx.rex != 0;
+    const mem = ins.mem;
+    if (mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, sz);
+        memLoad(e, sz);
+        e.set(l_a);
+        tlbWriteCheck(e, pc, sz);
+    } else {
+        getReg(e, ins.rm, sz, rex);
+        e.set(l_a);
+    }
+    switch (ins.op) {
+        .shl => {
+            e.get(l_a);
+            e.k64(count);
+            e.op(W.i64_shl);
+            e.k64(m);
+            e.op(W.i64_and);
+            e.set(l_res);
+            // CF = bit (bits-count) of the old value.
+            e.get(l_a);
+            e.k64(bits - count);
+            e.op(W.i64_shr_u);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+        },
+        .shr => {
+            e.get(l_a);
+            e.k64(count);
+            e.op(W.i64_shr_u);
+            e.k64(m);
+            e.op(W.i64_and);
+            e.set(l_res);
+            e.get(l_a);
+            e.k64(count - 1);
+            e.op(W.i64_shr_u);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+        },
+        else => { // sar
+            e.get(l_a);
+            signExtend(e, bits);
+            e.set(l_b);
+            e.get(l_b);
+            e.k64(count);
+            e.op(W.i64_shr_s);
+            e.k64(m);
+            e.op(W.i64_and);
+            e.set(l_res);
+            e.get(l_b);
+            e.k64(count - 1);
+            e.op(W.i64_shr_u);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+        },
+    }
+    // CF condition is on the stack now.
+    e.k64(0);
+    e.set(l_t0);
+    flagOr(e, state.CF);
+    // OF is defined only when count == 1.
+    if (count == 1) {
+        switch (ins.op) {
+            .shl => {
+                e.get(l_res);
+                e.k64(signBit(sz));
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.op(W.i32_eqz);
+                e.get(l_t0);
+                e.k64(state.CF);
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.op(W.i32_eq);
+            },
+            .shr => {
+                e.get(l_a);
+                e.k64(signBit(sz));
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                e.op(W.i32_eqz);
+            },
+            else => e.k32(0),
+        }
+    } else e.k32(0);
+    flagOr(e, state.OF);
+    e.get(l_res);
+    e.k64(0xff);
+    e.op(W.i64_and);
+    e.op(W.i64_popcnt);
+    e.k64(1);
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    flagOr(e, state.PF);
+    e.get(l_res);
+    e.op(W.i64_eqz);
+    flagOr(e, state.ZF);
+    e.get(l_res);
+    e.k64(signBit(sz));
+    e.op(W.i64_and);
+    e.op(W.i64_eqz);
+    e.op(W.i32_eqz);
+    flagOr(e, state.SF);
+    updateFlags(e, arith_mask);
+    if (mem) {
+        e.get(l_res);
+        e.set(l_val);
+        memStore(e, sz);
+    } else {
+        e.get(l_res);
+        setReg(e, ins.rm, sz, rex);
+    }
+    bump(e);
+}
+
+fn emitCmov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const rex = ins.pfx.rex != 0;
+    readRm(e, ins, pc, next, sz);
+    e.set(l_val);
+    emitCond(e, ins.cc);
+    e.open(W.@"if", W.void_t);
+    e.get(l_val);
+    setReg(e, ins.reg, sz, rex);
+    e.close();
+    bump(e);
+}
+
+fn emitSetcc(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const rex = ins.pfx.rex != 0;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbWriteCheck(e, pc, 1);
+        emitCond(e, ins.cc);
+        e.op(W.i64_ext_u);
+        e.set(l_val);
+        memStore(e, 1);
+    } else {
+        emitCond(e, ins.cc);
+        e.op(W.i64_ext_u);
+        setReg(e, ins.rm, 1, rex);
     }
     bump(e);
 }
@@ -876,32 +1614,21 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
     const pc = entry.pc +% bi.off;
     const next = pc +% bi.len;
     switch (ins.op) {
-        .nop => bump(e),
-        .mov => {
-            if (ins.mem) {
-                if (ins.form == 3) emitLoad(e, ins, pc, next) else emitStore(e, ins, pc, next);
-                return;
-            }
-            const sz = ins.opsz;
-            const m = sizeMask(sz);
-            switch (ins.form) {
-                0, 1 => { // r/m <- reg
-                    getReg(e, ins.reg, sz);
-                    setReg(e, ins.rm, sz);
-                },
-                2, 3 => { // reg <- r/m
-                    getReg(e, ins.rm, sz);
-                    setReg(e, ins.reg, sz);
-                },
-                0xb8, 0xc6 => {
-                    e.k64(ins.imm & m);
-                    setReg(e, ins.rm, sz);
-                },
-                else => unreachable,
-            }
-            bump(e);
-        },
-        .add, .sub, .cmp => emitAlu(e, ins),
+        .nop, .endbr, .pause => bump(e),
+        .mov => emitMov(e, ins, pc, next),
+        .movzx, .movsx, .movsxd => emitMovx(e, ins, pc, next),
+        .lea => emitLea(e, ins, next),
+        .add, .sub, .and_, .or_, .xor_, .cmp => emitAlu(e, ins, pc, next),
+        .test_ => emitTest(e, ins, pc, next),
+        .inc, .dec => emitIncDec(e, ins, pc, next),
+        .neg, .not => emitNotNeg(e, ins, pc, next),
+        .shl, .shr, .sar => emitShift(e, ins, pc, next),
+        .cmovcc => emitCmov(e, ins, pc, next),
+        .setcc => emitSetcc(e, ins, pc, next),
+        .push => emitPush(e, ins, pc),
+        .pop => emitPop(e, ins, pc),
+        .call => emitCall(e, ins, pc),
+        .leave => emitLeave(e, pc),
         .jmp => {
             const target = next +% ins.imm;
             bump(e);
@@ -921,11 +1648,9 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
             e.get(gprLocal(4));
             e.set(l_va);
             tlbRead(e, pc, 8);
-            e.get(l_e);
-            e.mem(W.i64_load, 3, tlb_r_off + 8);
-            e.get(l_va);
-            e.op(W.i64_add);
-            e.mem(W.i64_load, 3, 0);
+            memLoad(e, 8);
+            e.set(l_val);
+            e.get(l_val);
             e.set(l_npc);
             e.get(gprLocal(4));
             e.k64(8);
@@ -977,6 +1702,12 @@ fn emitModule(entry: anytype, u: usize) ?usize {
     e.get(l_x);
     e.mem(W.i64_load32_u, 2, reg_eflags);
     e.set(l_flags);
+    e.get(l_x);
+    e.mem(W.i64_load, 3, @offsetOf(Regs, "fs_base"));
+    e.set(l_fs);
+    e.get(l_x);
+    e.mem(W.i64_load, 3, @offsetOf(Regs, "gs_base"));
+    e.set(l_gs);
     e.k64(0);
     e.set(l_ret);
     e.k64(kind_done);
@@ -1008,7 +1739,7 @@ fn emitModule(entry: anytype, u: usize) ?usize {
     e.close(); // loop (fallthrough from the last case leaves it)
     // After the last case: the prefix ended at u (or the block at u == n).
     if (u < entry.n) {
-        handBack(&e, entry.pc +% entry.ins[u].off);
+        handBack(&e, entry.pc +% entry.ins[u].off, kind_prefix);
     } else {
         e.k64(entry.pc +% entry.ins[u - 1].off +% entry.ins[u - 1].len);
         e.set(l_npc);
@@ -1053,6 +1784,7 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
     }
     const len = emitModule(entry, u) orelse {
         m.warm = 0;
+        stats.compile_fails += 1;
         return false;
     };
     const slot = allocSlot(m);
@@ -1060,10 +1792,13 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
         owner[slot] = 0;
         m.slot = 0;
         m.warm = 0;
+        stats.compile_fails += 1;
         return false;
     }
     m.slot = @intCast(slot + 1);
     m.len = @intCast(u);
     m.warm = 0;
+    stats.modules += 1;
+    stats.translated_insns += u;
     return true;
 }

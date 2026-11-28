@@ -246,9 +246,12 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
     const start = cpu.budget;
     var left = start;
     const icount0 = cpu.icount;
+    // JIT coverage: instructions retired by compiled code in this call.
+    var compiled: u64 = 0;
     defer {
         cpu.budget = left;
         cpu.icount = icount0 +% (start - left);
+        if (comptime jit.enabled) jit.endRun(start - left, compiled);
     }
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, regs.rip);
@@ -271,14 +274,21 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     const kind: u8 = @truncate(r & 0xff);
                     const retired: u64 = r >> 8;
                     left = left -| retired;
-                    if (kind == 1) {
+                    if (comptime jit.enabled) {
+                        compiled += retired;
+                        jit.noteCompiled(retired);
+                    }
+                    if (kind == jit.kind_prefix or kind >= jit.kind_hb_read) {
                         // Handed back before an op at regs.rip: the
                         // interpreter (or a new block) continues there.
+                        jit.noteHandback(kind);
                         jit.handback(regs.rip);
                         continue;
                     }
-                    if (kind == 2) {
-                        if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, regs.rip);
+                    if (kind == jit.kind_stop) {
+                        const pending = if (irq) |p| p.* != 0 else false;
+                        jit.noteStop(pending);
+                        if (pending) return stopEvent(cpu, .interrupt, .compiled, regs.rip);
                         if (left == 0) return stopEvent(cpu, .budget, .compiled, regs.rip);
                         continue;
                     }

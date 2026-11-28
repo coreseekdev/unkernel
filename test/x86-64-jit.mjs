@@ -59,7 +59,21 @@ async function runWasm(elf, { jit, flags = 0 } = {}) {
   const t0 = performance.now();
   const status = ex.kwh_run(BigInt(image.length), BigInt(argBytes.length), flags);
   const ms = performance.now() - t0;
-  return { status, out, err, jit: host.stats, ms };
+  return { status, out, err, jit: host.stats, ms, stats: readStats(ex, mem) };
+}
+
+const statNames = [
+  "modules", "compile_fails", "translated_insns", "entries", "compiled_insns", "interpreted_insns",
+  "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget",
+];
+function readStats(ex, mem) {
+  if (!ex.x86_jit_stats) return null;
+  const p = Number(ex.kwh_buf(12n * 8n));
+  const n = Number(ex.x86_jit_stats(BigInt(p)));
+  const a = new BigUint64Array(mem.buffer, p, n);
+  const out = {};
+  for (let i = 0; i < n; i++) out[statNames[i]] = a[i];
+  return out;
 }
 
 function runNative(elf, extra = []) {
@@ -104,29 +118,14 @@ if (compiles === 0) {
   failed++;
 }
 
-// ---- a loop that only uses the supported subset -----------------------------------
+// ---- hand-written static programs over the translated subset ----------------------
 //
-// movabs rax,0; movabs rcx,N; loop: add rax,1; mov [rsp-8],rax;
-// mov rdx,[rsp-8]; sub rcx,1; cmp rcx,0; jne loop; mov rdi,rdx;
-// movabs rax,60; syscall     (exit status = N & 0xff)
-function loopElf(n, jcc) {
-  const code = [];
-  const u8 = (v) => code.push(v & 0xff);
-  const u64 = (v) => {
-    for (let i = 0; i < 8; i++) u8(v / 2 ** (8 * i));
-  };
-  u8(0x48); u8(0xb8); u64(0); // movabs rax, 0
-  u8(0x48); u8(0xb9); u64(n); // movabs rcx, N
-  u8(0x48); u8(0x83); u8(0xc0); u8(1); // add rax, 1
-  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0xf8); // mov [rsp-8], rax
-  u8(0x48); u8(0x8b); u8(0x54); u8(0x24); u8(0xf8); // mov rdx, [rsp-8]
-  u8(0x48); u8(0x83); u8(0xe9); u8(1); // sub rcx, 1
-  u8(0x48); u8(0x83); u8(0xf9); u8(0); // cmp rcx, 0
-  u8(jcc); u8(0xe8); // jcc loop
-  u8(0x48); u8(0x89); u8(0xd7); // mov rdi, rdx
-  u8(0x48); u8(0xb8); u64(60); // movabs rax, 60
-  u8(0x0f); u8(0x05); // syscall
+// Each program is loaded as a one-segment ELF and run through the same wasm64
+// module with the JIT off (the interpreter) and on. Status and the exact
+// retired instruction count must match.
+const { writeFile } = await import("node:fs/promises");
 
+function elfFromCode(code) {
   const file = new Uint8Array(0x1000 + code.length);
   const dv = new DataView(file.buffer);
   file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
@@ -138,9 +137,8 @@ function loopElf(n, jcc) {
   dv.setUint16(52, 64, true); // ehsize
   dv.setUint16(54, 56, true); // phentsize
   dv.setUint16(56, 1, true); // phnum
-  // PT_LOAD at file offset 0x1000 / vaddr 0x401000, R+X
-  dv.setUint32(64, 1, true);
-  dv.setUint32(68, 5, true);
+  dv.setUint32(64, 1, true); // PT_LOAD
+  dv.setUint32(68, 5, true); // R+X
   dv.setBigUint64(72, 0x1000n, true);
   dv.setBigUint64(80, 0x401000n, true);
   dv.setBigUint64(88, 0x401000n, true);
@@ -151,14 +149,136 @@ function loopElf(n, jcc) {
   return file;
 }
 
-const N = 20_000_001;
-const expectedStatus = N & 0xff;
-const expectedInsns = 2 + 6 * N + 3;
-const { writeFile } = await import("node:fs/promises");
+function codeBuilder() {
+  const b = [];
+  const u8 = (v) => b.push(v & 0xff);
+  const u32 = (v) => {
+    for (let i = 0; i < 4; i++) u8(v / 2 ** (8 * i));
+  };
+  const u64 = (v) => {
+    let x = BigInt(v);
+    for (let i = 0; i < 8; i++) {
+      u8(Number(x & 255n));
+      x >>= 8n;
+    }
+  };
+  const movabs = (r, v) => {
+    u8(r >= 8 ? 0x49 : 0x48);
+    u8(0xb8 + (r & 7));
+    u64(v);
+  };
+  const fail = (msg) => {
+    console.error(`x86-64-jit code builder: ${msg}`);
+    failed++;
+  };
+  return { b, u8, u32, u64, movabs, fail };
+}
+function patch(code, at, disp, size) {
+  if (size === 4) for (let i = 0; i < 4; i++) code[at + i] = (disp >> (8 * i)) & 0xff;
+  else code[at] = disp & 0xff;
+}
 
-async function measure(name, jcc) {
+// movabs rax,0; movabs rcx,N; loop: add rax,1; mov [rsp-8],rax;
+// mov rdx,[rsp-8]; sub rcx,1; cmp rcx,0; jcc loop; mov rdi,rdx;
+// movabs rax,60; syscall     (exit status = N & 0xff)
+function loopCode(n, jcc) {
+  const { b, u8, u64, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(1, n);
+  u8(0x48); u8(0x83); u8(0xc0); u8(1); // add rax, 1
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0xf8); // mov [rsp-8], rax
+  u8(0x48); u8(0x8b); u8(0x54); u8(0x24); u8(0xf8); // mov rdx, [rsp-8]
+  u8(0x48); u8(0x83); u8(0xe9); u8(1); // sub rcx, 1
+  u8(0x48); u8(0x83); u8(0xf9); u8(0); // cmp rcx, 0
+  u8(jcc); const jp = b.length; u8(0);
+  const loopAt = 20;
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x48); u8(0x89); u8(0xd7); // mov rdi, rdx
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// One iteration uses lea, mov (mem), movzx, movsx, movsxd, add/sub/and/or/xor,
+// test, inc, dec, shl, shr, sar, memory add/sub, push, pop and two compares.
+// The 26-instruction body is longer than a decoded block and loops back into
+// the middle of the first one, so it also checks the interior back-edge stop.
+const mixBody = 26;
+function mixCode(n) {
+  const { b, u8, u64, movabs } = codeBuilder();
+  movabs(0, 0x11223344);
+  movabs(1, n);
+  movabs(2, 0x8000000000000001n);
+  movabs(8, 0);
+  const loopAt = b.length;
+  const ins = [
+    [0x4c,0x8d,0x4c,0x80,0x07], // lea r9,[rax+rax*4+7]
+    [0x4c,0x89,0x4c,0x24,0xf0], // mov [rsp-16],r9
+    [0x44,0x0f,0xb6,0x54,0x24,0xf0], // movzx r10d,byte [rsp-16]
+    [0x4c,0x0f,0xbf,0x5c,0x24,0xf0], // movsx r11,word [rsp-16]
+    [0x4c,0x63,0x64,0x24,0xf0], // movsxd r12,dword [rsp-16]
+    [0x4c,0x01,0xd0], // add rax,r10
+    [0x4c,0x31,0xd8], // xor rax,r11
+    [0x4c,0x09,0xe0], // or rax,r12
+    [0x48,0x21,0xd0], // and rax,rdx
+    [0x48,0xa9,0x01,0x00,0x00,0x00], // test rax,1
+    [0x48,0xff,0xc0], // inc rax
+    [0x48,0xff,0xca], // dec rdx
+    [0x48,0xd1,0xe0], // shl rax,1
+    [0x48,0xd1,0xe8], // shr rax,1
+    [0x48,0xd1,0xf8], // sar rax,1
+    [0x48,0x01,0x44,0x24,0xf0], // add [rsp-16],rax
+    [0x48,0x83,0x6c,0x24,0xf0,0x01], // sub qword [rsp-16],1
+    [0x4c,0x8b,0x6c,0x24,0xf0], // mov r13,[rsp-16]
+    [0x4d,0x01,0xe8], // add r8,r13
+    [0x50], // push rax
+    [0x41,0x59], // pop r9
+    [0x49,0x31,0xc1], // xor r9,rax
+    [0x4d,0x01,0xc8], // add r8,r9
+    [0x48,0x83,0xe9,0x01], // sub rcx,1
+    [0x48,0x83,0xf9,0x00], // cmp rcx,0
+    [0x75,0x00], // jne loop (patched)
+  ];
+  if (ins.length !== mixBody) { console.error("mix body mismatch"); failed++; }
+  for (const x of ins) for (const v of x) u8(v);
+  const jp = b.length - 1;
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7); // mov rdi,r8
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// call/ret: each iteration enters a function that pushes rbp, increments rax,
+// pops rbp and returns.
+const callPerIter = 9;
+function callCode(n) {
+  const { b, u8, u64, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(1, n);
+  const loopAt = b.length;
+  u8(0xe8); const callDisp = b.length; u8(0); u8(0); u8(0); u8(0);
+  u8(0x48); u8(0x83); u8(0xe9); u8(1); // sub rcx,1
+  u8(0x48); u8(0x83); u8(0xf9); u8(0); // cmp rcx,0
+  u8(0x75); const jp = b.length; u8(0);
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x48); u8(0x89); u8(0xc7); // mov rdi,rax
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  const funcAt = b.length;
+  u8(0x55); // push rbp
+  u8(0x48); u8(0x89); u8(0xe5); // mov rbp,rsp
+  u8(0x48); u8(0x83); u8(0xc0); u8(1); // add rax,1
+  u8(0xc9); // leave (mov rsp,rbp; pop rbp)
+  u8(0xc3); // ret
+  const d = funcAt - (callDisp + 4);
+  for (let i = 0; i < 4; i++) b[callDisp + i] = (d >> (8 * i)) & 0xff;
+  return b;
+}
+
+async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const path = join(prefix, "x86_64", `jitloop-${name}.elf`);
-  await writeFile(path, loopElf(N, jcc));
+  await writeFile(path, elfFromCode(code));
   const interp = await runWasm(path, { jit: false, flags: 1 });
   const jitted = await runWasm(path, { jit: true, flags: 1 });
   const stat = (s, key) => {
@@ -167,26 +287,35 @@ async function measure(name, jcc) {
   };
   const interpInsn = stat(interp.err, "instret");
   const jitInsn = stat(jitted.err, "instret");
-  console.log(`${name}: N=${N} expected=${expectedInsns.toLocaleString()} insns, status ${expectedStatus}`);
+  const share = jitted.stats
+    ? (100 * Number(jitted.stats.compiled_insns) / Number(jitted.stats.compiled_insns + jitted.stats.interpreted_insns)).toFixed(1)
+    : "?";
+  console.log(`${name}: expected=${expectedInsns.toLocaleString()} insns, status ${expectedStatus ?? "interpreter"}`);
   console.log(`  interpreter: status=${interp.status} insns=${interpInsn.toLocaleString()} ${interp.ms.toFixed(0)}ms (${(interpInsn / interp.ms / 1000).toFixed(1)} MIPS)`);
-  console.log(`  jit:         status=${jitted.status} insns=${jitInsn.toLocaleString()} ${jitted.ms.toFixed(0)}ms (${(jitInsn / jitted.ms / 1000).toFixed(1)} MIPS), ${jitted.jit.compiles} compiles, ${jitted.jit.bytes} bytes`);
+  console.log(`  jit:         status=${jitted.status} insns=${jitInsn.toLocaleString()} ${jitted.ms.toFixed(0)}ms (${(jitInsn / jitted.ms / 1000).toFixed(1)} MIPS), ${share}% compiled, ${jitted.jit.compiles} compiles`);
+  if (opts.printStats && jitted.stats) {
+    console.log(`  stats: modules=${jitted.stats.modules} translated=${jitted.stats.translated_insns} hb(prefix/read/write/code)=${jitted.stats.hb_prefix}/${jitted.stats.hb_read}/${jitted.stats.hb_write}/${jitted.stats.hb_code} stops(irq/budget)=${jitted.stats.stops_irq}/${jitted.stats.stops_budget}`);
+  }
+  const wantStatus = expectedStatus ?? interp.status;
   const ok =
-    interp.status === expectedStatus &&
-    jitted.status === expectedStatus &&
+    (expectedStatus === null || interp.status === expectedStatus) &&
+    jitted.status === wantStatus &&
     interpInsn === expectedInsns &&
     jitInsn === expectedInsns &&
     jitted.jit.compiles > 0 &&
     jitted.jit.errors.length === 0;
   if (!ok) {
-    console.error(`x86_64-jit ${name}: FAILED (interp status=${interp.status}, jit status=${jitted.status}, errors=${jitted.jit.errors.join("; ")})`);
+    console.error(`x86_64-jit ${name}: FAILED (interp status=${interp.status}, jit status=${jitted.status}, interp insns=${interpInsn}, jit insns=${jitInsn}, errors=${jitted.jit.errors.join("; ")})`);
     failed++;
   } else {
     console.log(`x86_64-jit ${name}: ok, jit is ${(interp.ms / jitted.ms).toFixed(2)}x faster`);
   }
 }
 
-// JNE (ZF) and JG (ZF/SF/OF) exercise different condition-code paths.
-await measure("jne", 0x75);
-await measure("jg", 0x7f);
+const N = 20_000_001;
+await measure("jne", loopCode(N, 0x75), N & 0xff, 2 + 6 * N + 3);
+await measure("jg", loopCode(N, 0x7f), N & 0xff, 2 + 6 * N + 3);
+await measure("mix", mixCode(2_000_001), null, 7 + mixBody * 2_000_001, { printStats: true });
+await measure("call", callCode(5_000_001), 5_000_001 & 0xff, 5 + callPerIter * 5_000_001);
 
 process.exit(failed === 0 ? 0 : 1);
