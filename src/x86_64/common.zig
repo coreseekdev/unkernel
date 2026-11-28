@@ -221,12 +221,12 @@ pub inline fn setFlag(r: *Regs, f: u64, on: bool) void {
     if (on) r.eflags |= f else r.eflags &= ~f;
 }
 
-fn parityFlag(v: u8) bool {
+inline fn parityFlag(v: u8) bool {
     return @popCount(v) & 1 == 0;
 }
 
 /// Logical results: CF = OF = 0, ZF/SF/PF from the result.
-pub fn flagsLogic(r: *Regs, sz: u8, res0: u64) void {
+pub inline fn flagsLogic(r: *Regs, sz: u8, res0: u64) void {
     const res = res0 & mask(sz);
     r.eflags = (r.eflags & ~(state.CF | state.OF | state.SF | state.ZF | state.PF | state.AF)) |
         (if (res == 0) state.ZF else 0) |
@@ -234,7 +234,7 @@ pub fn flagsLogic(r: *Regs, sz: u8, res0: u64) void {
         (if (parityFlag(@truncate(res))) state.PF else 0);
 }
 
-pub fn flagsAdd(r: *Regs, sz: u8, a0: u64, b0: u64, carry: u1) void {
+pub inline fn flagsAdd(r: *Regs, sz: u8, a0: u64, b0: u64, carry: u1) void {
     const m = mask(sz);
     const a = a0 & m;
     const b = b0 & m;
@@ -253,7 +253,7 @@ pub fn flagsAdd(r: *Regs, sz: u8, a0: u64, b0: u64, carry: u1) void {
         (if (parityFlag(@truncate(res))) state.PF else 0);
 }
 
-pub fn flagsSub(r: *Regs, sz: u8, a0: u64, b0: u64, borrow: u1) void {
+pub inline fn flagsSub(r: *Regs, sz: u8, a0: u64, b0: u64, borrow: u1) void {
     const m = mask(sz);
     const a = a0 & m;
     const b = b0 & m;
@@ -273,7 +273,7 @@ pub fn flagsSub(r: *Regs, sz: u8, a0: u64, b0: u64, borrow: u1) void {
 }
 
 /// INC/DEC: like ADD/SUB by 1 but CF is preserved.
-pub fn flagsIncDec(r: *Regs, sz: u8, a0: u64, dec: bool) void {
+pub inline fn flagsIncDec(r: *Regs, sz: u8, a0: u64, dec: bool) void {
     const m = mask(sz);
     const a = a0 & m;
     const res: u64 = if (dec) (a -% 1) & m else (a +% 1) & m;

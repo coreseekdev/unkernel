@@ -175,7 +175,7 @@ pub fn one(s: St, ins: *const Insn) Error!Exit {
 /// Effective address of a memory operand. `Insn` is stateless: the base and
 /// index registers are read now, and rip is the next instruction (run.zig
 /// advances it before exec), so a cached Insn can run at any later time.
-fn eaOf(s: St, ins: *const Insn) u64 {
+pub inline fn eaOf(s: St, ins: *const Insn) u64 {
     var ea: u64 = @bitCast(ins.disp);
     if (ins.rip_rel) {
         ea = s.r.rip +% ea;
@@ -187,19 +187,19 @@ fn eaOf(s: St, ins: *const Insn) u64 {
     return ea;
 }
 
-fn rmRead(s: St, ins: *const Insn, sz: u8) Error!u64 {
+inline fn rmRead(s: St, ins: *const Insn, sz: u8) Error!u64 {
     if (ins.mem) return common.readMem(s, eaOf(s, ins), sz, ins.pfx.seg);
     return common.regRead(s.r, ins.rm, sz, ins.pfx.rex != 0);
 }
 
-fn rmWrite(s: St, ins: *const Insn, sz: u8, v: u64) Error!void {
+inline fn rmWrite(s: St, ins: *const Insn, sz: u8, v: u64) Error!void {
     if (ins.mem) return common.writeMem(s, eaOf(s, ins), sz, ins.pfx.seg, v);
     common.regWrite(s.r, ins.rm, sz, ins.pfx.rex != 0, v);
 }
 
 // ---- ALU / test ------------------------------------------------------------------
 
-fn alu(s: St, ins: *const Insn) Error!Exit {
+inline fn alu(s: St, ins: *const Insn) Error!Exit {
     const sz = ins.opsz;
     var a: u64 = undefined;
     var b: u64 = undefined;
