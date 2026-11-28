@@ -906,18 +906,29 @@ fn stringOp(s: St, ins: *const Insn) Error!Exit {
         (ins.op == .lods and rep == 0xf3) or (ins.op == .scas and rep != 0) or (ins.op == .cmps and rep != 0);
     const count: u64 = if (have_rep) common.regRead(s.r, 1, if (addr32) 4 else 8, false) else 1;
     if (have_rep and count == 0) return .next;
-    // REP MOVSB/STOSB forward: copy/memset eight bytes per step when both
-    // sides stay in one page and the TLB has the translation. The per-byte
-    // fallback keeps the same register progress on a fault; overlapping
-    // MOVS (dst ahead of src) stays per byte.
-    if (have_rep and s.r.eflags & state.DF == 0 and ins.opsz == 1) {
+    // REP MOVS/STOS: move/memset up to a page per step while the range stays
+    // inside mapped pages (and, for MOVS, without a destination that would
+    // overwrite bytes the same step has not read yet). These batches cannot
+    // fault, so they keep their progress in locals; the per-element
+    // fallback below commits it first and keeps the exact fault semantics.
+    if (have_rep) {
         const width: u8 = if (addr32) 4 else 8;
         if (ins.op == .movs) {
-            try repMovsByte(s, ins, count, width);
+            switch (ins.opsz) {
+                1 => try repMovs(1, s, ins, count, width),
+                2 => try repMovs(2, s, ins, count, width),
+                4 => try repMovs(4, s, ins, count, width),
+                else => try repMovs(8, s, ins, count, width),
+            }
             return .next;
         }
         if (ins.op == .stos) {
-            try repStosByte(s, ins, count, width);
+            switch (ins.opsz) {
+                1 => try repStos(1, s, ins, count, width),
+                2 => try repStos(2, s, ins, count, width),
+                4 => try repStos(4, s, ins, count, width),
+                else => try repStos(8, s, ins, count, width),
+            }
             return .next;
         }
     }
@@ -966,60 +977,193 @@ fn stringOp(s: St, ins: *const Insn) Error!Exit {
 }
 
 
-/// Forward REP MOVSB with an 8-byte chunk fast path. Both chunk loads and
-/// stores happen only on TLB hits with no code page; otherwise one byte at
-/// a time through common.readMem/writeMem (which fault and track SMC).
-fn repMovsByte(s: St, ins: *const Insn, count: u64, width: u8) Error!void {
-    var n = count;
+/// A REP MOVS fast step copies up to one page (a multiple of eight bytes and
+/// of the element size). The whole step is inside pages the TLBs already map
+/// and no store in it can hit decoded code, so it cannot fault and it keeps
+/// its progress in locals; the per-element fallback commits `rsi`/`rdi`/`rcx`
+/// first and then uses common.readMem/writeMem, which fault and track SMC.
+///
+/// The destination must not overlap the source of the same step when it is
+/// ahead in DF=0 (behind in DF=1): a bulk step reads a word just before it
+/// writes it, so any closer overwrite would change the result. Overlap that
+/// only reaches a later step is fine: steps still run in program order, so
+/// the later step reads what the earlier store wrote, exactly as the
+/// per-element instruction would. That step size cap keeps every step exact
+/// while overlapping copies keep batching.
+fn repMovs(comptime e: u64, s: St, ins: *const Insn, count: u64, width: u8) Error!void {
+    const back = s.r.eflags & state.DF != 0;
     const sbase = common.segBase(s.r, ins.pfx.seg);
+    const step: u64 = if (back) 0 -% e else e;
+    var n = count;
+    var si = common.regRead(s.r, 6, width, false);
+    var di = common.regRead(s.r, 7, width, false);
+    // Set when the destination stays within eight bytes of the source in
+    // the direction per-element MOVS reads back: no bulk step can ever be
+    // exact (the distance is constant), so stop recomputing one.
+    var no_batch = false;
     while (n > 0) {
-        const si = common.regRead(s.r, 6, width, false);
-        const di = common.regRead(s.r, 7, width, false);
-        const sva = si +% sbase;
-        if (n >= 8 and (sva & 4095) <= 4088 and (di & 4095) <= 4088 and
-            !(di > sva and di -% sva < n))
-        {
-            if (s.m.readFast(sva, 8)) |sh| {
-                if (s.m.writeFast(di, 8)) |dh| {
-                    common.Cpu.hostWrite(u64, dh, common.Cpu.hostRead(u64, sh));
-                    common.regWrite(s.r, 6, width, false, si +% 8);
-                    common.regWrite(s.r, 7, width, false, di +% 8);
-                    n -= 8;
-                    common.regWrite(s.r, 1, width, false, n);
+        if (!no_batch) batch: {
+            const sva = si +% sbase;
+            // Bytes from the pointer to the edge of its page. With DF=1 the
+            // element occupies [si, si+e), so the step grows upward from
+            // `si` and the chunk starts e-1 bytes below the last element's
+            // start; `si + e` must still be inside the page.
+            var bytes: u64 = 0;
+            if (back) {
+                const so = sva & 4095;
+                const doff = di & 4095;
+                if (so + e <= 4096 and doff + e <= 4096) bytes = @min(so + e, doff + e);
+            } else {
+                bytes = @min(4096 - (sva & 4095), 4096 - (di & 4095));
+            }
+            // Cap at the distance to the source so the step cannot overwrite
+            // a byte it has not read (the direction that per-element MOVS
+            // reads back). The opposite direction and a gap of at least
+            // `bytes` are exact in bulk; see above.
+            if (back) {
+                if (di < sva) {
+                    const d = sva - di;
+                    if (d < bytes) bytes = d;
+                    if (d < 8) {
+                        no_batch = true;
+                        break :batch;
+                    }
+                }
+            } else {
+                if (di > sva) {
+                    const d = di - sva;
+                    if (d < bytes) bytes = d;
+                    if (d < 8) {
+                        no_batch = true;
+                        break :batch;
+                    }
+                }
+            }
+            bytes &= ~@as(u64, 7);
+            const fits = bytes / e;
+            if (n < fits) bytes = (n * e) & ~@as(u64, 7);
+            if (bytes < 8) break :batch;
+            const sb = if (back) sva -% (bytes - e) else sva;
+            const db = if (back) di -% (bytes - e) else di;
+            if (s.m.readFastLen(sb, bytes)) |sh| {
+                if (s.m.writeFastLen(db, bytes)) |dh| {
+                    if (back) copyBack(sh, dh, bytes) else copyFwd(sh, dh, bytes);
+                    const delta = if (back) 0 -% bytes else bytes;
+                    si = stepReg(si, delta, width);
+                    di = stepReg(di, delta, width);
+                    n -= bytes / e;
                     continue;
                 }
             }
         }
-        const v = try common.readMem(s, si, 1, ins.pfx.seg);
-        try common.writeMem(s, di, 1, 0, v);
-        common.regWrite(s.r, 6, width, false, si +% 1);
-        common.regWrite(s.r, 7, width, false, di +% 1);
-        n -= 1;
+        // One element through the exact access path.
+        common.regWrite(s.r, 6, width, false, si);
+        common.regWrite(s.r, 7, width, false, di);
         common.regWrite(s.r, 1, width, false, n);
+        const v = try common.readMem(s, si, e, ins.pfx.seg);
+        try common.writeMem(s, di, e, 0, v);
+        si = stepReg(si, step, width);
+        di = stepReg(di, step, width);
+        n -= 1;
     }
+    common.regWrite(s.r, 6, width, false, si);
+    common.regWrite(s.r, 7, width, false, di);
+    common.regWrite(s.r, 1, width, false, n);
 }
 
-/// Forward REP STOSB with an 8-byte chunk fast path (same rules).
-fn repStosByte(s: St, ins: *const Insn, count: u64, width: u8) Error!void {
-    const v = common.regRead(s.r, 0, 1, ins.pfx.rex != 0);
-    const word = v *% 0x0101_0101_0101_0101;
+/// REP STOS: same one-page fast step (only the destination page matters; the
+/// store pattern repeats the element, so no cross-element state).
+fn repStos(comptime e: u64, s: St, ins: *const Insn, count: u64, width: u8) Error!void {
+    const v = common.regRead(s.r, 0, ins.opsz, ins.pfx.rex != 0);
+    const pat: u64 = switch (e) {
+        1 => v *% 0x0101_0101_0101_0101,
+        2 => v *% 0x0001_0001_0001_0001,
+        4 => v *% 0x0000_0001_0000_0001,
+        else => v,
+    };
+    const back = s.r.eflags & state.DF != 0;
+    const step: u64 = if (back) 0 -% e else e;
     var n = count;
+    var di = common.regRead(s.r, 7, width, false);
     while (n > 0) {
-        const di = common.regRead(s.r, 7, width, false);
-        if (n >= 8 and (di & 4095) <= 4088) {
-            if (s.m.writeFast(di, 8)) |dh| {
-                common.Cpu.hostWrite(u64, dh, word);
-                common.regWrite(s.r, 7, width, false, di +% 8);
-                n -= 8;
-                common.regWrite(s.r, 1, width, false, n);
+        // DF=1 elements span [di, di+e); see repMovs.
+        var bytes: u64 = if (back) blk: {
+            const off = di & 4095;
+            break :blk if (off + e <= 4096) off + e else 0;
+        } else 4096 - (di & 4095);
+        bytes &= ~@as(u64, 7);
+        const fits = bytes / e;
+        if (n < fits) bytes = (n * e) & ~@as(u64, 7);
+        if (bytes >= 8) {
+            const db = if (back) di -% (bytes - e) else di;
+            if (s.m.writeFastLen(db, bytes)) |dh| {
+                fillQ(dh, bytes, pat);
+                di = stepReg(di, if (back) 0 -% bytes else bytes, width);
+                n -= bytes / e;
                 continue;
             }
         }
-        try common.writeMem(s, di, 1, 0, v);
-        common.regWrite(s.r, 7, width, false, di +% 1);
-        n -= 1;
+        common.regWrite(s.r, 7, width, false, di);
         common.regWrite(s.r, 1, width, false, n);
+        try common.writeMem(s, di, e, 0, v);
+        di = stepReg(di, step, width);
+        n -= 1;
     }
+    common.regWrite(s.r, 7, width, false, di);
+    common.regWrite(s.r, 1, width, false, n);
+}
+
+/// Advance a string-index register, zero-extending a 32-bit (address-size
+/// override) register the way common.regWrite does, so the fast loop's
+/// locals never lose the wrap at 4 GiB.
+inline fn stepReg(v: u64, delta: u64, width: u8) u64 {
+    const r = v +% delta;
+    return if (width == 4) r & 0xffff_ffff else r;
+}
+
+/// Rising-address 32-byte-then-8-byte copy of `bytes` (a multiple of eight,
+/// at least eight) between host addresses.
+inline fn copyFwd(sh: u64, dh: u64, bytes: u64) void {
+    var off: u64 = 0;
+    while (off + 32 <= bytes) : (off += 32) {
+        common.Cpu.hostWrite(u64, dh + off, common.Cpu.hostRead(u64, sh + off));
+        common.Cpu.hostWrite(u64, dh + off + 8, common.Cpu.hostRead(u64, sh + off + 8));
+        common.Cpu.hostWrite(u64, dh + off + 16, common.Cpu.hostRead(u64, sh + off + 16));
+        common.Cpu.hostWrite(u64, dh + off + 24, common.Cpu.hostRead(u64, sh + off + 24));
+    }
+    while (off < bytes) : (off += 8) {
+        common.Cpu.hostWrite(u64, dh + off, common.Cpu.hostRead(u64, sh + off));
+    }
+}
+
+/// Falling-address copy for DF=1: the highest word first, matching the
+/// per-element order (the guards rule out a step overwriting its own
+/// unread source, so only that global order matters).
+inline fn copyBack(sh: u64, dh: u64, bytes: u64) void {
+    var off = bytes;
+    while (off >= 32) {
+        off -= 32;
+        common.Cpu.hostWrite(u64, dh + off + 24, common.Cpu.hostRead(u64, sh + off + 24));
+        common.Cpu.hostWrite(u64, dh + off + 16, common.Cpu.hostRead(u64, sh + off + 16));
+        common.Cpu.hostWrite(u64, dh + off + 8, common.Cpu.hostRead(u64, sh + off + 8));
+        common.Cpu.hostWrite(u64, dh + off, common.Cpu.hostRead(u64, sh + off));
+    }
+    while (off >= 8) {
+        off -= 8;
+        common.Cpu.hostWrite(u64, dh + off, common.Cpu.hostRead(u64, sh + off));
+    }
+}
+
+/// Fill `bytes` (a multiple of eight) with `pat`, rising addresses.
+inline fn fillQ(dh: u64, bytes: u64, pat: u64) void {
+    var off: u64 = 0;
+    while (off + 32 <= bytes) : (off += 32) {
+        common.Cpu.hostWrite(u64, dh + off, pat);
+        common.Cpu.hostWrite(u64, dh + off + 8, pat);
+        common.Cpu.hostWrite(u64, dh + off + 16, pat);
+        common.Cpu.hostWrite(u64, dh + off + 24, pat);
+    }
+    while (off < bytes) : (off += 8) common.Cpu.hostWrite(u64, dh + off, pat);
 }
 
 // ---- compare-exchange / exchange-add --------------------------------------------
