@@ -18,9 +18,11 @@ const eager = rest.includes("--eager");
 const progress = rest.includes("--progress");
 const capArg = rest.find((a) => a.startsWith("--cap="));
 const cap = capArg ? BigInt(capArg.slice(6)) : 0n;
+const thrArg = rest.find((a) => a.startsWith("--thr="));
+const thr = thrArg ? Number(thrArg.slice(6)) : 0;
 const physArg = rest.find((a) => a.startsWith("--phys="));
 const phys = physArg ? BigInt(physArg.slice(7)) : 0n; // GiB
-const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--progress" && !a.startsWith("--cap=") && !a.startsWith("--phys="));
+const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--progress" && !a.startsWith("--cap=") && !a.startsWith("--phys=") && !a.startsWith("--thr="));
 if (!elfPath) {
   console.error("usage: node test/x86-64-7z-jit.mjs <prefix> <elf> [--nojit] [--eager] -- [args...]");
   process.exit(2);
@@ -65,6 +67,7 @@ new Uint8Array(mem.buffer, p, total).set(image, 0);
 new Uint8Array(mem.buffer, p + image.length, argv.length).set(argv, 0);
 if (cap !== 0n && ex.kwh_cap) ex.kwh_cap(cap);
 if (phys !== 0n && ex.kwh_phys) ex.kwh_phys(phys << 30n);
+if (thr !== 0 && ex.x86_jit_threshold) ex.x86_jit_threshold(thr);
 const t0 = performance.now();
 const status = ex.kwh_run(BigInt(image.length), BigInt(argv.length), progress ? 3 : 1);
 const ms = performance.now() - t0;
@@ -97,6 +100,13 @@ function readSseHist(ex, mem, which) {
   const n0 = 256;
   const p = Number(ex.kwh_buf(BigInt(n0 * 8)));
   const n = Number(ex.x86_jit_lead_sse_hist(BigInt(p), n0, which));
+  return Array.from(new BigUint64Array(mem.buffer, p, n));
+}
+
+function readWhy(ex, mem, which) {
+  if (!ex.x86_jit_why) return null;
+  const p = Number(ex.kwh_buf(32n));
+  const n = Number(ex.x86_jit_why(BigInt(p), 5, which));
   return Array.from(new BigUint64Array(mem.buffer, p, n));
 }
 
@@ -136,6 +146,20 @@ if (stats) {
     if (ih) {
       const it = ih.map((n, i) => [opNames[i], n]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
       if (it.length) console.log(`  top interpreted ops: ${it.map(([n, v]) => `${n}=${v}`).join(" ")}`);
+    }
+    if (ex.x86_jit_dbg) {
+      const p = Number(ex.kwh_buf(40n));
+      ex.x86_jit_dbg(BigInt(p), 5);
+      const a = new BigUint64Array(mem.buffer, p, 5);
+      console.log(`  decode warm: blocks=${a[0]} warm0=${a[1]} warm0hits=${a[2]} compileTry=${a[3]} compileFalse=${a[4]}`);
+    }
+    if (ex.x86_jit_why) {
+      const we = readWhy(ex, mem, 0);
+      const wi = readWhy(ex, mem, 1);
+      if (wi) {
+        const names = ["warm/cold", "parked", "u0-lead", "budget/skip", "fallback"];
+        console.log(`  why interpreted (insns/entries): ${names.map((n, i) => `${n}=${wi[i]}/${we[i]}`).join(" ")}`);
+      }
     }
     const ue = readU0Hist(ex, mem, 0);
     const ub = readU0Hist(ex, mem, 1);

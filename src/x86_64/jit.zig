@@ -90,6 +90,50 @@ var interp_hist: [op_count]u64 = @splat(0);
 /// Blocks whose first op has no translatable prefix (`compile` u == 0):
 /// entries, distinct decoded blocks, and interpreted instructions, by the
 /// first op. The last is what the block parks in the interpreter.
+/// Why a block ran in the interpreter, counted once per block entry with
+/// the number of instructions that entry executed: 0 warm/cold
+/// (slot==0, warm>0), 1 parked (slot==0, warm==0), 2 lead (u==0, a
+/// subset of parked), 3 budget/skip (slot!=0 but not entered), 4 the
+/// one-instruction fallback path (no cached block).
+var why_ins: [5]u64 = @splat(0);
+var why_ent: [5]u64 = @splat(0);
+var dbg_decode: u64 = 0;
+var dbg_warm0: u64 = 0;
+var dbg_warm0_hits: u64 = 0;
+var dbg_compile_try: u64 = 0;
+var dbg_compile_false: u64 = 0;
+
+pub inline fn noteDecode(w: u16) void {
+    dbg_decode += 1;
+    if (w == 0) dbg_warm0 += 1;
+}
+
+fn dbgExport(out: [*]u64, n: u32) callconv(.c) u32 {
+    const a = [_]u64{ dbg_decode, dbg_warm0, dbg_warm0_hits, dbg_compile_try, dbg_compile_false };
+    const len = @min(@as(usize, n), a.len);
+    for (0..len) |i| out[i] = a[i];
+    return @intCast(len);
+}
+
+pub inline fn noteWhy(why: u8, n: u64) void {
+    why_ent[why] += 1;
+    why_ins[why] += n;
+}
+
+fn whyExport(out: [*]u64, n: u32, which: u32) callconv(.c) u32 {
+    const src = if (which == 0) &why_ent else &why_ins;
+    const len = @min(@as(usize, n), src.len);
+    for (0..len) |i| out[i] = src[i];
+    return @intCast(len);
+}
+
+/// Test/measurement knob: interpreted entries before compiling (default
+/// 64). The host calls x86_jit_threshold before kwh_run.
+fn thresholdExport(t: u32) callconv(.c) void {
+    threshold_override = @intCast(@max(1, @min(t, 65535)));
+    threshold = threshold_override;
+}
+
 var lead_entry: [op_count]u64 = @splat(0);
 var lead_block: [op_count]u64 = @splat(0);
 var lead_ins: [op_count]u64 = @splat(0);
@@ -204,6 +248,9 @@ comptime {
         @export(&leadHistExport, .{ .name = "x86_jit_lead_hist" });
         @export(&leadSseHistExport, .{ .name = "x86_jit_lead_sse_hist" });
         @export(&sseNameExport, .{ .name = "x86_jit_sse_name" });
+        @export(&whyExport, .{ .name = "x86_jit_why" });
+        @export(&thresholdExport, .{ .name = "x86_jit_threshold" });
+        @export(&dbgExport, .{ .name = "x86_jit_dbg" });
     }
 }
 
@@ -267,7 +314,9 @@ extern "unkernel" fn kw_host_jit_free(slot: u32) void;
 
 var caps: u32 = 0;
 var available: bool = false;
-var threshold: u16 = 64;
+var threshold: u16 = 16;
+/// Set by x86_jit_threshold before kwh_run; init() re-applies it.
+var threshold_override: u16 = 0;
 var buf: [buf_size]u8 = undefined;
 var owner: [npool]usize = @splat(0);
 var hand: usize = 0;
@@ -310,7 +359,7 @@ pub fn init() void {
     // bit 0 available, bit 1 memory32 (not supported by this emitter),
     // bit 2 eager (compile on the first entry).
     available = caps & 1 != 0 and caps & 2 == 0;
-    threshold = if (caps & 4 != 0) 1 else 64;
+    threshold = if (threshold_override != 0) threshold_override else if (caps & 4 != 0) 1 else 16;
     for (0..npool) |i| {
         for (i + 1..npool) |j| {
             if (tableSlot(i) == tableSlot(j)) slots_ok = false;
@@ -340,6 +389,11 @@ fn freeSlot(i: usize) void {
     if (owner[i] != 0) {
         const m: *Meta = @ptrFromInt(owner[i]);
         m.slot = 0;
+        // The pool is smaller than the module working set. This is a live
+        // block losing its slot to a newer compile, not the block being
+        // retired: arm it so the next entry recompiles instead of parking
+        // it at warm == 0 forever (which left it interpreted permanently).
+        m.warm = 1;
         owner[i] = 0;
         kw_host_jit_free(tableSlot(i));
     }
@@ -384,12 +438,19 @@ pub fn maybeEnter(cpu: *Cpu, regs: *Regs, e: anytype, left: u64) ?u64 {
     if (!enabled or !available) return null;
     const m = &e.jx;
     if (m.slot == 0) {
-        if (m.warm == 0) return null;
+        if (m.warm == 0) {
+            dbg_warm0_hits += 1;
+            return null;
+        }
         if (m.warm > 1) {
             m.warm -= 1;
             return null;
         }
-        if (!compile(e, m, cpu)) return null;
+        dbg_compile_try += 1;
+        if (!compile(e, m, cpu)) {
+            dbg_compile_false += 1;
+            return null;
+        }
     }
     const u: u64 = m.len;
     if (left < u) return null;
