@@ -88,7 +88,7 @@ const block_insns = 24;
 /// Sets and ways of the decoded-block cache (4 MiB of BEntry: it is a
 /// module global; zeroed entries are unused). Two ways keep two hot blocks
 /// whose pcs share a set from evicting each other.
-const block_sets = 1024;
+const block_sets = 8192;
 const block_ways = 2;
 const BIns = struct {
     /// Offset of the instruction from the block's first byte.
@@ -243,7 +243,14 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
         cur +%= local.len;
         if (endsBlock(local.op) or (cur & 4095) == 0) break;
     }
-    if (n == 0) return null;
+    if (n == 0) {
+        // The victim's module was already dropped above. The entry's own
+        // instruction bytes were not touched (the loop wrote nothing), so
+        // re-arm it: without this the hot block stays valid with slot == 0
+        // and warm == 0 and is interpreted forever.
+        if (comptime jit.enabled) e.jx = .{ .warm = 1 };
+        return null;
+    }
     const first = (pc & 4095) >> 6;
     const last = ((cur - 1) & 4095) >> 6;
     var mask: u64 = 0;
@@ -267,7 +274,9 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
             jit.noteLeadBlock(e.ins[0].ins.op);
             if (e.ins[0].ins.op == .sse) jit.noteLeadSseBlock(e.ins[0].ins.sse);
         }
-        e.jx = .{ .warm = jit.warmStart() };
+        const w = jit.warmStart();
+        jit.noteDecode(w);
+        e.jx = .{ .warm = w };
     }
     return e;
 }
@@ -381,13 +390,24 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
             }
             var k: usize = 0;
             var brk = false;
+            var n_exec: u64 = 0;
             const lead = if (comptime jit.enabled) be.lead else false;
+            // Classify why this entry is interpreted. `maybeEnter` already
+            // declined, so slot==0 means warm/cold or parked; slot!=0 means
+            // the slice was too small or a hand-back skipped entry.
+            const why: u8 = if (comptime jit.enabled) blk: {
+                if (be.jx.slot != 0) break :blk 3;
+                if (be.lead) break :blk 2;
+                if (be.jx.warm > 0) break :blk 0;
+                break :blk 1;
+            } else 0;
             if (lead) jit.noteLeadEntry(be.ins[0].ins.op);
             while (k < be.n) {
                 const bi = &be.ins[k];
                 const at = be.pc + bi.off;
                 if (left == 0) {
                     regs.rip = at;
+                    if (comptime jit.enabled) jit.noteWhy(why, n_exec);
                     return stopEvent(cpu, .budget, .decoded, at);
                 }
                 s.icount = icount0 +% executed;
@@ -410,6 +430,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     .next => {
                         left -= 1;
                         executed += 1;
+                        n_exec += 1;
                         since_poll += 1;
                         if (wrote_code) {
                             brk = true;
@@ -421,6 +442,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     .jump => {
                         left -= 1;
                         executed += 1;
+                        n_exec += 1;
                         if (!wrote_code and followsInBlock(bi.ins.op)) {
                             const toff = regs.rip -% be.pc;
                             var j: usize = 0;
@@ -440,6 +462,8 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                         if (h.trap == .syscall) {
                             left -= 1; // SYSCALL retires; rip is already past it
                             executed += 1;
+                            n_exec += 1;
+                            if (comptime jit.enabled) jit.noteWhy(why, n_exec);
                             return event(cpu, .syscall, 0, 0, 0);
                         }
                         regs.rip = at;
@@ -457,6 +481,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                 };
                 if (brk) break;
             }
+            if (comptime jit.enabled) jit.noteWhy(why, n_exec);
             continue;
         }
         // The first instruction could not be cached (long, straddling or a
@@ -487,6 +512,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
             return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
         };
         cpu.priv.smc = 0;
+        if (comptime jit.enabled) jit.noteWhy(4, 1);
         switch (e) {
             .next => {
                 left -= 1;
