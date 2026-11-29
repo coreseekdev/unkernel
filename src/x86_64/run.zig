@@ -108,11 +108,25 @@ const BEntry = struct {
     n: u8 = 0,
     mask: u64 = 0,
     valid: bool = false,
+    /// Unique decode id (a re-decode gets a new one; a linked module uses it
+    /// to notice that its second block changed).
+    jid: u32 = 0,
+    /// Candidate linked block for the next compile (jit.zig): BEntry
+    /// pointer, its decode id, and the translated prefix length.
+    link: usize = 0,
+    link_jid: u32 = 0,
+    link_len: u8 = 0,
     /// `-Dx86-64-jit`: compiled module slot / countdown (jit.zig).
     jx: jit.Meta = .{},
     ins: [block_insns]BIns = @splat(.{}),
 };
 var bcache: [block_sets * block_ways]BEntry = @splat(std.mem.zeroes(BEntry));
+var jid_seq: u32 = 0;
+fn nextJid() u32 {
+    jid_seq +%= 1;
+    if (jid_seq == 0) jid_seq = 1;
+    return jid_seq;
+}
 /// Per set: the way a new block replaces (bumped on every replacement).
 var bvictim: [block_sets]u1 = @splat(0);
 
@@ -238,8 +252,30 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
     e.n = @intCast(n);
     e.mask = mask;
     e.valid = true;
+    e.jid = nextJid();
+    e.link = 0;
+    e.link_jid = 0;
+    e.link_len = 0;
     if (comptime jit.enabled) e.jx = .{ .warm = jit.warmStart() };
     return e;
+}
+
+/// If `be` ends in a direct call, find the cached target block and ask the
+/// JIT whether it is a straight-line leaf ending in `ret`. Fills the
+/// BEntry's link candidate for the next compile; never decodes a block (so
+/// it cannot evict `be`).
+fn prepareLink(cpu: *Cpu, be: *BEntry) void {
+    be.link = 0;
+    be.link_jid = 0;
+    be.link_len = 0;
+    const target = jit.linkTarget(be) orelse return;
+    if (target == be.pc) return;
+    const ea = cpu.execHostGen(target) catch return;
+    const p = blockGet(cpu, target, ea.host, ea.gen) orelse return;
+    const v = jit.linkPrefix(p) orelse return;
+    be.link = @intFromPtr(p);
+    be.link_jid = p.jid;
+    be.link_len = @intCast(v);
 }
 
 pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
@@ -270,6 +306,25 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
         if (entry == null) entry = blockDecode(s, ipc, host, ea.gen);
         if (entry) |be| {
             if (comptime jit.enabled) {
+                // A compiled module with a linked block must revalidate that
+                // block: its exec-TLB entry may have been evicted (the block
+                // itself is still fine) or its bytes/decoding may have
+                // changed. blockGet revalidates the raw bytes and updates
+                // the generation; a changed decode id drops the module.
+                if (be.jx.slot != 0 and be.jx.link != 0) {
+                    const l: *BEntry = @ptrFromInt(be.jx.link);
+                    var ok = false;
+                    if (cpu.execHostGen(l.pc)) |la| {
+                        if (blockGet(cpu, l.pc, la.host, la.gen)) |q| {
+                            ok = q == l and q.jid == be.jx.link_jid;
+                        }
+                    } else |_| {}
+                    if (!ok) {
+                        jit.drop(&be.jx);
+                        be.jx.warm = 1;
+                    }
+                }
+                if (be.jx.slot == 0) prepareLink(cpu, be);
                 if (jit.maybeEnter(cpu, regs, be, left)) |r| {
                     const kind: u8 = @truncate(r & 0xff);
                     const retired: u64 = r >> 8;

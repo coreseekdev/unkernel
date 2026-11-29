@@ -33,10 +33,16 @@ var cpu_block: [kw.KW_CPU_SIZE]u8 align(8) = undefined;
 var scratch: [48 << 20]u8 = undefined;
 var phys: ?[]align(4096) u8 = null;
 var phys_used: usize = 0;
-const phys_size = 512 << 20;
+var phys_size: usize = 512 << 20;
 
 export fn kwh_cap(n: u64) void {
     harness.cap_insn = n;
+}
+
+/// Grow the guest physical memory before the first kwh_run (7-Zip's larger
+/// dictionaries). Default 512 MiB; capped at 8 GiB.
+export fn kwh_phys(n: u64) void {
+    if (n >= 512 << 20 and n <= 8 << 30) phys_size = @intCast(n);
 }
 
 export fn kwh_buf(len: usize) ?[*]u8 {

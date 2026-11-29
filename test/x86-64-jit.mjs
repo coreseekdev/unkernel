@@ -30,10 +30,10 @@ if (bad.length) {
 
 const dec = new TextDecoder();
 
-async function runWasm(elf, { jit, flags = 0 } = {}) {
+async function runWasm(elf, { jit, flags = 0, eager = jit } = {}) {
   let out = "";
   let err = "";
-  const host = createJitHost({ available: jit, eager: jit, table: jit });
+  const host = createJitHost({ available: jit, eager, table: jit });
   const imports = {
     env: {
       host_write: (fd, ptr, len) => {
@@ -64,7 +64,7 @@ async function runWasm(elf, { jit, flags = 0 } = {}) {
 
 const statNames = [
   "modules", "compile_fails", "translated_insns", "entries", "compiled_insns", "interpreted_insns",
-  "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget",
+  "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget", "links",
 ];
 function readStats(ex, mem) {
   if (!ex.x86_jit_stats) return null;
@@ -449,11 +449,40 @@ function callIndCode(n) {
   return b;
 }
 
+// 8/16-bit SHL/SHR/SAR by immediate counts below the width.
+const smallBody = 10;
+function smallShiftCode(n) {
+  const { b, u8, u64, movabs } = codeBuilder();
+  movabs(0, 0x123456789abcn);
+  movabs(15, n);
+  movabs(8, 0);
+  const loopAt = b.length;
+  const body = [
+    [0xc0,0xe0,0x03], // shl al,3
+    [0xc0,0xe8,0x02], // shr al,2
+    [0xc0,0xf8,0x01], // sar al,1
+    [0x66,0xc1,0xe0,0x05], // shl ax,5
+    [0x66,0xc1,0xe8,0x03], // shr ax,3
+    [0x66,0xc1,0xf8,0x02], // sar ax,2
+    [0x49,0x01,0xc0], // add r8,rax
+    [0x49,0x83,0xef,0x01], // sub r15,1
+    [0x49,0x83,0xff,0x00], // cmp r15,0
+    [0x75,0x00], // jne loop (patched)
+  ];
+  for (const x of body) for (const v of x) u8(v);
+  const jp = b.length - 1;
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
 async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const path = join(prefix, "x86_64", `jitloop-${name}.elf`);
   await writeFile(path, elfFromCode(code));
   const interp = await runWasm(path, { jit: false, flags: 1 });
-  const jitted = await runWasm(path, { jit: true, flags: 1 });
+  const jitted = await runWasm(path, { jit: true, flags: 1, eager: opts.eager ?? true });
   const stat = (s, key) => {
     const m = s.match(new RegExp(`${key}=([0-9]+)`));
     return m ? Number(m[1]) : 0;
@@ -467,7 +496,7 @@ async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   console.log(`  interpreter: status=${interp.status} insns=${interpInsn.toLocaleString()} ${interp.ms.toFixed(0)}ms (${(interpInsn / interp.ms / 1000).toFixed(1)} MIPS)`);
   console.log(`  jit:         status=${jitted.status} insns=${jitInsn.toLocaleString()} ${jitted.ms.toFixed(0)}ms (${(jitInsn / jitted.ms / 1000).toFixed(1)} MIPS), ${share}% compiled, ${jitted.jit.compiles} compiles`);
   if (opts.printStats && jitted.stats) {
-    console.log(`  stats: modules=${jitted.stats.modules} translated=${jitted.stats.translated_insns} hb(prefix/read/write/code)=${jitted.stats.hb_prefix}/${jitted.stats.hb_read}/${jitted.stats.hb_write}/${jitted.stats.hb_code} stops(irq/budget)=${jitted.stats.stops_irq}/${jitted.stats.stops_budget}`);
+    console.log(`  stats: modules=${jitted.stats.modules} translated=${jitted.stats.translated_insns} hb(prefix/read/write/code)=${jitted.stats.hb_prefix}/${jitted.stats.hb_read}/${jitted.stats.hb_write}/${jitted.stats.hb_code} stops(irq/budget)=${jitted.stats.stops_irq}/${jitted.stats.stops_budget} links=${jitted.stats.links}`);
   }
   const wantStatus = expectedStatus ?? interp.status;
   const ok =
@@ -489,10 +518,11 @@ const N = 20_000_001;
 await measure("jne", loopCode(N, 0x75), N & 0xff, 2 + 6 * N + 3);
 await measure("jg", loopCode(N, 0x7f), N & 0xff, 2 + 6 * N + 3);
 await measure("mix", mixCode(2_000_001), null, 7 + mixBody * 2_000_001, { printStats: true });
-await measure("call", callCode(5_000_001), 5_000_001 & 0xff, 5 + callPerIter * 5_000_001);
+await measure("call", callCode(5_000_001), 5_000_001 & 0xff, 5 + callPerIter * 5_000_001, { eager: false, printStats: true });
 await measure("imul", imulCode(), null, null, { printStats: true });
 await measure("bits", bitsCode(), null, null, { printStats: true });
 await measure("rot", rotCode(200_000), null, 7 + rotBody * 200_000, { printStats: true });
 await measure("callind", callIndCode(5_000_001), 5_000_001 & 0xff, 6 + 9 * 5_000_001, { printStats: true });
+await measure("smallshift", smallShiftCode(500_000), null, 6 + smallBody * 500_000, { printStats: true });
 
 process.exit(failed === 0 ? 0 : 1);

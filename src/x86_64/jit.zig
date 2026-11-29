@@ -78,6 +78,7 @@ pub const Stats = extern struct {
     hb_code: u64 = 0,
     stops_irq: u64 = 0,
     stops_budget: u64 = 0,
+    links: u64 = 0,
 };
 
 var stats: Stats = .{};
@@ -124,6 +125,7 @@ fn statsExport(out: [*]u64) callconv(.c) u32 {
         &stats.modules,        &stats.compile_fails,     &stats.translated_insns, &stats.entries,
         &stats.compiled_insns, &stats.interpreted_insns, &stats.hb_prefix,        &stats.hb_read,
         &stats.hb_write,       &stats.hb_code,           &stats.stops_irq,        &stats.stops_budget,
+        &stats.links,
     };
     for (fields, 0..) |p, i| out[i] = p.*;
     return fields.len;
@@ -137,7 +139,7 @@ comptime {
 }
 
 const buf_size = 32 * 1024;
-const npool = 256;
+const npool = 4096;
 const reg_rip = @offsetOf(Regs, "rip");
 const reg_eflags = @offsetOf(Regs, "eflags");
 const tlb_r_off = jc.priv_off + @offsetOf(@FieldType(Cpu, "priv"), "tlb_r");
@@ -152,11 +154,16 @@ const JitFn = *const fn (x: u64, cpu: u64, irqp: u64, jl: u64) callconv(.c) u64;
 pub const Meta = extern struct {
     /// Pool entry + 1, 0 = not compiled.
     slot: u32 = 0,
-    /// Translated prefix length (instructions).
+    /// Translated prefix length (instructions, link included).
     len: u8 = 0,
-    _pad: u8 = 0,
+    /// Linked block prefix length.
+    link_len: u8 = 0,
     /// Compile countdown; 0 = never compile again.
     warm: u16 = 0,
+    /// Linked BEntry pointer and its decode id (0 = no link).
+    link: usize = 0,
+    link_jid: u32 = 0,
+    _pad2: u32 = 0,
 };
 
 // Locals of the generated function.
@@ -331,6 +338,8 @@ pub fn handback(pc: u64) void {
 
 // ---- wasm emitter ----------------------------------------------------------------
 
+const FlagKind = enum { none, add, sub, logic };
+
 const Emit = struct {
     pos: usize = 0,
     ok: bool = true,
@@ -338,6 +347,15 @@ const Emit = struct {
     loop_nest: u32 = 0,
     exit_nest: u32 = 0,
     block_nest: [32]u32 = @splat(0),
+    /// Lazy RFLAGS: the last full-flag register ALU op, whose flags are
+    /// materialised before a consumer, a partial writer, a hand-back or an
+    /// exit. Operands live in l_a/l_b/l_res (no intervening op clobbers
+    /// them; see deferFlags).
+    pending: FlagKind = .none,
+    pending_sz: u8 = 0,
+    /// Emitting the caller's last direct call of a linked module: push and
+    /// fall through into the linked callee instead of exiting.
+    link_call: bool = false,
 
     fn op(e: *Emit, b: u8) void {
         if (e.pos < buf_size) {
@@ -587,7 +605,16 @@ pub fn supported(ins: *const Insn) bool {
         .inc, .dec, .neg, .not => idOk(ins),
         .imul => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 2 or ins.form == 3),
         .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => ins.opsz == 4 or ins.opsz == 8,
-        .shl, .shr, .sar, .rol, .ror => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 0 or ins.form == 1),
+        .shl, .shr, .sar => blk: {
+            if (ins.opsz == 4 or ins.opsz == 8) break :blk ins.form == 0 or ins.form == 1;
+            if (ins.opsz != 1 and ins.opsz != 2) break :blk false;
+            // 8/16-bit: only an immediate count below the width (the
+            // runtime count >= width paths are handed back).
+            const bits: u8 = ins.opsz * 8;
+            if (ins.form != 0) break :blk false;
+            break :blk (ins.imm & 31) < bits;
+        },
+        .rol, .ror => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 0 or ins.form == 1),
         .cmovcc => (ins.opsz == 4 or ins.opsz == 8) and !isAh(ins.opsz, ins.pfx.rex != 0, ins.reg),
         .setcc => ins.opsz == 1,
         .jmp => !ins.pfx.opsz16,
@@ -603,6 +630,32 @@ pub fn supported(ins: *const Insn) bool {
         .pop => ins.opsz == 8 and ins.form == 0x58 and !ins.mem,
         else => false,
     };
+}
+
+/// Target pc of a block whose last instruction is a direct call, or null.
+pub fn linkTarget(e: anytype) ?u64 {
+    if (e.n == 0) return null;
+    const k: usize = e.n - 1;
+    const ins = &e.ins[k].ins;
+    if (ins.op != .call or ins.has_modrm or ins.pfx.opsz16) return null;
+    return e.pc +% e.ins[k].off +% e.ins[k].len +% ins.imm;
+}
+
+/// Prefix length of a linkable callee: a supported straight-line prefix
+/// (no jmp/jcc/call before its first ret) ending in ret, else null.
+pub fn linkPrefix(p: anytype) ?usize {
+    var i: usize = 0;
+    while (i < p.n and supported(&p.ins[i].ins)) i += 1;
+    if (i == 0) return null;
+    var j: usize = 0;
+    while (j < i) : (j += 1) {
+        switch (p.ins[j].ins.op) {
+            .ret => return if (p.ins[j].ins.imm == 0) j + 1 else null,
+            .jmp, .jcc, .call, .loop, .loope, .loopne, .jrcxz => return null,
+            else => {},
+        }
+    }
+    return null;
 }
 
 // ---- flag helpers ----------------------------------------------------------------
@@ -840,6 +893,17 @@ fn emitFlagsCarry(e: *Emit, sz: u8, add: bool) void {
     e.op(W.i32_eqz);
     flagOr(e, state.OF);
     updateFlags(e, arith_mask);
+}
+
+/// Materialise deferred RFLAGS for the pending full-flag register op.
+fn materialize(e: *Emit) void {
+    switch (e.pending) {
+        .none => {},
+        .add => emitFlags(e, e.pending_sz, true),
+        .sub => emitFlags(e, e.pending_sz, false),
+        .logic => emitFlagsLogic(e, e.pending_sz),
+    }
+    e.pending = .none;
 }
 
 /// CF = OF = AF = 0; ZF, SF, PF from l_res (logical ops and TEST).
@@ -1304,9 +1368,7 @@ fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         }
     }
 
-    if (ins.op == .adc or ins.op == .sbb) {
-        emitFlagsCarry(e, sz, ins.op == .adc);
-    } else if (logic) {
+    if (logic) {
         e.get(l_a);
         e.get(l_b);
         e.op(switch (ins.op) {
@@ -1317,7 +1379,21 @@ fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.k64(m);
         e.op(W.i64_and);
         e.set(l_res);
-        emitFlagsLogic(e, sz);
+        if (ins.mem) {
+            emitFlagsLogic(e, sz);
+        } else {
+            e.pending = .logic;
+            e.pending_sz = sz;
+        }
+    } else if (ins.op == .adc or ins.op == .sbb) {
+        e.get(l_a);
+        e.get(l_b);
+        e.op(if (ins.op == .adc) W.i64_add else W.i64_sub);
+        e.tee(l_t1);
+        e.k64(m);
+        e.op(W.i64_and);
+        e.set(l_res);
+        emitFlagsCarry(e, sz, ins.op == .adc);
     } else {
         e.get(l_a);
         e.get(l_b);
@@ -1326,7 +1402,12 @@ fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.k64(m);
         e.op(W.i64_and);
         e.set(l_res);
-        emitFlags(e, sz, ins.op == .add);
+        if (ins.mem) {
+            emitFlags(e, sz, ins.op == .add);
+        } else {
+            e.pending = if (ins.op == .add) .add else .sub;
+            e.pending_sz = sz;
+        }
     }
     if (ins.op == .cmp) {
         bump(e);
@@ -1368,7 +1449,12 @@ fn emitTest(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.k64(m);
     e.op(W.i64_and);
     e.set(l_res);
-    emitFlagsLogic(e, sz);
+    if (ins.mem) {
+        emitFlagsLogic(e, sz);
+    } else {
+        e.pending = .logic;
+        e.pending_sz = sz;
+    }
     bump(e);
 }
 
@@ -1780,6 +1866,7 @@ fn emitCall(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.get(l_t2);
     e.set(l_npc);
     bump(e);
+    if (e.link_call) return; // fall through into the linked callee
     e.k64(kind_done);
     e.set(l_kind);
     e.brExit();
@@ -2067,7 +2154,21 @@ fn emitSetcc(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     bump(e);
 }
 
+/// Ops that leave a pending flag producer intact: full-flag register ALU
+/// writers (which replace it) and operations that neither read flags nor
+/// use l_a/l_b/l_res nor can hand back.
+fn deferFlags(ins: *const Insn) bool {
+    return switch (ins.op) {
+        .add, .sub, .and_, .or_, .xor_, .cmp, .test_ => !ins.mem,
+        .mov, .movzx, .movsx, .movsxd => !ins.mem,
+        .lea, .nop, .endbr, .pause => true,
+        else => false,
+    };
+}
+
 fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
+    const bi0 = &entry.ins[k];
+    if (!deferFlags(&bi0.ins)) materialize(e);
     const bi = &entry.ins[k];
     const ins = &bi.ins;
     const pc = entry.pc +% bi.off;
@@ -2138,7 +2239,7 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
 
 // ---- module ----------------------------------------------------------------------
 
-fn emitModule(entry: anytype, u: usize) ?usize {
+fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     var e: Emit = .{};
     e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
     // type 0: (i64 i64 i64 i64) -> i64
@@ -2205,9 +2306,16 @@ fn emitModule(entry: anytype, u: usize) ?usize {
 
     for (0..u) |k| {
         e.close(); // end of block k
+        e.link_call = link != null and k + 1 == u;
         emitInsn(&e, entry, u, k);
+        e.link_call = false;
+    }
+    if (link) |p| {
+        var j: usize = 0;
+        while (j < v) : (j += 1) emitInsn(&e, p, v, j);
     }
     e.close(); // loop (fallthrough from the last case leaves it)
+    materialize(&e);
     // After the last case: the prefix ended at u (or the block at u == n).
     if (u < entry.n) {
         handBack(&e, entry.pc +% entry.ins[u].off, kind_prefix);
@@ -2253,7 +2361,16 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
         m.warm = 0;
         return false;
     }
-    const len = emitModule(entry, u) orelse {
+    var lp: ?@TypeOf(entry) = null;
+    var v: usize = 0;
+    if (entry.link != 0 and u == entry.n and linkTarget(entry) != null) {
+        const p: @TypeOf(entry) = @ptrFromInt(entry.link);
+        if ((linkPrefix(p) orelse 0) == entry.link_len and entry.link_len != 0) {
+            lp = p;
+            v = entry.link_len;
+        }
+    }
+    const len = emitModule(entry, u, lp, v) orelse {
         m.warm = 0;
         stats.compile_fails += 1;
         return false;
@@ -2267,9 +2384,13 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
         return false;
     }
     m.slot = @intCast(slot + 1);
-    m.len = @intCast(u);
+    m.len = @intCast(u + v);
+    m.link = if (lp != null) entry.link else 0;
+    m.link_jid = if (lp != null) entry.link_jid else 0;
+    m.link_len = @intCast(v);
     m.warm = 0;
     stats.modules += 1;
-    stats.translated_insns += u;
+    stats.translated_insns += u + v;
+    if (lp != null) stats.links += 1;
     return true;
 }
