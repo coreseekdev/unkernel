@@ -79,6 +79,27 @@ function readHist(ex, mem) {
   return Array.from(a);
 }
 
+function readU0Hist(ex, mem, which) {
+  if (!ex.x86_jit_lead_hist) return null;
+  const p = Number(ex.kwh_buf(BigInt(opNames.length * 8)));
+  const n = Number(ex.x86_jit_lead_hist(BigInt(p), opNames.length, which));
+  return Array.from(new BigUint64Array(mem.buffer, p, n));
+}
+
+function sseName(ex, idx) {
+  const p = Number(ex.kwh_buf(32n));
+  const n = Number(ex.x86_jit_sse_name(idx, BigInt(p), 32));
+  return new TextDecoder().decode(new Uint8Array(mem.buffer, p, n));
+}
+
+function readSseHist(ex, mem, which) {
+  if (!ex.x86_jit_lead_sse_hist) return null;
+  const n0 = 256;
+  const p = Number(ex.kwh_buf(BigInt(n0 * 8)));
+  const n = Number(ex.x86_jit_lead_sse_hist(BigInt(p), n0, which));
+  return Array.from(new BigUint64Array(mem.buffer, p, n));
+}
+
 function readInterpHist(ex, mem) {
   if (!ex.x86_jit_interp_hist) return null;
   const p = Number(ex.kwh_buf(BigInt(opNames.length * 8)));
@@ -115,6 +136,21 @@ if (stats) {
     if (ih) {
       const it = ih.map((n, i) => [opNames[i], n]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
       if (it.length) console.log(`  top interpreted ops: ${it.map(([n, v]) => `${n}=${v}`).join(" ")}`);
+    }
+    const ue = readU0Hist(ex, mem, 0);
+    const ub = readU0Hist(ex, mem, 1);
+    const ui = readU0Hist(ex, mem, 2);
+    if (ui) {
+      const rows = ui.map((n, i) => [opNames[i], n, ue[i], ub[i]]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
+      if (rows.length) {
+        console.log(`  u0 mirrored ops (insns/entries/blocks): ${rows.map(([n, v, e, b]) => `${n}=${v}/${e}/${b}`).join(" ")}`);
+      }
+      const si = readSseHist(ex, mem, 1);
+      const sb = readSseHist(ex, mem, 0);
+      if (si) {
+        const sr = si.map((n, i) => [sseName(ex, i), n, sb[i]]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 10);
+        if (sr.length) console.log(`  u0 SSE starts (insns/blocks): ${sr.map(([n, v, b]) => `${n}=${v}/${b}`).join(" ")}`);
+      }
     }
   }
 }
