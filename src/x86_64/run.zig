@@ -95,6 +95,8 @@ const BIns = struct {
     off: u16 = 0,
     len: u8 = 0,
     raw: u64 = 0,
+    /// Bytes 8..len-1 of an instruction longer than 8 bytes.
+    raw2: u64 = 0,
     ins: decode.Insn = .{},
 };
 const BEntry = struct {
@@ -140,20 +142,26 @@ inline fn bIndex(pc: u64) usize {
     return @intCast((((pc >> 1) ^ (pc >> 13)) & (block_sets - 1)) * block_ways);
 }
 
-fn rawMatch(host: u64, raw: u64, len: u8) bool {
-    const mask: u64 = if (len == 8) 0xffff_ffff_ffff_ffff else (@as(u64, 1) << @intCast(len * 8)) - 1;
+fn rawMatch(host: u64, raw: u64, raw2: u64, len: u8) bool {
+    const mask: u64 = if (len >= 8) 0xffff_ffff_ffff_ffff else (@as(u64, 1) << @intCast(len * 8)) - 1;
     // An 8-byte read would leave the page in its last bytes (a block may end
     // there: decode only refuses an instruction that itself crosses the
     // page). Read exactly len bytes then, so those blocks are cached too
     // instead of falling back to the one-instruction path on every entry.
-    if ((host & 4095) + 8 > 4096) {
-        var cur: u64 = 0;
+    if (len > 8 or (host & 4095) + 8 > 4096) {
+        var lo: u64 = 0;
+        var hi: u64 = 0;
         var i: u8 = 0;
         while (i < len) : (i += 1) {
-            const sh: u6 = @intCast(i * 8);
-            cur |= @as(u64, Cpu.hostRead(u8, host + i)) << sh;
+            const b = Cpu.hostRead(u8, host + i);
+            if (i < 8) lo |= @as(u64, b) << @intCast(i * 8) else hi |= @as(u64, b) << @intCast((i - 8) * 8);
         }
-        return ((cur ^ raw) & mask) == 0;
+        if (((lo ^ raw) & mask) != 0) return false;
+        if (len > 8) {
+            const hmask: u64 = if (len == 16) 0xffff_ffff_ffff_ffff else (@as(u64, 1) << @intCast((len - 8) * 8)) - 1;
+            if (((hi ^ raw2) & hmask) != 0) return false;
+        }
+        return true;
     }
     const cur: u64 = switch (len) {
         1 => Cpu.hostRead(u8, host),
@@ -178,7 +186,7 @@ fn blockGet(cpu: *Cpu, pc: u64, host: u64, gen: u64) ?*BEntry {
         if (e.tgen == gen) return e;
         var off: u64 = 0;
         for (e.ins[0..@as(usize, e.n)]) |*bi| {
-            if (!rawMatch(host + off, bi.raw, bi.len)) {
+            if (!rawMatch(host + off, bi.raw, bi.raw2, bi.len)) {
                 e.valid = false;
                 break;
             }
@@ -236,9 +244,17 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
         const off = cur & 4095;
         s.r.rip = cur; // decode.one starts at r.rip
         decode.one(s, &local) catch break;
-        if (local.len == 0 or local.len > 8) break;
+        if (local.len == 0 or local.len > 15) break;
         if (off + local.len > 4096) break;
-        e.ins[n] = .{ .off = @intCast(cur - pc), .len = local.len, .raw = local.raw, .ins = local };
+        var raw2: u64 = 0;
+        if (local.len > 8) {
+            const ih = host + (cur - pc);
+            var j: u8 = 8;
+            while (j < local.len) : (j += 1) {
+                raw2 |= @as(u64, Cpu.hostRead(u8, ih + j)) << @intCast((j - 8) * 8);
+            }
+        }
+        e.ins[n] = .{ .off = @intCast(cur - pc), .len = local.len, .raw = local.raw, .raw2 = raw2, .ins = local };
         n += 1;
         cur +%= local.len;
         if (endsBlock(local.op) or (cur & 4095) == 0) break;
