@@ -322,6 +322,7 @@ pub const Cpu = extern struct {
     // ---- TLB ------------------------------------------------------------------
 
     pub fn flushAll(self: *Cpu) void {
+        if (is_x86_64) x86_state.code_epoch +%= 1;
         // Volatile stores: keep LLVM from turning this into a memset call.
         inline for (.{ &self.priv.tlb_r, &self.priv.tlb_w }) |tlb| {
             const p: [*]volatile Tlb = tlb;
@@ -336,6 +337,10 @@ pub const Cpu = extern struct {
 
     pub fn flushRange(self: *Cpu, start: u64, end: u64) void {
         if (end <= start) return;
+        // A TLB flush alone does not change code bytes: the harness bumps
+        // `code_epoch` when it unmaps or reprotects a range, and codeStore
+        // does when a store hits a decoded page. Page-fault flushes are hot
+        // (one per demand fault) and must not invalidate every linked module.
         const first = start >> page_shift;
         const last = (end - 1) >> page_shift;
         if (last - first >= tlb_n) return self.flushAll();
@@ -386,6 +391,7 @@ pub const Cpu = extern struct {
             }
         }
         self.priv.smc = 1;
+        if (is_x86_64) x86_state.code_epoch +%= 1;
     }
 
     /// Host address of the page mapped at `va` (any permission), without a
@@ -635,6 +641,7 @@ pub const Cpu = extern struct {
         if (m.key != page | 1 and m.key != mark_wild) return false;
         const bits = chunkMask(host & page_mask, len);
         if (m.mask & bits != 0) {
+            if (is_x86_64) x86_state.code_epoch +%= 1;
             m.mask &= ~bits;
             for (&self.priv.tlb_x) |*e| {
                 if (e.gen != 0 and (m.key == mark_wild or (e.tag << page_shift) +% e.add == page))
@@ -651,7 +658,10 @@ pub const Cpu = extern struct {
         count(self, "resets", 1);
         // The x86-64 decoded-block cache lives outside kw_cpu (run.zig);
         // retire its entries along with the block table.
-        if (is_x86_64) x86_state.bcache_epoch +%= 1;
+        if (is_x86_64) {
+            x86_state.bcache_epoch +%= 1;
+            x86_state.code_epoch +%= 1;
+        }
         if (stats_on) for (&self.priv.blocks) |*b| a64_tier.axLost(self, b, true);
         if (jc.enabled) jc.releaseAll(self);
         // Volatile stores: no memset import in the wasm object.

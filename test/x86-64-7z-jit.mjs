@@ -79,6 +79,14 @@ function readHist(ex, mem) {
   return Array.from(a);
 }
 
+function readInterpHist(ex, mem) {
+  if (!ex.x86_jit_interp_hist) return null;
+  const p = Number(ex.kwh_buf(BigInt(opNames.length * 8)));
+  const n = Number(ex.x86_jit_interp_hist(BigInt(p), opNames.length));
+  const a = new BigUint64Array(mem.buffer, p, n);
+  return Array.from(a);
+}
+
 const names = [
   "modules", "compile_fails", "translated_insns", "entries", "compiled_insns", "interpreted_insns",
   "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget", "links",
@@ -103,6 +111,11 @@ if (stats) {
   if (hist) {
     const top = hist.map((n, i) => [opNames[i], n]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
     if (top.length) console.log(`  top prefix hand-backs: ${top.map(([n, v]) => `${n}=${v}`).join(" ")}`);
+    const ih = readInterpHist(ex, mem);
+    if (ih) {
+      const it = ih.map((n, i) => [opNames[i], n]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
+      if (it.length) console.log(`  top interpreted ops: ${it.map(([n, v]) => `${n}=${v}`).join(" ")}`);
+    }
   }
 }
 console.log(`host: compiles=${host.stats.compiles} frees=${host.stats.frees} bytes=${host.stats.bytes} compileMs=${(Number(host.stats.compileNs) / 1e6).toFixed(1)}`);

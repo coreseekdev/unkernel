@@ -86,6 +86,17 @@ var stats: Stats = .{};
 /// Dynamic prefix hand-backs by the first untranslated op (decode.Op).
 const op_count = @typeInfo(decode.Op).@"enum".fields.len;
 var hb_hist: [op_count]u64 = @splat(0);
+var interp_hist: [op_count]u64 = @splat(0);
+
+pub inline fn noteInterp(op: decode.Op) void {
+    interp_hist[@intFromEnum(op)] += 1;
+}
+
+fn interpHistExport(out: [*]u64, n: u32) callconv(.c) u32 {
+    const len = @min(@as(usize, n), op_count);
+    for (0..len) |i| out[i] = interp_hist[i];
+    return @intCast(len);
+}
 
 pub fn notePrefix(e: anytype) void {
     const u: usize = e.jx.len;
@@ -135,6 +146,7 @@ comptime {
     if (enabled) {
         @export(&statsExport, .{ .name = "x86_jit_stats" });
         @export(&histExport, .{ .name = "x86_jit_handback_hist" });
+        @export(&interpHistExport, .{ .name = "x86_jit_interp_hist" });
     }
 }
 
@@ -164,6 +176,8 @@ pub const Meta = extern struct {
     link: usize = 0,
     link_jid: u32 = 0,
     _pad2: u32 = 0,
+    /// x86_64.state.code_epoch when the link was validated.
+    link_epoch: u64 = 0,
 };
 
 // Locals of the generated function.
@@ -186,6 +200,7 @@ const l_val = 15;
 const l_fs = 16;
 const l_gs = 17;
 const l_t2 = 18;
+const l_pcf = 19;
 const l_idx = 36; // i32
 const n_i64_locals = 32; // locals 4..35
 
@@ -338,7 +353,7 @@ pub fn handback(pc: u64) void {
 
 // ---- wasm emitter ----------------------------------------------------------------
 
-const FlagKind = enum { none, add, sub, logic };
+const FlagKind = enum { none, add, sub, logic, shift };
 
 const Emit = struct {
     pos: usize = 0,
@@ -346,7 +361,7 @@ const Emit = struct {
     nest: u32 = 0,
     loop_nest: u32 = 0,
     exit_nest: u32 = 0,
-    block_nest: [32]u32 = @splat(0),
+    block_nest: [64]u32 = @splat(0),
     /// Lazy RFLAGS: the last full-flag register ALU op, whose flags are
     /// materialised before a consumer, a partial writer, a hand-back or an
     /// exit. Operands live in l_a/l_b/l_res (no intervening op clobbers
@@ -604,6 +619,7 @@ pub fn supported(ins: *const Insn) bool {
         .test_ => idOk(ins),
         .inc, .dec, .neg, .not => idOk(ins),
         .imul => (ins.opsz == 4 or ins.opsz == 8) and (ins.form == 2 or ins.form == 3),
+        .cmpxchg => idOk(ins),
         .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => ins.opsz == 4 or ins.opsz == 8,
         .shl, .shr, .sar => blk: {
             if (ins.opsz == 4 or ins.opsz == 8) break :blk ins.form == 0 or ins.form == 1;
@@ -646,16 +662,7 @@ pub fn linkTarget(e: anytype) ?u64 {
 pub fn linkPrefix(p: anytype) ?usize {
     var i: usize = 0;
     while (i < p.n and supported(&p.ins[i].ins)) i += 1;
-    if (i == 0) return null;
-    var j: usize = 0;
-    while (j < i) : (j += 1) {
-        switch (p.ins[j].ins.op) {
-            .ret => return if (p.ins[j].ins.imm == 0) j + 1 else null,
-            .jmp, .jcc, .call, .loop, .loope, .loopne, .jrcxz => return null,
-            else => {},
-        }
-    }
-    return null;
+    return if (i == 0) null else i;
 }
 
 // ---- flag helpers ----------------------------------------------------------------
@@ -902,6 +909,34 @@ fn materialize(e: *Emit) void {
         .add => emitFlags(e, e.pending_sz, true),
         .sub => emitFlags(e, e.pending_sz, false),
         .logic => emitFlagsLogic(e, e.pending_sz),
+        .shift => {
+            e.k64(0);
+            e.set(l_t0);
+            e.get(l_pcf);
+            e.op(W.i32_wrap);
+            flagOr(e, state.CF);
+            e.get(l_t2);
+            e.op(W.i32_wrap);
+            flagOr(e, state.OF);
+            e.get(l_res);
+            e.k64(0xff);
+            e.op(W.i64_and);
+            e.op(W.i64_popcnt);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            flagOr(e, state.PF);
+            e.get(l_res);
+            e.op(W.i64_eqz);
+            flagOr(e, state.ZF);
+            e.get(l_res);
+            e.k64(signBit(e.pending_sz));
+            e.op(W.i64_and);
+            e.op(W.i64_eqz);
+            e.op(W.i32_eqz);
+            flagOr(e, state.SF);
+            updateFlags(e, arith_mask);
+        },
     }
     e.pending = .none;
 }
@@ -1228,15 +1263,6 @@ fn bump(e: *Emit) void {
 
 // ---- branch ----------------------------------------------------------------------
 
-fn findInsn(entry: anytype, u: usize, target: u64) ?usize {
-    var i: usize = 0;
-    while (i < u) : (i += 1) {
-        const pc = entry.pc +% entry.ins[i].off;
-        if (pc == target) return i;
-    }
-    return null;
-}
-
 /// Stop before the next iteration at `pc`: a backward branch may target an
 /// instruction after the block's first one (a prologue outside the loop),
 /// so re-entering the block start would re-execute instructions that are
@@ -1268,13 +1294,13 @@ fn backEdgeCheck(e: *Emit, pc: u64, u: u64) void {
     e.close();
 }
 
-fn emitBranch(e: *Emit, entry: anytype, u: usize, k: usize, target: u64, next: u64) void {
+fn emitBranch(e: *Emit, ctx: anytype, k: usize, target: u64, next: u64) void {
     if (target == next) return;
-    if (findInsn(entry, u, target)) |t| {
+    if (ctx.find(target)) |t| {
         if (t > k) {
             e.brTo(e.block_nest[t]);
         } else {
-            backEdgeCheck(e, target, u);
+            backEdgeCheck(e, target, ctx.n);
             e.k32(@intCast(t));
             e.set(l_idx);
             e.brTo(e.loop_nest);
@@ -2060,25 +2086,15 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.op(W.@"else");
     e.k32(0);
     e.close();
-    flagOr(e, state.OF);
-    e.get(l_res);
-    e.k64(0xff);
-    e.op(W.i64_and);
-    e.op(W.i64_popcnt);
+    // Defer the shift flags: store CF/OF (0/1) and materialise later.
+    e.op(W.i64_ext_u);
+    e.set(l_t2);
+    e.get(l_t0);
     e.k64(1);
     e.op(W.i64_and);
-    e.op(W.i64_eqz);
-    flagOr(e, state.PF);
-    e.get(l_res);
-    e.op(W.i64_eqz);
-    flagOr(e, state.ZF);
-    e.get(l_res);
-    e.k64(signBit(sz));
-    e.op(W.i64_and);
-    e.op(W.i64_eqz);
-    e.op(W.i32_eqz);
-    flagOr(e, state.SF);
-    updateFlags(e, arith_mask);
+    e.set(l_pcf);
+    e.pending = .shift;
+    e.pending_sz = sz;
     if (mem) {
         e.get(l_res);
         e.set(l_val);
@@ -2089,6 +2105,54 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     }
     bump(e);
     e.close();
+}
+
+/// CMPXCHG: compare the accumulator with r/m; equal -> r/m = src, ZF=1;
+/// otherwise accumulator = r/m, ZF=0. Other flags are unchanged. A memory
+/// destination with an equal comparison probes the write TLB before any
+/// flag or register changes.
+fn emitCmpxchg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    const rex = ins.pfx.rex != 0;
+    readRm(e, ins, pc, next, sz);
+    e.set(l_b);
+    getReg(e, 0, sz, rex);
+    e.set(l_a);
+    e.get(l_a);
+    e.get(l_b);
+    e.op(W.i64_eq);
+    e.open(W.@"if", W.void_t);
+    if (ins.mem) {
+        // Probe the store before any flag or register change.
+        tlbWriteCheck(e, pc, sz);
+        getReg(e, ins.reg, sz, rex);
+        e.set(l_val);
+        memStore(e, sz);
+    } else {
+        getReg(e, ins.reg, sz, rex);
+        setReg(e, ins.rm, sz, rex);
+    }
+    e.op(W.@"else");
+    e.get(l_b);
+    setReg(e, 0, sz, rex);
+    e.close();
+    // ZF = (acc == dst), other flags preserved. Recompute the comparison:
+    // the store path's TLB probe reuses l_t0, and l_a/l_b still hold the
+    // pre-instruction operands.
+    e.get(l_a);
+    e.get(l_b);
+    e.op(W.i64_eq);
+    e.op(W.i64_ext_u);
+    e.k64(state.ZF);
+    e.op(W.i64_mul);
+    e.set(l_t0);
+    e.get(l_flags);
+    e.k64(~state.ZF);
+    e.op(W.i64_and);
+    e.get(l_t0);
+    e.op(W.i64_or);
+    e.set(l_flags);
+    bump(e);
 }
 
 fn emitCmov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -2166,13 +2230,11 @@ fn deferFlags(ins: *const Insn) bool {
     };
 }
 
-fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
-    const bi0 = &entry.ins[k];
-    if (!deferFlags(&bi0.ins)) materialize(e);
-    const bi = &entry.ins[k];
-    const ins = &bi.ins;
-    const pc = entry.pc +% bi.off;
-    const next = pc +% bi.len;
+fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
+    const ins = ctx.ins(k);
+    if (!deferFlags(ins)) materialize(e);
+    const pc = ctx.pc(k);
+    const next = pc +% ctx.len(k);
     switch (ins.op) {
         .nop, .endbr, .pause => bump(e),
         .mov => emitMov(e, ins, pc, next),
@@ -2183,6 +2245,7 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
         .inc, .dec => emitIncDec(e, ins, pc, next),
         .neg, .not => emitNotNeg(e, ins, pc, next),
         .imul => emitImul(e, ins, pc, next),
+        .cmpxchg => emitCmpxchg(e, ins, pc, next),
         .bsf, .bsr, .tzcnt, .lzcnt, .popcnt => emitBitScan(e, ins, pc, next),
         .shl, .shr, .sar, .rol, .ror => emitShift(e, ins, pc, next),
         .cmovcc => emitCmov(e, ins, pc, next),
@@ -2203,7 +2266,7 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
             } else {
                 const target = next +% ins.imm;
                 bump(e);
-                emitBranch(e, entry, u, k, target, next);
+                emitBranch(e, ctx, k, target, next);
             }
         },
         .jcc => {
@@ -2212,7 +2275,7 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
             if (target == next) return; // not taken and taken are the same
             emitCond(e, ins.cc);
             e.open(W.@"if", W.void_t);
-            emitBranch(e, entry, u, k, target, next);
+            emitBranch(e, ctx, k, target, next);
             e.close();
         },
         .ret => {
@@ -2240,6 +2303,36 @@ fn emitInsn(e: *Emit, entry: anytype, u: usize, k: usize) void {
 // ---- module ----------------------------------------------------------------------
 
 fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
+    const Ctx = struct {
+        m0: @TypeOf(entry),
+        u: usize,
+        m1: ?@TypeOf(entry),
+        v: usize,
+        n: usize,
+        fn local(c: *const @This(), k: usize) usize {
+            return if (k < c.u) k else k - c.u;
+        }
+        fn member(c: *const @This(), k: usize) @TypeOf(entry) {
+            return if (k < c.u) c.m0 else c.m1.?;
+        }
+        fn pc(c: *const @This(), k: usize) u64 {
+            const m = c.member(k);
+            return m.pc +% m.ins[c.local(k)].off;
+        }
+        fn ins(c: *const @This(), k: usize) *const Insn {
+            return &c.member(k).ins[c.local(k)].ins;
+        }
+        fn len(c: *const @This(), k: usize) u64 {
+            return c.member(k).ins[c.local(k)].len;
+        }
+        fn find(c: *const @This(), target: u64) ?usize {
+            var k: usize = 0;
+            while (k < c.n) : (k += 1) if (c.pc(k) == target) return k;
+            return null;
+        }
+    };
+    const m1: ?@TypeOf(entry) = if (link) |p| p else null;
+    const ctx: Ctx = .{ .m0 = entry, .u = u, .m1 = m1, .v = v, .n = u + v };
     var e: Emit = .{};
     e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
     // type 0: (i64 i64 i64 i64) -> i64
@@ -2291,33 +2384,38 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     e.exit_nest = e.nest;
     e.open(W.loop, W.void_t);
     e.loop_nest = e.nest;
-    var kk: usize = u;
+    var kk: usize = ctx.n;
     while (kk > 0) {
         kk -= 1;
         e.open(W.block, W.void_t);
         e.block_nest[kk] = e.nest;
     }
-    // dispatch: depth k is block k (block 0 is innermost)
+    // dispatch: depth k is flat case k (the caller first, then the callee)
     e.get(l_idx);
     e.op(W.br_table);
-    e.uleb(u);
-    for (0..u) |k| e.uleb(k);
-    e.uleb(u - 1);
+    e.uleb(ctx.n);
+    for (0..ctx.n) |k| e.uleb(k);
+    e.uleb(ctx.n - 1);
 
-    for (0..u) |k| {
-        e.close(); // end of block k
+    for (0..ctx.n) |k| {
+        e.close(); // end of case k
         e.link_call = link != null and k + 1 == u;
-        emitInsn(&e, entry, u, k);
+        emitInsn(&e, &ctx, k);
         e.link_call = false;
-    }
-    if (link) |p| {
-        var j: usize = 0;
-        while (j < v) : (j += 1) emitInsn(&e, p, v, j);
     }
     e.close(); // loop (fallthrough from the last case leaves it)
     materialize(&e);
-    // After the last case: the prefix ended at u (or the block at u == n).
-    if (u < entry.n) {
+    if (m1) |p| {
+        if (v < p.n) {
+            handBack(&e, p.pc +% p.ins[v].off, kind_prefix);
+        } else {
+            e.k64(p.pc +% p.ins[v - 1].off +% p.ins[v - 1].len);
+            e.set(l_npc);
+            e.k64(kind_done);
+            e.set(l_kind);
+            e.brExit();
+        }
+    } else if (u < entry.n) {
         handBack(&e, entry.pc +% entry.ins[u].off, kind_prefix);
     } else {
         e.k64(entry.pc +% entry.ins[u - 1].off +% entry.ins[u - 1].len);
@@ -2387,6 +2485,7 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
     m.len = @intCast(u + v);
     m.link = if (lp != null) entry.link else 0;
     m.link_jid = if (lp != null) entry.link_jid else 0;
+    m.link_epoch = if (lp != null) entry.link_epoch else 0;
     m.link_len = @intCast(v);
     m.warm = 0;
     stats.modules += 1;

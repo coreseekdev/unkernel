@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const kw = @import("kw_h");
+const xstate = @import("state.zig");
 
 pub const Host = struct {
     write: *const fn (fd: i32, bytes: []const u8) void,
@@ -177,6 +178,7 @@ pub const Machine = struct {
             } else s.* = pte_resv | protPte(prot);
         }
         kw.kw_flush_tlb_range(m.cpu, start, end);
+        xstate.code_epoch +%= 1;
     }
 
     fn unmap(m: *Machine, start: u64, end: u64) void {
@@ -185,6 +187,7 @@ pub const Machine = struct {
             if (m.slot(va, false)) |s| s.* = 0;
         }
         kw.kw_flush_tlb_range(m.cpu, start, end);
+        xstate.code_epoch +%= 1;
     }
 
     fn protect(m: *Machine, start: u64, end: u64, prot: u64) void {
@@ -194,6 +197,7 @@ pub const Machine = struct {
             if (s.* & (pte_v | pte_resv) != 0) s.* = (s.* & ~prot_bits) | protPte(prot);
         }
         kw.kw_flush_tlb_range(m.cpu, start, end);
+        xstate.code_epoch +%= 1;
     }
 
     fn populate(m: *Machine, s: *u64) void {

@@ -116,6 +116,7 @@ const BEntry = struct {
     link: usize = 0,
     link_jid: u32 = 0,
     link_len: u8 = 0,
+    link_epoch: u64 = 0,
     /// `-Dx86-64-jit`: compiled module slot / countdown (jit.zig).
     jx: jit.Meta = .{},
     ins: [block_insns]BIns = @splat(.{}),
@@ -268,6 +269,7 @@ fn prepareLink(cpu: *Cpu, be: *BEntry) void {
     be.link = 0;
     be.link_jid = 0;
     be.link_len = 0;
+    be.link_epoch = xstate.code_epoch;
     const target = jit.linkTarget(be) orelse return;
     if (target == be.pc) return;
     const ea = cpu.execHostGen(target) catch return;
@@ -276,6 +278,7 @@ fn prepareLink(cpu: *Cpu, be: *BEntry) void {
     be.link = @intFromPtr(p);
     be.link_jid = p.jid;
     be.link_len = @intCast(v);
+    be.link_epoch = xstate.code_epoch;
 }
 
 pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
@@ -311,7 +314,13 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                 // itself is still fine) or its bytes/decoding may have
                 // changed. blockGet revalidates the raw bytes and updates
                 // the generation; a changed decode id drops the module.
-                if (be.jx.slot != 0 and be.jx.link != 0) {
+                if (be.jx.slot != 0 and be.jx.link != 0 and be.jx.link_epoch != xstate.code_epoch) {
+                    // Code was written, a range was unmapped/reprotected or
+                    // the cache was reset since this module was emitted:
+                    // revalidate the linked block once, then trust it until
+                    // the epoch changes again. The inlined callee is a copy of
+                    // its instructions, so a block-table slot being reused
+                    // (or its TLB entry evicted) does not matter.
                     const l: *BEntry = @ptrFromInt(be.jx.link);
                     var ok = false;
                     if (cpu.execHostGen(l.pc)) |la| {
@@ -319,7 +328,9 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                             ok = q == l and q.jid == be.jx.link_jid;
                         }
                     } else |_| {}
-                    if (!ok) {
+                    if (ok) {
+                        be.jx.link_epoch = xstate.code_epoch;
+                    } else {
                         jit.drop(&be.jx);
                         be.jx.warm = 1;
                     }
@@ -362,6 +373,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     return stopEvent(cpu, .budget, .decoded, at);
                 }
                 s.icount = icount0 +% (start - left);
+                if (comptime jit.enabled) jit.noteInterp(bi.ins.op);
                 regs.rip = at +% bi.len;
                 const e = exec.one(s, &bi.ins) catch {
                     regs.rip = at;
@@ -440,6 +452,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
             };
         }
         s.icount = icount0 +% (start - left);
+        if (comptime jit.enabled) jit.noteInterp(local.op);
         regs.rip = ipc +% local.len;
         const e = exec.one(s, &local) catch {
             regs.rip = ipc;
