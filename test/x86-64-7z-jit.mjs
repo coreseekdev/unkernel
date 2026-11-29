@@ -18,7 +18,9 @@ const eager = rest.includes("--eager");
 const progress = rest.includes("--progress");
 const capArg = rest.find((a) => a.startsWith("--cap="));
 const cap = capArg ? BigInt(capArg.slice(6)) : 0n;
-const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--progress" && !a.startsWith("--cap="));
+const physArg = rest.find((a) => a.startsWith("--phys="));
+const phys = physArg ? BigInt(physArg.slice(7)) : 0n; // GiB
+const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--progress" && !a.startsWith("--cap=") && !a.startsWith("--phys="));
 if (!elfPath) {
   console.error("usage: node test/x86-64-7z-jit.mjs <prefix> <elf> [--nojit] [--eager] -- [args...]");
   process.exit(2);
@@ -62,6 +64,7 @@ if (!p) {
 new Uint8Array(mem.buffer, p, total).set(image, 0);
 new Uint8Array(mem.buffer, p + image.length, argv.length).set(argv, 0);
 if (cap !== 0n && ex.kwh_cap) ex.kwh_cap(cap);
+if (phys !== 0n && ex.kwh_phys) ex.kwh_phys(phys << 30n);
 const t0 = performance.now();
 const status = ex.kwh_run(BigInt(image.length), BigInt(argv.length), progress ? 3 : 1);
 const ms = performance.now() - t0;
@@ -78,7 +81,7 @@ function readHist(ex, mem) {
 
 const names = [
   "modules", "compile_fails", "translated_insns", "entries", "compiled_insns", "interpreted_insns",
-  "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget",
+  "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget", "links",
 ];
 let stats = null;
 if (ex.x86_jit_stats) {
