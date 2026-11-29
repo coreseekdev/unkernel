@@ -83,6 +83,11 @@ pub const Priv = extern struct {
 /// in, and a new CPU or a restored snapshot retires every entry at once.
 pub var bcache_epoch: u64 = 0;
 
+/// Bumped by any store into a page holding decoded code, any exec-TLB
+/// flush/remap and any cache reset. A linked JIT module trusts its linked
+/// block while this is unchanged; otherwise it revalidates the block.
+pub var code_epoch: u64 = 0;
+
 /// RFLAGS bits this CPU models.
 pub const CF: u64 = 1 << 0;
 pub const PF: u64 = 1 << 2;

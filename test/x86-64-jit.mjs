@@ -478,6 +478,126 @@ function smallShiftCode(n) {
   return b;
 }
 
+// Deferred shift flags survive a following MOV (a non-flag instruction):
+// SHL sets CF, MOV copies, JNC consumes CF; SHR sets ZF, MOV copies, JNZ
+// consumes ZF; an 8-bit SHL/JC checks the narrow width too.
+function shiftFlagsCode(n) {
+  const { b, u8, u32, movabs } = codeBuilder();
+  movabs(0, 0x8000000000000001);
+  movabs(15, n);
+  const loopAt = b.length;
+  const body = [
+    [0x48,0xd1,0xe0], // shl rax,1
+    [0x48,0x89,0xc2], // mov rdx,rax
+    [0x73,0x04], // jnc +4
+    [0x49,0x83,0xc0,0x01], // add r8,1
+    [0x48,0xd1,0xe8], // shr rax,1
+    [0x48,0x89,0xc1], // mov rcx,rax
+    [0x75,0x04], // jnz +4
+    [0x49,0x83,0xc0,0x64], // add r8,100
+    [0xc0,0xe0,0x01], // shl al,1
+    [0x88,0xc2], // mov dl,al
+    [0x72,0x04], // jc +4
+    [0x49,0x83,0xc0,0x02], // add r8,2
+    [0x49,0x83,0xef,0x01], // sub r15,1
+    [0x49,0x83,0xff,0x00], // cmp r15,0
+    [0x0f,0x85,0x00,0x00,0x00,0x00], // jne rel32 loop (patched)
+  ];
+  for (const x of body) for (const v of x) u8(v);
+  const jp = b.length - 4;
+  const d = loopAt - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7); // mov rdi,r8
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// A linked callee with its own branchy loop (push rbp; rbx=3; add rax;
+// sub/cmp/jne; leave; ret), called N times.
+const callBranchPerIter = 21;
+function callBranchCode(n) {
+  const { b, u8, u32, u64, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(15, n);
+  const loopAt = b.length;
+  u8(0xe8); const callDisp = b.length; u8(0); u8(0); u8(0); u8(0);
+  u8(0x49); u8(0x83); u8(0xef); u8(1); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0); // cmp r15,0
+  u8(0x75); const jp = b.length; u8(0);
+  b[jp] = (loopAt - (jp + 1)) & 0xff;
+  u8(0x48); u8(0x89); u8(0xc7); // mov rdi,rax
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  const funcAt = b.length;
+  u8(0x55); // push rbp
+  u8(0x48); u8(0x89); u8(0xe5); // mov rbp,rsp
+  u8(0x48); u8(0xc7); u8(0xc3); u32(3); // mov rbx,3
+  const flAt = b.length;
+  u8(0x48); u8(0x83); u8(0xc0); u8(1); // add rax,1
+  u8(0x48); u8(0x83); u8(0xeb); u8(1); // sub rbx,1
+  u8(0x48); u8(0x83); u8(0xfb); u8(0); // cmp rbx,0
+  u8(0x75); const flp = b.length; u8(0);
+  b[flp] = (flAt - (flp + 1)) & 0xff;
+  u8(0xc9); // leave
+  u8(0xc3); // ret
+  const d = funcAt - (callDisp + 4);
+  for (let i = 0; i < 4; i++) b[callDisp + i] = (d >> (8 * i)) & 0xff;
+  return b;
+}
+
+// CMPXCHG 64-bit register, 64-bit memory and 32-bit register, equal and
+// not-equal paths; SETZ folds ZF into the checksum.
+function cmpxchgCode(n) {
+  const { b, u8, u32, u64, movabs } = codeBuilder();
+  movabs(8, 0);
+  movabs(15, n);
+  const loopAt = b.length;
+  const ins = [
+    [0x48,0xc7,0xc0,0x05,0x00,0x00,0x00], // mov rax,5
+    [0x48,0xc7,0xc3,0x05,0x00,0x00,0x00], // mov rbx,5
+    [0x48,0xc7,0xc1,0x07,0x00,0x00,0x00], // mov rcx,7
+    [0x48,0x0f,0xb1,0xcb], // cmpxchg rbx,rcx (equal)
+    [0x0f,0x94,0xc2], // setz dl
+    [0x49,0x01,0xd0], // add r8,rdx
+    [0x48,0xc7,0xc3,0x06,0x00,0x00,0x00], // mov rbx,6
+    [0x48,0x0f,0xb1,0xcb], // cmpxchg rbx,rcx (not equal)
+    [0x0f,0x94,0xc2], // setz dl
+    [0x49,0x01,0xd0], // add r8,rdx
+    [0x49,0x01,0xd8], // add r8,rbx
+    [0x49,0x01,0xc0], // add r8,rax
+    [0x48,0xc7,0xc0,0x11,0x00,0x00,0x00], // mov rax,0x11
+    [0x48,0x89,0x44,0x24,0xf8], // mov [rsp-8],rax
+    [0x48,0xc7,0xc1,0x22,0x00,0x00,0x00], // mov rcx,0x22
+    [0x48,0x0f,0xb1,0x4c,0x24,0xf8], // cmpxchg [rsp-8],rcx (equal)
+    [0x0f,0x94,0xc2], // setz dl
+    [0x49,0x01,0xd0], // add r8,rdx
+    [0x48,0xc7,0xc0,0x11,0x00,0x00,0x00], // mov rax,0x11
+    [0x48,0x0f,0xb1,0x4c,0x24,0xf8], // cmpxchg [rsp-8],rcx (not equal)
+    [0x0f,0x94,0xc2], // setz dl
+    [0x49,0x01,0xd0], // add r8,rdx
+    [0x49,0x01,0xc0], // add r8,rax
+    [0xb8,0x05,0x00,0x00,0x00], // mov eax,5
+    [0xbb,0x05,0x00,0x00,0x00], // mov ebx,5
+    [0xb9,0x07,0x00,0x00,0x00], // mov ecx,7
+    [0x0f,0xb1,0xcb], // cmpxchg ebx,ecx (equal)
+    [0x0f,0x94,0xc2], // setz dl
+    [0x49,0x01,0xd0], // add r8,rdx
+    [0x49,0x01,0xd8], // add r8,rbx
+    [0x49,0x83,0xef,0x01], // sub r15,1
+    [0x49,0x83,0xff,0x00], // cmp r15,0
+    [0x0f,0x85,0x00,0x00,0x00,0x00], // jne rel32 loop (patched)
+  ];
+  for (const x of ins) for (const v of x) u8(v);
+  const jp = b.length - 4;
+  const d = loopAt - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7); // mov rdi,r8
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
 async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const path = join(prefix, "x86_64", `jitloop-${name}.elf`);
   await writeFile(path, elfFromCode(code));
@@ -524,5 +644,8 @@ await measure("bits", bitsCode(), null, null, { printStats: true });
 await measure("rot", rotCode(200_000), null, 7 + rotBody * 200_000, { printStats: true });
 await measure("callind", callIndCode(5_000_001), 5_000_001 & 0xff, 6 + 9 * 5_000_001, { printStats: true });
 await measure("smallshift", smallShiftCode(500_000), null, 6 + smallBody * 500_000, { printStats: true });
+await measure("shiftflags", shiftFlagsCode(1_000_001), null, null, { printStats: true });
+await measure("callbranch", callBranchCode(2_000_001), null, 5 + callBranchPerIter * 2_000_001, { eager: false, printStats: true });
+await measure("cmpxchg", cmpxchgCode(100_000), null, null, { printStats: true });
 
 process.exit(failed === 0 ? 0 : 1);
