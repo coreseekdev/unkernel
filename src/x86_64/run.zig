@@ -117,6 +117,10 @@ const BEntry = struct {
     link_jid: u32 = 0,
     link_len: u8 = 0,
     link_epoch: u64 = 0,
+    /// Leading op has no translated prefix (compile u == 0), cached for
+    /// the interpretation ledger so the hot loop does not re-run the
+    /// `supported` switch on every entry.
+    lead: bool = false,
     /// `-Dx86-64-jit`: compiled module slot / countdown (jit.zig).
     jx: jit.Meta = .{},
     ins: [block_insns]BIns = @splat(.{}),
@@ -257,7 +261,14 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
     e.link = 0;
     e.link_jid = 0;
     e.link_len = 0;
-    if (comptime jit.enabled) e.jx = .{ .warm = jit.warmStart() };
+    if (comptime jit.enabled) {
+        e.lead = !jit.supported(&e.ins[0].ins);
+        if (e.lead) {
+            jit.noteLeadBlock(e.ins[0].ins.op);
+            if (e.ins[0].ins.op == .sse) jit.noteLeadSseBlock(e.ins[0].ins.sse);
+        }
+        e.jx = .{ .warm = jit.warmStart() };
+    }
     return e;
 }
 
@@ -370,6 +381,8 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
             }
             var k: usize = 0;
             var brk = false;
+            const lead = if (comptime jit.enabled) be.lead else false;
+            if (lead) jit.noteLeadEntry(be.ins[0].ins.op);
             while (k < be.n) {
                 const bi = &be.ins[k];
                 const at = be.pc + bi.off;
@@ -378,7 +391,13 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     return stopEvent(cpu, .budget, .decoded, at);
                 }
                 s.icount = icount0 +% executed;
-                if (comptime jit.enabled) jit.noteInterp(bi.ins.op);
+                if (comptime jit.enabled) {
+                    jit.noteInterp(bi.ins.op);
+                    if (lead) {
+                        jit.noteLeadInsn(be.ins[0].ins.op);
+                        if (be.ins[0].ins.op == .sse) jit.noteLeadSseInsn(be.ins[0].ins.sse);
+                    }
+                }
                 regs.rip = at +% bi.len;
                 const e = exec.one(s, &bi.ins) catch {
                     regs.rip = at;

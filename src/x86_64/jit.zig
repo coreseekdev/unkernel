@@ -87,6 +87,32 @@ var stats: Stats = .{};
 const op_count = @typeInfo(decode.Op).@"enum".fields.len;
 var hb_hist: [op_count]u64 = @splat(0);
 var interp_hist: [op_count]u64 = @splat(0);
+/// Blocks whose first op has no translatable prefix (`compile` u == 0):
+/// entries, distinct decoded blocks, and interpreted instructions, by the
+/// first op. The last is what the block parks in the interpreter.
+var lead_entry: [op_count]u64 = @splat(0);
+var lead_block: [op_count]u64 = @splat(0);
+var lead_ins: [op_count]u64 = @splat(0);
+
+pub inline fn noteLeadEntry(op: decode.Op) void {
+    lead_entry[@intFromEnum(op)] += 1;
+}
+pub inline fn noteLeadBlock(op: decode.Op) void {
+    lead_block[@intFromEnum(op)] += 1;
+}
+pub inline fn noteLeadInsn(op: decode.Op) void {
+    lead_ins[@intFromEnum(op)] += 1;
+}
+
+const sse_count = @typeInfo(decode.Sse).@"enum".fields.len;
+var lead_sse_block: [sse_count]u64 = @splat(0);
+var lead_sse_ins: [sse_count]u64 = @splat(0);
+pub inline fn noteLeadSseBlock(sse: decode.Sse) void {
+    lead_sse_block[@intFromEnum(sse)] += 1;
+}
+pub inline fn noteLeadSseInsn(sse: decode.Sse) void {
+    lead_sse_ins[@intFromEnum(sse)] += 1;
+}
 
 pub inline fn noteInterp(op: decode.Op) void {
     interp_hist[@intFromEnum(op)] += 1;
@@ -95,6 +121,34 @@ pub inline fn noteInterp(op: decode.Op) void {
 fn interpHistExport(out: [*]u64, n: u32) callconv(.c) u32 {
     const len = @min(@as(usize, n), op_count);
     for (0..len) |i| out[i] = interp_hist[i];
+    return @intCast(len);
+}
+
+/// which: 0 = entries, 1 = distinct blocks, 2 = interpreted instructions.
+fn leadHistExport(out: [*]u64, n: u32, which: u32) callconv(.c) u32 {
+    const src = switch (which) {
+        0 => &lead_entry,
+        1 => &lead_block,
+        else => &lead_ins,
+    };
+    const len = @min(@as(usize, n), op_count);
+    for (0..len) |i| out[i] = src[i];
+    return @intCast(len);
+}
+
+/// which: 0 = distinct blocks, 1 = interpreted instructions; by SSE subtype.
+fn leadSseHistExport(out: [*]u64, n: u32, which: u32) callconv(.c) u32 {
+    const src = if (which == 0) &lead_sse_block else &lead_sse_ins;
+    const len = @min(@as(usize, n), sse_count);
+    for (0..len) |i| out[i] = src[i];
+    return @intCast(len);
+}
+
+fn sseNameExport(idx: u32, out: [*]u8, cap: u32) callconv(.c) u32 {
+    if (idx >= sse_count) return 0;
+    const name = @tagName(@as(decode.Sse, @enumFromInt(idx)));
+    const len = @min(name.len, @as(usize, cap));
+    for (0..len) |i| out[i] = name[i];
     return @intCast(len);
 }
 
@@ -147,6 +201,9 @@ comptime {
         @export(&statsExport, .{ .name = "x86_jit_stats" });
         @export(&histExport, .{ .name = "x86_jit_handback_hist" });
         @export(&interpHistExport, .{ .name = "x86_jit_interp_hist" });
+        @export(&leadHistExport, .{ .name = "x86_jit_lead_hist" });
+        @export(&leadSseHistExport, .{ .name = "x86_jit_lead_sse_hist" });
+        @export(&sseNameExport, .{ .name = "x86_jit_sse_name" });
     }
 }
 
