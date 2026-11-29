@@ -287,10 +287,14 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
     const icount0 = cpu.icount;
     // JIT coverage: instructions retired by compiled code in this call.
     var compiled: u64 = 0;
+    // Exact retired count independent of `left`: a compiled module may
+    // retire more than the remaining slice and `left -| retired` saturates.
+    // Count what actually retired instead of assuming it fits the slice.
+    var executed: u64 = 0;
     defer {
         cpu.budget = left;
-        cpu.icount = icount0 +% (start - left);
-        if (comptime jit.enabled) jit.endRun(start - left, compiled);
+        cpu.icount = icount0 +% executed;
+        if (comptime jit.enabled) jit.endRun(executed, compiled);
     }
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, regs.rip);
@@ -340,6 +344,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     const kind: u8 = @truncate(r & 0xff);
                     const retired: u64 = r >> 8;
                     left = left -| retired;
+                    executed += retired;
                     if (comptime jit.enabled) {
                         compiled += retired;
                         jit.noteCompiled(retired);
@@ -372,7 +377,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     regs.rip = at;
                     return stopEvent(cpu, .budget, .decoded, at);
                 }
-                s.icount = icount0 +% (start - left);
+                s.icount = icount0 +% executed;
                 if (comptime jit.enabled) jit.noteInterp(bi.ins.op);
                 regs.rip = at +% bi.len;
                 const e = exec.one(s, &bi.ins) catch {
@@ -385,6 +390,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                 switch (e) {
                     .next => {
                         left -= 1;
+                        executed += 1;
                         since_poll += 1;
                         if (wrote_code) {
                             brk = true;
@@ -395,6 +401,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     },
                     .jump => {
                         left -= 1;
+                        executed += 1;
                         if (!wrote_code and followsInBlock(bi.ins.op)) {
                             const toff = regs.rip -% be.pc;
                             var j: usize = 0;
@@ -413,6 +420,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                     .trap => {
                         if (h.trap == .syscall) {
                             left -= 1; // SYSCALL retires; rip is already past it
+                            executed += 1;
                             return event(cpu, .syscall, 0, 0, 0);
                         }
                         regs.rip = at;
@@ -451,7 +459,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
             };
         }
-        s.icount = icount0 +% (start - left);
+        s.icount = icount0 +% executed;
         if (comptime jit.enabled) jit.noteInterp(local.op);
         regs.rip = ipc +% local.len;
         const e = exec.one(s, &local) catch {
@@ -463,13 +471,18 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
         switch (e) {
             .next => {
                 left -= 1;
+                executed += 1;
                 since_poll += 1;
                 if (since_poll < poll_every) continue;
             },
-            .jump => left -= 1,
+            .jump => {
+                left -= 1;
+                executed += 1;
+            },
             .trap => {
                 if (h.trap == .syscall) {
                     left -= 1;
+                    executed += 1;
                     return event(cpu, .syscall, 0, 0, 0);
                 }
                 regs.rip = ipc;
