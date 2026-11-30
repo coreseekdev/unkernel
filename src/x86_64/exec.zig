@@ -179,6 +179,9 @@ pub inline fn one(s: St, ins: *const Insn) Error!Exit {
         .xrstor => try xrstor(s, ins),
         .bmi => try bmiOp(s, ins),
         .avx => try avxOp(s, ins),
+        .sha => try shaOp(s, ins),
+        .gfni => try gfniOp(s, ins),
+        .adx => try adxOp(s, ins),
         .sse => try sseOp(s, ins),
         .fpu => try fpuOp(s, ins),
         .crc32 => try crc32Op(s, ins),
@@ -1328,10 +1331,10 @@ fn cpuid(s: St) Error!Exit {
             // implemented for the XMM/GPR forms. (The MMX-register encodings
             // of SSSE3 are not: MMX itself is not advertised.)
             // SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2,
-            // POPCNT, AES-NI, XSAVE, OSXSAVE and AVX. F16C and the other
-            // optional bits stay clear.
+            // POPCNT, AES-NI, XSAVE, OSXSAVE, AVX and F16C.
             c = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 19) |
-                (1 << 20) | (1 << 23) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28);
+                (1 << 20) | (1 << 23) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) |
+                (1 << 29);
             // Advertise only what is implemented completely for user mode:
             // TSC, PAE, CX8, PGE, CMOV, CLFSH, FXSR, SSE and SSE2.
             // FPU (x87) now decodes every encoding and is native-exact for
@@ -1344,14 +1347,18 @@ fn cpuid(s: St) Error!Exit {
                 (1 << 19) | (1 << 24) | (1 << 25) | (1 << 26);
         },
         7 => {
-            // Subleaf 0: BMI1 (EBX bit 3), AVX2 (bit 5) and BMI2 (bit 8).
-            // F16C and the other leaf-7 extensions stay clear.
+            // Subleaf 0: BMI1 (EBX bit 3), AVX2 (5), BMI2 (8) and ADX (19),
+            // plus SHA (EBX 29) and GFNI (ECX 8). Other leaf-7 extensions
+            // stay clear.
             const sub = s.r.rcx;
             a = 0;
             b = 0;
             c = 0;
             d = 0;
-            if (sub == 0) b = (1 << 3) | (1 << 5) | (1 << 8);
+            if (sub == 0) {
+                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 19) | (1 << 29);
+                c = (1 << 8);
+            }
         },
         0x0d => {
             // XSAVE state components: x87 (0), SSE (1), AVX (2). The area
@@ -2633,6 +2640,377 @@ fn avxMovDup(sub: decode.Avx, v: Vec) Vec {
     return .{ v[0], v[0] };
 }
 
+// ---- SHA1/SHA256 extensions ------------------------------------------------------
+
+inline fn ror32(x: u32, n: u5) u32 {
+    return (x >> n) | (x << @intCast(32 - @as(u32, n)));
+}
+inline fn rol32(x: u32, n: u5) u32 {
+    return (x << n) | (x >> @intCast(32 - @as(u32, n)));
+}
+
+fn sha1F(round: u2, b: u32, c: u32, d: u32) u32 {
+    return switch (round) {
+        0 => (b & c) | (~b & d),
+        1 => b ^ c ^ d,
+        2 => (b & c) | (b & d) | (c & d),
+        else => b ^ c ^ d,
+    };
+}
+fn sha1K(round: u2) u32 {
+    return switch (round) {
+        0 => 0x5a82_7999,
+        1 => 0x6ed9_eba1,
+        2 => 0x8f1b_bcdc,
+        else => 0xca62_c1d6,
+    };
+}
+fn sha256Ch(x: u32, y: u32, z: u32) u32 {
+    return (x & y) ^ (~x & z);
+}
+fn sha256Maj(x: u32, y: u32, z: u32) u32 {
+    return (x & y) ^ (x & z) ^ (y & z);
+}
+fn sha256Sig0(x: u32) u32 {
+    return ror32(x, 2) ^ ror32(x, 13) ^ ror32(x, 22);
+}
+fn sha256Sig1(x: u32) u32 {
+    return ror32(x, 6) ^ ror32(x, 11) ^ ror32(x, 25);
+}
+fn sha256Small0(x: u32) u32 {
+    return ror32(x, 7) ^ ror32(x, 18) ^ (x >> 3);
+}
+fn sha256Small1(x: u32) u32 {
+    return ror32(x, 17) ^ ror32(x, 19) ^ (x >> 10);
+}
+
+fn shaOp(s: St, ins: *const Insn) Error!Exit {
+    const r = s.r;
+    const dst = &r.xmm[ins.reg];
+    const src = if (ins.mem) try common.readMem128(s, eaOf(s, ins), ins.pfx.seg) else r.xmm[ins.rm];
+    const x = u32s(dst.*);
+    const y = u32s(src);
+    const sub: decode.Sha = @enumFromInt(ins.aux);
+    switch (sub) {
+        .sha1rnds4 => {
+            const round: u2 = @intCast(ins.imm & 3);
+            const k = sha1K(round);
+            const w = [4]u32{ y[3], y[2], y[1], y[0] };
+            var a = x[3];
+            var b = x[2];
+            var c = x[1];
+            var d = x[0];
+            var e: u32 = 0;
+            inline for (0..4) |i| {
+                const t = sha1F(round, b, c, d) +% rol32(a, 5) +% w[i] +% e +% k;
+                e = d;
+                d = c;
+                c = rol32(b, 30);
+                b = a;
+                a = t;
+            }
+            dst.* = fromU32s(.{ d, c, b, a });
+        },
+        .sha1nexte => {
+            const t = rol32(x[3], 30);
+            dst.* = fromU32s(.{ y[0], y[1], y[2], y[3] +% t });
+        },
+        .sha1msg1 => {
+            dst.* = fromU32s(.{ y[2] ^ x[0], y[3] ^ x[1], x[0] ^ x[2], x[1] ^ x[3] });
+        },
+        .sha1msg2 => {
+            const w16 = rol32(x[3] ^ y[2], 1);
+            const w17 = rol32(x[2] ^ y[1], 1);
+            const w18 = rol32(x[1] ^ y[0], 1);
+            const w19 = rol32(x[0] ^ w16, 1);
+            dst.* = fromU32s(.{ w19, w18, w17, w16 });
+        },
+        .sha256msg1 => {
+            dst.* = fromU32s(.{
+                x[0] +% sha256Small0(x[1]),
+                x[1] +% sha256Small0(x[2]),
+                x[2] +% sha256Small0(x[3]),
+                x[3] +% sha256Small0(y[0]),
+            });
+        },
+        .sha256msg2 => {
+            const w16 = x[0] +% sha256Small1(y[2]);
+            const w17 = x[1] +% sha256Small1(y[3]);
+            const w18 = x[2] +% sha256Small1(w16);
+            const w19 = x[3] +% sha256Small1(w17);
+            dst.* = fromU32s(.{ w16, w17, w18, w19 });
+        },
+        .sha256rnds2 => {
+            const z = u32s(r.xmm[0]);
+            var a = y[3];
+            var b = y[2];
+            var c = x[3];
+            var d = x[2];
+            var e = y[1];
+            var f = y[0];
+            var g = x[1];
+            var h = x[0];
+            inline for (0..2) |i| {
+                const t1 = h +% sha256Sig1(e) +% sha256Ch(e, f, g) +% z[i];
+                const t2 = sha256Sig0(a) +% sha256Maj(a, b, c);
+                const na = t1 +% t2;
+                const ne = d +% t1;
+                h = g;
+                g = f;
+                f = e;
+                e = ne;
+                d = c;
+                c = b;
+                b = a;
+                a = na;
+            }
+            dst.* = fromU32s(.{ f, e, b, a });
+        },
+    }
+    return .next;
+}
+
+// ---- GFNI ------------------------------------------------------------------------
+
+fn gfMul(a: u8, b: u8) u8 {
+    var x = a;
+    var y = b;
+    var p: u8 = 0;
+    var i: u4 = 0;
+    while (i < 8) : (i += 1) {
+        if (y & 1 != 0) p ^= x;
+        const hi = x & 0x80;
+        x <<= 1;
+        if (hi != 0) x ^= 0x1b;
+        y >>= 1;
+    }
+    return p;
+}
+
+fn gfInv(a: u8) u8 {
+    if (a == 0) return 0;
+    var r: u8 = 1;
+    var base = a;
+    var e: u8 = 254;
+    while (e != 0) : (e >>= 1) {
+        if (e & 1 != 0) r = gfMul(r, base);
+        base = gfMul(base, base);
+    }
+    return r;
+}
+
+inline fn parity8(v: u8) u8 {
+    return @intCast(@popCount(v) & 1);
+}
+
+fn gfAffine(q: u64, x: u8, imm: u8) u8 {
+    var out: u8 = 0;
+    inline for (0..8) |i| {
+        const mb: u8 = @truncate(q >> @intCast(8 * (7 - i)));
+        out |= parity8(mb & x) << @intCast(i);
+    }
+    return out ^ imm;
+}
+
+fn gfniLane(sub: decode.Gfni, x: Vec, mat: Vec, imm: u8) Vec {
+    var out: [2]u64 = undefined;
+    inline for (0..2) |j| {
+        const mq = mat[j];
+        var oq: u64 = 0;
+        inline for (0..8) |b| {
+            const xb: u8 = @truncate(x[j] >> @intCast(8 * b));
+            const rb: u8 = switch (sub) {
+                .gf2p8mulb => gfMul(xb, @truncate(mq >> @intCast(8 * b))),
+                .gf2p8affineqb => gfAffine(mq, xb, imm),
+                else => gfAffine(mq, gfInv(xb), imm),
+            };
+            oq |= @as(u64, rb) << @intCast(8 * b);
+        }
+        out[j] = oq;
+    }
+    return out;
+}
+
+fn gfniOp(s: St, ins: *const Insn) Error!Exit {
+    const r = s.r;
+    const sub: decode.Gfni = @enumFromInt(ins.aux);
+    const imm: u8 = @truncate(ins.imm);
+    if (ins.form == 0) {
+        // Legacy SSE form: x is the destination, the matrix is r/m. The SSE
+        // forms require a 16-byte aligned memory operand.
+        if (ins.mem and eaOf(s, ins) & 15 != 0) return common.misaligned(s, eaOf(s, ins));
+        const dst = &r.xmm[ins.reg];
+        const src = if (ins.mem) try common.readMem128(s, eaOf(s, ins), ins.pfx.seg) else r.xmm[ins.rm];
+        dst.* = gfniLane(sub, dst.*, src, imm);
+        return .next;
+    }
+    const hi = ins.vex_l;
+    const a = ymmGet(r, ins.vvvv);
+    const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+    const lo = gfniLane(sub, .{ a[0], a[1] }, .{ b[0], b[1] }, imm);
+    var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+    if (hi) {
+        const h = gfniLane(sub, .{ a[2], a[3] }, .{ b[2], b[3] }, imm);
+        out[2] = h[0];
+        out[3] = h[1];
+    }
+    ymmPut(r, ins.reg, out, hi);
+    return .next;
+}
+
+// ---- ADX (ADCX/ADOX) -------------------------------------------------------------
+
+fn adxOp(s: St, ins: *const Insn) Error!Exit {
+    const sz = ins.opsz;
+    const araw = common.regRead(s.r, ins.reg, sz, ins.pfx.rex != 0);
+    const braw = try rmRead(s, ins, sz);
+    if (sz == 4) {
+        const a: u32 = @truncate(araw);
+        const b: u32 = @truncate(braw);
+        const carry: u32 = if (ins.form == 0)
+            @intFromBool(s.r.eflags & state.CF != 0)
+        else
+            @intFromBool(s.r.eflags & state.OF != 0);
+        const s1 = @addWithOverflow(a, b);
+        const s2 = @addWithOverflow(s1[0], carry);
+        const res = s2[0];
+        if (ins.form == 0) {
+            const co = s1[1] | s2[1];
+            s.r.eflags = (s.r.eflags & ~state.CF) | (if (co != 0) state.CF else 0);
+        } else {
+            const ov = ((a ^ res) & (b ^ res) & 0x8000_0000) != 0;
+            s.r.eflags = (s.r.eflags & ~state.OF) | (if (ov) state.OF else 0);
+        }
+        common.regWrite(s.r, ins.reg, 4, ins.pfx.rex != 0, res);
+    } else {
+        const a = araw;
+        const b = braw;
+        const carry: u64 = if (ins.form == 0)
+            @intFromBool(s.r.eflags & state.CF != 0)
+        else
+            @intFromBool(s.r.eflags & state.OF != 0);
+        const s1 = @addWithOverflow(a, b);
+        const s2 = @addWithOverflow(s1[0], carry);
+        const res = s2[0];
+        if (ins.form == 0) {
+            const co = s1[1] | s2[1];
+            s.r.eflags = (s.r.eflags & ~state.CF) | (if (co != 0) state.CF else 0);
+        } else {
+            const ov = ((a ^ res) & (b ^ res) & 0x8000_0000_0000_0000) != 0;
+            s.r.eflags = (s.r.eflags & ~state.OF) | (if (ov) state.OF else 0);
+        }
+        common.regWrite(s.r, ins.reg, 8, ins.pfx.rex != 0, res);
+    }
+    return .next;
+}
+
+// ---- F16C ------------------------------------------------------------------------
+
+fn f16ToF32(h: u16, fl: *u32) u32 {
+    const sign: u32 = @as(u32, h & 0x8000) << 16;
+    const exp: u32 = (h >> 10) & 0x1f;
+    const mant: u32 = h & 0x3ff;
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        var m = mant;
+        var e: i32 = -14;
+        while (m & 0x400 == 0) {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x3ff;
+        return sign | (@as(u32, @intCast(e + 127)) << 23) | (m << 13);
+    }
+    if (exp == 0x1f) {
+        if (mant == 0) return sign | 0x7f80_0000;
+        if (mant & 0x200 == 0) fl.* |= 0x01; // signaling NaN
+        return sign | 0x7fc0_0000 | (mant << 13);
+    }
+    return sign | ((exp + 112) << 23) | (mant << 13);
+}
+
+fn f16RoundUp(rc: u2, neg: bool, rem: u64, half: u64, m: u32) bool {
+    if (rem == 0) return false;
+    return switch (rc) {
+        0 => rem > half or (rem == half and (m & 1) != 0),
+        1 => neg,
+        2 => !neg,
+        else => false,
+    };
+}
+
+fn f16Overflow(sign: u16, rc: u2) u16 {
+    const neg = sign != 0;
+    return switch (rc) {
+        0 => sign | 0x7c00,
+        1 => if (neg) sign | 0x7c00 else sign | 0x7bff,
+        2 => if (neg) sign | 0x7bff else sign | 0x7c00,
+        else => sign | 0x7bff,
+    };
+}
+
+fn f32ToF16(bits: u32, rc: u2, daz: bool, fl: *u32) u16 {
+    const sign: u16 = @intCast((bits >> 16) & 0x8000);
+    const exp: u32 = (bits >> 23) & 0xff;
+    const mant: u32 = bits & 0x7fff_ff;
+    if (exp == 0xff) {
+        if (mant == 0) return sign | 0x7c00;
+        if (mant & 0x40_0000 == 0) fl.* |= 0x01;
+        return sign | 0x7e00;
+    }
+    if (exp == 0 and mant == 0) return sign;
+    if (exp == 0) {
+        if (daz) return sign;
+        fl.* |= 0x02; // DE
+        var lead: u5 = 22;
+        while (mant & (@as(u32, 1) << lead) == 0) lead -= 1;
+        const e: i32 = @as(i32, @intCast(lead)) - 149;
+        const sig: u32 = mant << @intCast(23 - lead);
+        return roundHalf(sign, e, sig, rc, fl);
+    }
+    const e: i32 = @as(i32, @intCast(exp)) - 127;
+    const sig: u32 = mant | 0x80_0000;
+    return roundHalf(sign, e, sig, rc, fl);
+}
+
+fn roundHalf(sign: u16, e: i32, sig: u32, rc: u2, fl: *u32) u16 {
+    const neg = sign != 0;
+    if (e >= -14) {
+        var ee = e;
+        var m = (sig >> 13) & 0x3ff;
+        const rem: u64 = sig & 0x1fff;
+        if (f16RoundUp(rc, neg, rem, 0x1000, m)) m += 1;
+        if (rem != 0) fl.* |= 0x20;
+        if (m >= 0x400) {
+            m -= 0x400;
+            ee += 1;
+        }
+        if (ee > 15) {
+            fl.* |= 0x08 | 0x20;
+            return f16Overflow(sign, rc);
+        }
+        return sign | (@as(u16, @intCast(ee + 15)) << 10) | @as(u16, @truncate(m));
+    }
+    const sh: i32 = -1 - e;
+    var m: u32 = 0;
+    var rem: u64 = 0;
+    var half: u64 = 0;
+    if (sh >= 32) {
+        rem = sig;
+        half = @as(u64, 1) << 40;
+    } else {
+        const shu: u5 = @intCast(sh);
+        m = sig >> shu;
+        rem = sig & ((@as(u32, 1) << shu) - 1);
+        half = @as(u64, 1) << (shu - 1);
+    }
+    if (f16RoundUp(rc, neg, rem, half, m)) m += 1;
+    if (rem != 0) fl.* |= 0x20;
+    if (m >= 0x400) return sign | 0x0400;
+    if (rem != 0) fl.* |= 0x10; // UE
+    return sign | @as(u16, @truncate(m));
+}
+
 fn avxOp(s: St, ins: *const Insn) Error!Exit {
     const r = s.r;
     const sub: decode.Avx = @enumFromInt(ins.aux);
@@ -3664,6 +4042,65 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             }
             ymmPut(r, dst_reg, dst, wide);
             ymmPut(r, mask_reg, mask, wide);
+        },
+        // ---- F16C -----------------------------------------------------------
+        .vcvtph2ps => {
+            const n: u32 = if (hi) 8 else 4;
+            var src_bits: [8]u16 = @splat(0);
+            if (ins.mem) {
+                if (hi) {
+                    const v = try common.readMem128(s, eaOf(s, ins), ins.pfx.seg);
+                    const w = u16s(v);
+                    for (0..8) |i| src_bits[i] = w[i];
+                } else {
+                    const v = try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg);
+                    for (0..4) |i| src_bits[i] = @truncate(v >> @intCast(i * 16));
+                }
+            } else {
+                const w = u16s(r.xmm[ins.rm]);
+                for (0..8) |i| src_bits[i] = w[i];
+            }
+            var fl: u32 = 0;
+            var r32: [8]u32 = @splat(0);
+            for (0..n) |i| r32[i] = f16ToF32(src_bits[i], &fl);
+            s.r.mxcsr |= fl;
+            const lo = fromU32s(.{ r32[0], r32[1], r32[2], r32[3] });
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = fromU32s(.{ r32[4], r32[5], r32[6], r32[7] });
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vcvtps2ph => {
+            const src = ymmGet(r, ins.reg);
+            const imm: u8 = @truncate(ins.imm);
+            const rc: u2 = if (imm & 4 != 0)
+                @intCast((r.mxcsr >> 13) & 3)
+            else
+                @intCast(imm & 3);
+            const daz = r.mxcsr & 0x40 != 0;
+            const n: u32 = if (hi) 8 else 4;
+            const sl = u32s(.{ src[0], src[1] });
+            const sh = u32s(.{ src[2], src[3] });
+            var fl: u32 = 0;
+            var halves: [8]u16 = @splat(0);
+            for (0..n) |i| {
+                const bits = if (i < 4) sl[i] else sh[i - 4];
+                halves[i] = f32ToF16(bits, rc, daz, &fl);
+            }
+            const v = fromU16s(halves);
+            if (ins.mem) {
+                if (hi) {
+                    try common.writeMem128(s, eaOf(s, ins), ins.pfx.seg, v);
+                } else {
+                    try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, v[0]);
+                }
+            } else {
+                ymmPut(r, ins.rm, .{ v[0], v[1], 0, 0 }, false);
+            }
+            s.r.mxcsr |= fl;
         },
         // ---- Stage AVX-4: remaining AVX and VEX forms of advertised SSE ----
         .vlddqu => {

@@ -1316,7 +1316,7 @@ test "x86_64: cpuid advertises only complete user-mode features" {
     try t.expect(ecx & (1 << 26) != 0); // XSAVE
     try t.expect(ecx & (1 << 27) != 0); // OSXSAVE
     try t.expect(ecx & (1 << 28) != 0); // AVX
-    try t.expect(ecx & (1 << 29) == 0); // F16C: not implemented
+    try t.expect(ecx & (1 << 29) != 0); // F16C
     try t.expect(ecx & (1 << 3) == 0); // MONITOR/MWAIT: not implemented
 }
 
@@ -1527,7 +1527,7 @@ test "x86_64: SSE3/SSSE3/SSE4.1/SSE4.2 encodings decode (no #UD)" {
     }
 }
 
-test "x86_64: cpuid leaf 7 advertises BMI1/BMI2 and AVX2" {
+test "x86_64: cpuid leaf 7 advertises BMI/AVX2/ADX/SHA/GFNI" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
     m.code(0x1000, &[_]u8{
@@ -1537,9 +1537,13 @@ test "x86_64: cpuid leaf 7 advertises BMI1/BMI2 and AVX2" {
     });
     _ = m.run(3);
     const ebx = m.regs.rbx;
+    const ecx = m.regs.rcx;
     try t.expect(ebx & (1 << 3) != 0); // BMI1
     try t.expect(ebx & (1 << 5) != 0); // AVX2
     try t.expect(ebx & (1 << 8) != 0); // BMI2
+    try t.expect(ebx & (1 << 19) != 0); // ADX
+    try t.expect(ebx & (1 << 29) != 0); // SHA
+    try t.expect(ecx & (1 << 8) != 0); // GFNI
     try t.expect(ebx & (1 << 28) == 0); // AVX-512F: not implemented
 }
 
@@ -1582,8 +1586,8 @@ test "x86_64: AES/PCLMULQDQ and BMI encodings decode (no #UD)" {
     }
     // VEX encodings outside the implemented BMI/AVX subset stay #UD.
     const invalid = [_][]const u8{
-        &.{ 0xc4, 0xe2, 0x7d, 0x13, 0xc2 }, // vcvtph2ps (F16C, unadvertised)
-        &.{ 0xc4, 0xe3, 0x7d, 0x1d, 0xd0, 0x00 }, // vcvtps2ph (F16C)
+        &.{ 0x0f, 0xc7, 0x20 }, // xsavec (not implemented)
+        &.{ 0x0f, 0xc7, 0x28 }, // xsaves (not implemented)
         &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
     };
     for (invalid) |bytes| {
@@ -1701,8 +1705,8 @@ test "x86_64: AVX/AVX2 subset decodes and executes" {
 
     // VEX encodings outside the subset and EVEX stay #UD.
     const invalid = [_][]const u8{
-        &.{ 0xc4, 0xe2, 0x7d, 0x13, 0xc2 }, // vcvtph2ps (F16C, unadvertised)
-        &.{ 0xc4, 0xe3, 0x7d, 0x1d, 0xd0, 0x00 }, // vcvtps2ph (F16C)
+        &.{ 0x0f, 0xc7, 0x20 }, // xsavec (not implemented)
+        &.{ 0x0f, 0xc7, 0x28 }, // xsaves (not implemented)
         &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
     };
     for (invalid) |bytes| {
@@ -3196,5 +3200,166 @@ test "x86_64: AVX leftovers, VTEST/VCOMISS flags and movmsk" {
         _ = m.run(1);
         try t.expectEqual(@as(u64, 0x0000_0000_0001_0001), m.regs.xmm[0][0]);
         try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+    }
+}
+
+test "x86_64: SHA/GFNI/ADX/F16C corpus (no #UD)" {
+    const enc = [_][]const u8{
+        &.{ 0x0f, 0x3a, 0xcc, 0xca, 0x03 }, // sha1rnds4 $3, %xmm2, %xmm1
+        &.{ 0x0f, 0x38, 0xc8, 0xca }, // sha1nexte %xmm2, %xmm1
+        &.{ 0x0f, 0x38, 0xc9, 0xca }, // sha1msg1 %xmm2, %xmm1
+        &.{ 0x0f, 0x38, 0xca, 0xca }, // sha1msg2 %xmm2, %xmm1
+        &.{ 0x0f, 0x38, 0xcb, 0xca }, // sha256rnds2 %xmm2, %xmm1
+        &.{ 0x0f, 0x38, 0xcc, 0xca }, // sha256msg1 %xmm2, %xmm1
+        &.{ 0x0f, 0x38, 0xcd, 0xca }, // sha256msg2 %xmm2, %xmm1
+        &.{ 0x0f, 0x38, 0xc9, 0x08 }, // sha1msg1 (%rax), %xmm1
+        &.{ 0x0f, 0x38, 0xcd, 0x08 }, // sha256msg2 (%rax), %xmm1
+        &.{ 0x66, 0x0f, 0x38, 0xcf, 0xca }, // gf2p8mulb %xmm2, %xmm1
+        &.{ 0x66, 0x0f, 0x3a, 0xce, 0xca, 0x05 }, // gf2p8affineqb $5, %xmm2, %xmm1
+        &.{ 0x66, 0x0f, 0x3a, 0xcf, 0xca, 0x05 }, // gf2p8affineinvqb $5, %xmm2, %xmm1
+        &.{ 0x66, 0x0f, 0x38, 0xcf, 0x08 }, // gf2p8mulb (%rax), %xmm1
+        &.{ 0x66, 0x0f, 0x3a, 0xce, 0x08, 0x05 }, // gf2p8affineqb $5, (%rax), %xmm1
+        &.{ 0xc4, 0xe2, 0x71, 0xcf, 0xc2 }, // vgf2p8mulb %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe2, 0x75, 0xcf, 0xc2 }, // vgf2p8mulb %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0xf1, 0xce, 0xc2, 0x05 }, // vgf2p8affineqb $5, %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe3, 0xf5, 0xce, 0xc2, 0x05 }, // vgf2p8affineqb $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0xf1, 0xcf, 0xc2, 0x05 }, // vgf2p8affineinvqb $5, %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe3, 0xf5, 0xcf, 0xc2, 0x05 }, // vgf2p8affineinvqb $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0xcf, 0x00 }, // vgf2p8mulb (%rax), %ymm1, %ymm0
+        &.{ 0x66, 0x0f, 0x38, 0xf6, 0xc1 }, // adcx %ecx, %eax
+        &.{ 0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc1 }, // adcx %rcx, %rax
+        &.{ 0xf3, 0x0f, 0x38, 0xf6, 0xc1 }, // adox %ecx, %eax
+        &.{ 0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xc1 }, // adox %rcx, %rax
+        &.{ 0x66, 0x48, 0x0f, 0x38, 0xf6, 0x08 }, // adcx (%rax), %rcx
+        &.{ 0xf3, 0x48, 0x0f, 0x38, 0xf6, 0x08 }, // adox (%rax), %rcx
+        &.{ 0xc4, 0xe2, 0x79, 0x13, 0xc2 }, // vcvtph2ps %xmm2, %xmm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x13, 0xc2 }, // vcvtph2ps %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x79, 0x13, 0x00 }, // vcvtph2ps (%rax), %xmm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x13, 0x00 }, // vcvtph2ps (%rax), %ymm0
+        &.{ 0xc4, 0xe3, 0x79, 0x1d, 0xd0, 0x00 }, // vcvtps2ph $0, %xmm2, %xmm0
+        &.{ 0xc4, 0xe3, 0x79, 0x1d, 0xd0, 0x04 }, // vcvtps2ph $4, %xmm2, %xmm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x1d, 0xd0, 0x00 }, // vcvtps2ph $0, %ymm2, %xmm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x1d, 0xd0, 0x04 }, // vcvtps2ph $4, %ymm2, %xmm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x1d, 0x10, 0x04 }, // vcvtps2ph $4, %ymm2, (%rax)
+        &.{ 0xc4, 0xe3, 0x79, 0x1d, 0x10, 0x00 }, // vcvtps2ph $0, %xmm2, (%rax)
+    };
+    for (enc, 0..) |bytes, i| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 4);
+        m.regs.rax = 0x20000;
+        m.regs.rcx = 0x20000;
+        m.regs.rdi = 0x20000;
+        m.code(0x1000, bytes);
+        const e = m.run(1);
+        if (e == EV_ILLEGAL) {
+            std.debug.print("feature corpus encoding {d} reported illegal\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "x86_64: ADCX/ADOX flag semantics" {
+    // ADCX updates CF and preserves OF.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.rax = 0xffff_ffff_ffff_ffff;
+        m.regs.rcx = 1;
+        m.regs.eflags = state.OF; // CF clear
+        m.code(0x1000, &[_]u8{ 0x66, 0x48, 0x0f, 0x38, 0xf6, 0xc1 }); // adcx rcx,rax
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.rax);
+        try t.expect(m.regs.eflags & state.CF != 0);
+        try t.expect(m.regs.eflags & state.OF != 0);
+    }
+    // ADOX updates OF and preserves CF.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.rax = 0x7fff_ffff_ffff_ffff;
+        m.regs.rcx = 1;
+        m.regs.eflags = state.CF; // OF clear
+        m.code(0x1000, &[_]u8{ 0xf3, 0x48, 0x0f, 0x38, 0xf6, 0xc1 }); // adox rcx,rax
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x8000_0000_0000_0000), m.regs.rax);
+        try t.expect(m.regs.eflags & state.OF != 0);
+        try t.expect(m.regs.eflags & state.CF != 0);
+    }
+    // 32-bit ADOX with OF already set adds the OF carry-in and wraps.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.rax = 0xffff_ffff;
+        m.regs.rcx = 0;
+        m.regs.eflags = state.OF;
+        m.code(0x1000, &[_]u8{ 0xf3, 0x0f, 0x38, 0xf6, 0xc1 }); // adox ecx,eax
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.rax & 0xffff_ffff);
+        try t.expect(m.regs.eflags & state.OF == 0);
+    }
+}
+
+test "x86_64: GFNI multiply and F16C conversions" {
+    // GF(2^8) multiply: 0x57 * 0x83 = 0xc1.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x5757_5757_5757_5757, 0x5757_5757_5757_5757 };
+        m.regs.xmm[2] = .{ 0x8383_8383_8383_8383, 0x8383_8383_8383_8383 };
+        m.code(0x1000, &[_]u8{ 0x66, 0x0f, 0x38, 0xcf, 0xca }); // gf2p8mulb xmm1,xmm2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xc1c1_c1c1_c1c1_c1c1), m.regs.xmm[1][0]);
+        try t.expectEqual(@as(u64, 0xc1c1_c1c1_c1c1_c1c1), m.regs.xmm[1][1]);
+    }
+    // Legacy GFNI requires a 16-byte aligned memory operand.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rcx = 0x20001;
+        m.code(0x1000, &[_]u8{ 0x66, 0x0f, 0x38, 0xcf, 0x09 }); // gf2p8mulb (%rcx),xmm1
+        try t.expectEqual(EV_MISALIGNED, m.run(1));
+    }
+    // PH2PS: 1.0, min subnormal, inf, SNaN (sets IE).
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0x7d00_7c00_0001_3c00, 0 };
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x7d, 0x13, 0xc2 }); // vcvtph2ps xmm2,ymm0
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x3f80_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expectEqual(@as(u32, 0x3380_0000), @as(u32, @truncate(m.regs.xmm[0][0] >> 32)));
+        try t.expectEqual(@as(u32, 0x7f80_0000), @as(u32, @truncate(m.regs.xmm[0][1])));
+        try t.expectEqual(@as(u32, 0x7fe0_0000), @as(u32, @truncate(m.regs.xmm[0][1] >> 32)));
+        try t.expect(m.regs.mxcsr & 1 != 0); // SNaN
+    }
+    // PS2PH: overflow, tiny, and round-to-nearest-even.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.ymm_hi[2] = .{ 0, 0 };
+        m.regs.xmm[2] = .{ 0x4780_0000_3f80_0000, 0x3300_0000_3f80_1000 };
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x7d, 0x1d, 0xd0, 0x00 }); // vcvtps2ph $0
+        _ = m.run(1);
+        // 1.0 -> 0x3c00, 1+2^-11 -> 0x3c00 (tie to even), 2^-25 -> 0,
+        // 65536 -> inf.
+        try t.expectEqual(@as(u32, 0x7c00_3c00), @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expectEqual(@as(u32, 0x0000_3c00), @as(u32, @truncate(m.regs.xmm[0][0] >> 32)));
+        try t.expect(m.regs.mxcsr & 0x08 != 0); // OE
+        try t.expect(m.regs.mxcsr & 0x20 != 0); // PE
+    }
+    // RUP: 1+2^-11 -> 0x3c01, and MXCSR.RC is used when imm[2] is set.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0x3f80_1000, 0 };
+        m.regs.ymm_hi[2] = .{ 0, 0 };
+        m.regs.mxcsr = 0x4000; // RUP
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x79, 0x1d, 0xd0, 0x04 }); // vcvtps2ph $4,xmm2,xmm0
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x0000_3c01), @as(u32, @truncate(m.regs.xmm[0][0])));
     }
 }
