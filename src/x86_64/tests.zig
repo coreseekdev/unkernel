@@ -3437,6 +3437,29 @@ test "x86_64: XSAVEC/XSAVES compact format and XRSTOR/XRSTORS" {
         try t.expectEqual(@as(u64, 1), std.mem.readInt(u64, m.at(0x20200)[0..8], .little) & 1);
         try t.expectEqual(@as(u64, 0x8000_0000_0000_0000), std.mem.readInt(u64, m.at(0x20020)[0..8], .little));
     }
+    // The save instructions leave the reserved header bytes untouched and
+    // XRSTOR rejects a header whose reserved bytes are nonzero.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        for (0..2 * 4096) |i| m.at(0x20000 + i)[0] = 0xcc;
+        m.regs.rcx = 0x20000;
+        m.regs.rax = 7;
+        m.regs.rdx = 0;
+        m.regs.fsw = 1;
+        avxSetYmm(&m, 0, .{ 0, 0, 3, 4 });
+        m.regs.xmm[0] = .{ 1, 2 };
+        m.code(0x1000, &[_]u8{ 0x0f, 0xc7, 0x21 }); // xsavec
+        _ = m.run(1);
+        try t.expectEqual(@as(u8, 0xcc), m.at(0x20210)[0]);
+        m.code(0x1000, &[_]u8{ 0x0f, 0xae, 0x29 }); // xrstor
+        try t.expectEqual(EV_MISALIGNED, m.run(1));
+        for (0..48) |i| m.at(0x20210 + i)[0] = 0;
+        m.code(0x1000, &[_]u8{ 0x0f, 0xae, 0x29 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 1), m.regs.xmm[0][0]);
+    }
     // XRSTORS requires the compact form.
     {
         var m = try Machine.init(t.allocator);

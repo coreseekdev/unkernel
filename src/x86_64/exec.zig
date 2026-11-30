@@ -6470,8 +6470,7 @@ fn xsave(s: St, ins: *const Insn) Error!Exit {
     if (mask & 3 != 0) try fxsaveLegacy(s, ins);
     try xsaveWrite(s, ins, 512, mask & xcr0);
     try xsaveWrite(s, ins, 520, 0); // XCOMP_BV: uncompressed
-    var h: u64 = 528;
-    while (h < 576) : (h += 8) try xsaveWrite(s, ins, h, 0);
+    // Bytes 528..575 are reserved; like the hardware, leave them untouched.
     if (mask & 4 != 0) {
         for (0..16) |i| {
             try xsaveWrite(s, ins, 576 + @as(u64, i) * 16, s.r.ymm_hi[i][0]);
@@ -6503,8 +6502,7 @@ fn xsavec(s: St, ins: *const Insn) Error!Exit {
 
     try xsaveWrite(s, ins, 512, bv);
     try xsaveWrite(s, ins, 520, 0x8000_0000_0000_0000 | sel);
-    var h: u64 = 528;
-    while (h < 576) : (h += 8) try xsaveWrite(s, ins, h, 0);
+    // Bytes 528..575 are reserved; like the hardware, leave them untouched.
     if (sel & 1 != 0 and bv & 1 != 0) try fxsaveX87(s, ins);
     if (sel & 2 != 0 and bv & 2 != 0) try fxsaveSSE(s, ins);
     if (sel & 4 != 0 and bv & 4 != 0) {
@@ -6525,6 +6523,12 @@ fn xrstorState(s: St, ins: *const Insn, rstors: bool) Error!Exit {
     if (ea & 63 != 0) return common.misaligned(s, ea);
     const xstate = try xsaveRead(s, ins, 512);
     const xcomp = try xsaveRead(s, ins, 520);
+    // The 48 reserved header bytes must be zero, so software must clear the
+    // XSAVE area before saving (the save instructions leave them untouched).
+    var h: u64 = 528;
+    while (h < 576) : (h += 8) {
+        if (try xsaveRead(s, ins, h) != 0) return common.misaligned(s, ea);
+    }
     const xcr0 = s.priv().xcr0;
     if (xcomp & (0x8000_0000_0000_0000) != 0) {
         const comp = xcomp & ~@as(u64, 0x8000_0000_0000_0000);
