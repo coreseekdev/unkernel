@@ -1305,13 +1305,14 @@ test "x86_64: cpuid advertises only complete user-mode features" {
     try t.expect(edx & (1 << 5) == 0); // MSR: no RDMSR/WRMSR
     const ecx = m.regs.rcx;
     try t.expect(ecx & (1 << 0) != 0); // SSE3
+    try t.expect(ecx & (1 << 1) != 0); // PCLMULQDQ
     try t.expect(ecx & (1 << 9) != 0); // SSSE3
     try t.expect(ecx & (1 << 13) != 0); // CMPXCHG16B
     try t.expect(ecx & (1 << 19) != 0); // SSE4.1
     try t.expect(ecx & (1 << 20) != 0); // SSE4.2
     try t.expect(ecx & (1 << 23) != 0); // POPCNT
+    try t.expect(ecx & (1 << 25) != 0); // AES-NI
     try t.expect(ecx & (1 << 28) == 0); // AVX: VEX not decoded
-    try t.expect(ecx & (1 << 25) == 0); // AES-NI: not implemented
     try t.expect(ecx & (1 << 3) == 0); // MONITOR/MWAIT: not implemented
 }
 
@@ -1519,5 +1520,72 @@ test "x86_64: SSE3/SSSE3/SSE4.1/SSE4.2 encodings decode (no #UD)" {
             std.debug.print("SSE extension encoding {d} reported illegal\n", .{i});
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "x86_64: cpuid leaf 7 advertises BMI1/BMI2 only" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x1000, &[_]u8{
+        0xb8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+        0x31, 0xc9, // xor ecx, ecx
+        0x0f, 0xa2, // cpuid
+    });
+    _ = m.run(3);
+    const ebx = m.regs.rbx;
+    try t.expect(ebx & (1 << 3) != 0); // BMI1
+    try t.expect(ebx & (1 << 8) != 0); // BMI2
+    try t.expect(ebx & (1 << 5) == 0); // AVX
+    try t.expect(ebx & (1 << 28) == 0); // AVX2
+}
+
+test "x86_64: AES/PCLMULQDQ and BMI encodings decode (no #UD)" {
+    const enc = [_][]const u8{
+        // AES-NI / PCLMULQDQ
+        &.{ 0x66, 0x0f, 0x38, 0xdb, 0xc1 }, // aesimc
+        &.{ 0x66, 0x0f, 0x38, 0xdc, 0xc1 }, // aesenc
+        &.{ 0x66, 0x0f, 0x38, 0xdd, 0xc1 }, // aesenclast
+        &.{ 0x66, 0x0f, 0x38, 0xde, 0xc1 }, // aesdec
+        &.{ 0x66, 0x0f, 0x38, 0xdf, 0xc1 }, // aesdeclast
+        &.{ 0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x01 }, // aeskeygenassist
+        &.{ 0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00 }, // pclmulqdq
+        // BMI1
+        &.{ 0xc4, 0xe2, 0xf0, 0xf2, 0xc2 }, // andn rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0xe8, 0xf7, 0xc1 }, // bextr rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0xf8, 0xf3, 0xd9 }, // blsi rax,rcx
+        &.{ 0xc4, 0xe2, 0xf8, 0xf3, 0xd1 }, // blsmsk rax,rcx
+        &.{ 0xc4, 0xe2, 0xf8, 0xf3, 0xc9 }, // blsr rax,rcx
+        // BMI2
+        &.{ 0xc4, 0xe2, 0xe8, 0xf5, 0xc1 }, // bzhi rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0xf3, 0xf6, 0xc2 }, // mulx rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0xeb, 0xf5, 0xc1 }, // pdep rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0xea, 0xf5, 0xc1 }, // pext rax,rcx,rdx
+        &.{ 0xc4, 0xe3, 0xfb, 0xf0, 0xc1, 0x01 }, // rorx rax,rcx,1
+        &.{ 0xc4, 0xe2, 0xe9, 0xf7, 0xc1 }, // shlx rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0xea, 0xf7, 0xc1 }, // sarx rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0xeb, 0xf7, 0xc1 }, // shrx rax,rcx,rdx
+        &.{ 0xc4, 0xe2, 0x70, 0xf2, 0xc2 }, // andn eax,ecx,edx
+        &.{ 0xc4, 0xe2, 0x73, 0xf6, 0xc2 }, // mulx eax,ecx,edx
+    };
+    for (enc, 0..) |bytes, i| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x1000, bytes);
+        if (m.run(1) == EV_ILLEGAL) {
+            std.debug.print("AES/BMI encoding {d} reported illegal\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // VEX-encoded AVX (including L=0 forms) must stay #UD.
+    const invalid = [_][]const u8{
+        &.{ 0xc5, 0xf8, 0x77 }, // vzeroupper
+        &.{ 0xc5, 0xf8, 0x58, 0xc1 }, // vaddps xmm0,xmm0,xmm1
+        &.{ 0xc5, 0xfc, 0x58, 0xc1 }, // vaddps ymm0,ymm0,ymm1
+    };
+    for (invalid) |bytes| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x1000, bytes);
+        try t.expectEqual(EV_ILLEGAL, m.run(1));
     }
 }

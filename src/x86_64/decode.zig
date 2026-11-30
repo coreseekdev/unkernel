@@ -122,6 +122,24 @@ pub const Op = enum(u8) {
     sse,
     fpu,
     crc32,
+    bmi,
+};
+
+/// BMI1/BMI2 sub-ops (VEX-encoded; see vexOp).
+pub const Bmi = enum(u8) {
+    andn,
+    bextr,
+    blsi,
+    blsmsk,
+    blsr,
+    bzhi,
+    mulx,
+    pdep,
+    pext,
+    rorx,
+    sarx,
+    shlx,
+    shrx,
 };
 
 /// SSE/SSE2 sub-ops. `sse` instructions use the ModRM fields of `Insn` too.
@@ -364,6 +382,14 @@ pub const Sse = enum(u8) {
     dpps,
     dppd,
     mpsadbw,
+    // AES-NI / PCLMULQDQ (66 0F 38 DB-DF / 66 0F 3A 44,DF)
+    aesimc,
+    aesenc,
+    aesenclast,
+    aesdec,
+    aesdeclast,
+    aeskeygenassist,
+    pclmulqdq,
     // SSE4.2 string compare (0F 3A 60-63; PCMPESTRx explicit lengths,
     // PCMPISTRx implicit/NUL-terminated lengths)
     pcmpestrm,
@@ -518,6 +544,8 @@ pub const Insn = struct {
     /// A few encodings need one more discriminator (fence byte, xgetbv, a
     /// movd/movq direction, ...).
     aux: u8 = 0,
+    /// VEX.vvvv (the non-destructive source/destination register).
+    vvvv: u4 = 0,
     /// First eight bytes of the instruction, little-endian.
     raw: u64 = 0,
 };
@@ -942,9 +970,89 @@ pub fn one(s: common.St, out: *Insn) common.DecodeError!void {
             }
         },
         0x0f => try twoByte(&d),
+        0xc4, 0xc5 => try vexOp(&d, op),
         else => {},
     }
     d.finish();
+}
+
+/// VEX-encoded BMI1/BMI2 (2-byte C5 or 3-byte C4 prefix). Only the BMI
+/// maps/opcodes are accepted here; AVX/AVX2 remain #UD.
+fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
+    const ins = d.ins;
+    if (ins.pfx.opsz16 or ins.pfx.rep != 0 or ins.pfx.rex != 0)
+        return common.invalid(d.s, d.raw);
+    var map: u8 = 1;
+    var pp: u2 = 0;
+    var w = false;
+    var l = false;
+    var vvvv: u4 = 0;
+    var r: u1 = 0;
+    var x: u1 = 0;
+    var b: u1 = 0;
+    const b1 = try d.byte();
+    if (first == 0xc5) {
+        r = if (b1 & 0x80 != 0) 0 else 1;
+        vvvv = @intCast(~(b1 >> 3) & 0xf);
+        l = b1 & 4 != 0;
+        pp = @intCast(b1 & 3);
+    } else {
+        const b2 = try d.byte();
+        r = if (b1 & 0x80 != 0) 0 else 1;
+        x = if (b1 & 0x40 != 0) 0 else 1;
+        b = if (b1 & 0x20 != 0) 0 else 1;
+        map = b1 & 0x1f;
+        w = b2 & 0x80 != 0;
+        vvvv = @intCast(~(b2 >> 3) & 0xf);
+        l = b2 & 4 != 0;
+        pp = @intCast(b2 & 3);
+    }
+    if (l) return common.invalid(d.s, d.raw);
+    const op = try d.byte();
+    ins.pfx.rex = (if (w) @as(u8, 8) else 0) | (@as(u8, r) << 2) | (@as(u8, x) << 1) | b;
+    ins.opsz = if (w) 8 else 4;
+    ins.vvvv = vvvv;
+    ins.op = .bmi;
+    try d.modrm();
+    switch (map) {
+        2 => switch (op) {
+            0xf2 => if (pp == 0) {
+                ins.aux = @intFromEnum(Bmi.andn);
+            } else return common.invalid(d.s, d.raw),
+            0xf7 => ins.aux = switch (pp) {
+                0 => @intFromEnum(Bmi.bextr),
+                1 => @intFromEnum(Bmi.shlx),
+                2 => @intFromEnum(Bmi.sarx),
+                else => @intFromEnum(Bmi.shrx),
+            },
+            0xf3 => {
+                if (pp != 0) return common.invalid(d.s, d.raw);
+                ins.aux = switch (ins.opx) {
+                    1 => @intFromEnum(Bmi.blsr),
+                    2 => @intFromEnum(Bmi.blsmsk),
+                    3 => @intFromEnum(Bmi.blsi),
+                    else => return common.invalid(d.s, d.raw),
+                };
+            },
+            0xf5 => ins.aux = switch (pp) {
+                0 => @intFromEnum(Bmi.bzhi),
+                2 => @intFromEnum(Bmi.pext),
+                3 => @intFromEnum(Bmi.pdep),
+                else => return common.invalid(d.s, d.raw),
+            },
+            0xf6 => {
+                if (pp != 3) return common.invalid(d.s, d.raw);
+                ins.aux = @intFromEnum(Bmi.mulx);
+            },
+            else => return common.invalid(d.s, d.raw),
+        },
+        3 => {
+            if (op != 0xf0 or pp != 3) return common.invalid(d.s, d.raw);
+            ins.aux = @intFromEnum(Bmi.rorx);
+            ins.imm = try d.immN(1);
+        },
+        else => return common.invalid(d.s, d.raw),
+    }
 }
 
 fn aluOp(grp: u3) Op {
@@ -1294,6 +1402,11 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
         0x3f => ins.sse = .pmaxud,
         0x40 => ins.sse = .pmulld,
         0x41 => ins.sse = .phminposuw,
+        0xdb => ins.sse = .aesimc,
+        0xdc => ins.sse = .aesenc,
+        0xdd => ins.sse = .aesenclast,
+        0xde => ins.sse = .aesdec,
+        0xdf => ins.sse = .aesdeclast,
         else => return common.invalid(d.s, d.raw),
     }
 }
@@ -1387,6 +1500,14 @@ fn sseOp3a(d: *Dec) common.DecodeError!void {
         },
         0x42 => {
             ins.sse = .mpsadbw;
+            ins.imm = try d.immN(1);
+        },
+        0x44 => {
+            ins.sse = .pclmulqdq;
+            ins.imm = try d.immN(1);
+        },
+        0xdf => {
+            ins.sse = .aeskeygenassist;
             ins.imm = try d.immN(1);
         },
         0x0e => {

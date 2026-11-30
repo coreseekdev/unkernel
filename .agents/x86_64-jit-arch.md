@@ -728,6 +728,30 @@ interpreter == JIT. A per-extension decode/execute regression in
 `tests.zig` covers one encoding per instruction (and no valid encoding
 returns #UD).
 
+### Stage 4q: BMI1/BMI2, AES-NI and PCLMULQDQ (2026-11-30)
+
+Added a minimal VEX decoder (2-byte C5 and 3-byte C4, 0F38/0F3A maps)
+used only for BMI1/BMI2; every other VEX/EVEX encoding (including AVX
+L=0) still raises `#UD`. Implemented ANDN, BEXTR, BLSI, BLSMSK, BLSR,
+BZHI, MULX, PDEP, PEXT, RORX, SARX, SHLX and SHRX for 32/64-bit
+register and memory forms, with the hardware flag rules (ANDN/BEXTR/
+BLS*/BZHI clear CF/PF/AF/ZF/SF/OF then set ZF/SF and CF where
+specified; MULX/PDEP/PEXT/RORX/SARX/SHLX/SHRX leave flags unchanged).
+
+Implemented AES-NI (AESIMC/AESENC/AESENCLAST/AESDEC/AESDECLAST/
+AESKEYGENASSIST with exact S-box, ShiftRows, MixColumns/inverse and key
+schedule assist) and PCLMULQDQ (imm8 quadword selection and the exact
+128-bit carry-less product). The carry-less multiply is a portable bit
+loop; results are exact.
+
+CPUID now advertises PCLMULQDQ (leaf 1 ECX bit 1), AES-NI (25), BMI1
+(leaf 7 EBX bit 3) and BMI2 (8); AVX/AVX2 stay clear.
+
+Native-oracle fixtures `test/x86-64-ssebench-aes.c` and
+`test/x86-64-ssebench-bmi.c` (AES/PCLMUL and all BMI instructions, both
+widths, flags) pass native == interpreter == JIT; `tests.zig` adds
+per-extension no-#UD regressions and CPUID assertions.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -942,11 +966,12 @@ rather than deepen chaining or chase per-op bytes.
   fixture. FPU stays clear for the documented bit-exactness gaps.
 - **Stage 4p (done):** SSE3/SSSE3/SSE4.1/SSE4.2 complete for the XMM/GPR
   forms and advertised; remaining 0F 38/0F 3A encodings implemented.
-- **Stage 4q:** x87 bit-exactness (transcendental hardware polynomials,
-  FCW.RC arithmetic, denormal results) or hardware-exact packed-float
-  flags/RC/NaN/alignment, whichever a workload demands first; then a
-  VEX/EVEX front end (AVX/AVX2/BMI). Integer per-op performance stays
-  frozen.
+- **Stage 4q (done):** BMI1/BMI2 via a minimal VEX decoder, AES-NI and
+  PCLMULQDQ; advertised in CPUID with native-oracle fixtures.
+- **Stage 4r:** the full VEX/EVEX front end (AVX/AVX2/FMA, 3-operand
+  forms, YMM/ZMM state), or x87 bit-exactness / hardware-exact
+  packed-float flags, whichever a workload demands first. Integer per-op
+  performance stays frozen.
 
 ## 7. Consequences and risks
 
