@@ -389,14 +389,76 @@ semantics, so the JIT is exact to the tier but not bit-for-bit to
 hardware on those cases. Hardware DE/NaN-payload and CVTSS2SI rounding
 remain decoded-tier projects, like packed flags.
 
-**Finding (pre-existing, not the helper).** The battery exposed an
-integer JIT divergence when the compiler strength-reduced `setrc(rc)` so
-the MXCSR RC field *is* the loop counter (`add ecx,0x2000;
-cmp ecx,0x8000; jne`). It reproduces at HEAD b89f178 with scalar JIT
-off and disappears when `setrc`/`flags` are `noinline`; the fixture
-marks them noinline and records the shape. The integer path is frozen
-and untouched this round; fixing/characterizing this is the next
-correctness item.
+**Correctness follow-up.** The divergence found while building the
+battery was not the integer ALU path and not the scalar helper: the
+module prologue loaded only *read* registers while the shared epilogue
+stores every *written* register. The `setrc` inlining/strength
+reduction only changed block boundaries and made it visible. See
+Stage 4g.
+
+### Stage 4g: shared-epilogue register liveness (2026-11-30)
+
+**Root cause.** A compiled module is a prefix of one decoded block plus
+an optional linked successor. Every exit -- a taken branch, a hand-back,
+or the fallthrough -- goes through one shared epilogue that stores every
+register in the module's written mask (`gprs_w` / `xmm_w`). The prologue
+loaded only the read mask (`gprs` / `xmm_r`). A register written only on
+a path that was not taken, or only after a hand-back point, therefore
+had an uninitialized (zero) local, and the epilogue overwrote the
+guest's value.
+
+The first observed case was XMM0 at the `fold` loop entry in the scalar
+battery. A temporary JIT/interpreter state trace showed the first
+divergence at the loop head: the module starting at the loop's `jne`
+had `xr=0, xw=1`, because the untaken fallthrough contained
+`movss xmm0,[rip]` (the XMM mask marks a load destination written but
+not read). GPR reads are conservatively over-marked, so the practical
+case is XMM loads. The original "MXCSR RC loop counter" hypothesis was
+a red herring: `noinline setrc` only moved the block boundaries and hid
+the bug. The integer per-op path was not involved.
+
+**Fix.** Load the union in the prologue: `gprs | gprs_w` and
+`xmm_r | xmm_w`. A register not written on the executed path now keeps
+its incoming guest value, so the shared epilogue store is correct on
+every path (single-block, linked, and every hand-back). No per-path
+store mask is needed.
+
+**Regression.** `test/x86-64-jit.mjs` adds `sseuntakenxmm`: a
+hand-written guest where a conditional branch skips a write-only
+`movss`, with unsupported `rdtsc` barriers isolating the setup and
+observation. The jcc module has `xr=0, xw=1`. On e0d9273 the JIT exits
+0 while the interpreter exits 0xc0 (35 retired instructions on both);
+after the fix both exit 0xc0. The scalar fixture no longer uses the
+noinline workaround and now exercises the same invariant with all four
+MXCSR rounding modes.
+
+**Cost.** The union adds a prologue load only for a register written
+but not read anywhere in the module (`xmm_w & ~xmm_r` for XMM; GPR
+reads are over-marked). Deterministic Callgrind Ir (main b2d200d,
+5M/10M): old 16.7692, fixed 16.5610 Ir/guest, **B/A 0.988**, within
+noise. The fix is unconditional: correctness is not a benchmark
+decision.
+
+### Hardware-exact decoded-tier gaps (scope)
+
+- **CVTSS2SI/CVTSD2SI non-truncating rounding:** *small and exact.* The
+  tier rounds even regardless of MXCSR.RC. Implement with
+  `roundEven`/floor/ceil/trunc from `mxcsrRm` in `exec.zig` and mirror it
+  in the narrow helper; the scalar battery already covers all four
+  modes. This is a decoded-tier semantic change, so land it deliberately
+  with a native cross-check.
+- **DE (denormal-operand) sticky bit:** `fpu.F32/F64` tracks
+  NV/DZ/OF/UF/NX but has no DE flag. Adding it means detecting denormal
+  inputs in every arithmetic op and the x87 paths, and deciding what the
+  shared A64 users should see. Medium risk; separate increment.
+- **NaN payloads:** the tier canonicalizes NaNs to 0x7fc00000; hardware
+  quiets and propagates source payloads with operand-order rules. This
+  is a deliberate fpu default; changing it touches every FP operation
+  and needs exhaustive per-op tests. Large; defer.
+- **Packed-float flags/rounding:** the tier uses plain wasm f32x4 (RNE,
+  no MXCSR flags) for ADDPS/...; hardware uses MXCSR.RC and sets sticky
+  flags. Exactness needs per-lane softfloat or a vector softfloat path,
+  which would erase the packed-float win. Decoded-tier project.
 
 ## 3. Decisions
 
@@ -566,10 +628,13 @@ rather than deepen chaining or chase per-op bytes.
 - **Stage 4f (done):** narrow `kw_x86_f32op` softfloat helper (result +
   MXCSR flags in one call, no decode/spill); scalar float is **on by
   default**, paired 0.190 (5.3x), exact to the tier.
-- **Stage 4g:** characterize/fix the pre-existing integer loop/MXCSR RC
-  divergence; hardware DE/NaN-payload and CVTSS2SI rounding as
-  decoded-tier projects; hardware-exact packed flags/rounding; more
-  packed ops only with a workload. Integer per-op tuning stays frozen.
+- **Stage 4g (done):** shared-epilogue register-liveness fix; the old
+  "MXCSR RC loop counter" symptom was an untaken write-only XMM load.
+  Deterministic `sseuntakenxmm` regression; exact.
+- **Stage 4h:** CVTSS2SI/CVTSD2SI MXCSR.RC rounding (small, exact) with
+  a native cross-check; then DE/NaN-payload and hardware-exact packed
+  flags as decoded-tier projects. More packed ops only with a workload.
+  Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 

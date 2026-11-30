@@ -6,9 +6,6 @@
 // the paired benchmark; the battery runs once and folds every result and
 // flag word into stdout and the exit status.
 //
-// setrc/flags are noinline on purpose: an unrelated pre-existing JIT issue
-// (integer loop whose counter is strength-reduced to the MXCSR RC field)
-// changes results only for the inlined form. See .agents/x86_64-jit.md.
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -45,12 +42,12 @@ static const uint32_t sv[18] = {
   0xbf000000u, 0x40400000u,
 };
 
-__attribute__((noinline)) static void setrc(uint32_t rc) {
+static void setrc(uint32_t rc) {
   uint32_t m = _mm_getcsr();
   _mm_setcsr((m & ~0x6000u) | ((rc & 3u) << 13));
   _mm_setcsr(_mm_getcsr() & ~0x3fu); // clear the sticky exception flags
 }
-__attribute__((noinline)) static uint32_t flags(void) { return _mm_getcsr() & 0x3fu; }
+static uint32_t flags(void) { return _mm_getcsr() & 0x3fu; }
 
 static void binop(int op, uint32_t ab, uint32_t bb, uint32_t rc) {
   setrc(rc);

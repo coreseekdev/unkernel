@@ -3835,9 +3835,14 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
         if (ins.pfx.seg == 0x64) need_fs = true;
         if (ins.pfx.seg == 0x65) need_gs = true;
     }
-    mc.gpr_load = @intCast(@popCount(gprs));
+    // The epilogue is shared by every exit path (taken branches, hand-backs,
+    // fallthrough), so it must be able to store any written register without
+    // clobbering the guest value when this path did not write it. Load the
+    // union of read and written registers: a write-only register on the
+    // untaken path then holds its incoming value in the local.
+    mc.gpr_load = @intCast(@popCount(gprs | gprs_w));
     mc.gpr_store = @intCast(@popCount(gprs_w));
-    mc.xmm_load = @intCast(@popCount(xmm_r));
+    mc.xmm_load = @intCast(@popCount(xmm_r | xmm_w));
     mc.xmm_store = @intCast(@popCount(xmm_w));
     mc.store_save = @intCast(@popCount(gprs & ~gprs_w));
     mc.flags_load = flags_read or flags_write;
@@ -3886,10 +3891,10 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     e.op(W.@"return");
     e.close();
 
-    // prologue: touched GPRs (the accumulator-immediate forms above were
-    // the missing implicit read in the first masked-load attempt).
+    // prologue: touched GPRs. Written-only registers are loaded too because
+    // the shared epilogue stores them on paths that did not write them.
     for (0..16) |i| {
-        if (gprs & (@as(u16, 1) << @intCast(i)) == 0) continue;
+        if ((gprs | gprs_w) & (@as(u16, 1) << @intCast(i)) == 0) continue;
         e.get(l_x);
         e.mem(W.i64_load, 3, gprOff(@intCast(i)));
         e.set(gprLocal(@intCast(i)));
@@ -3902,7 +3907,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     if (simd_ok and (xmm_r | xmm_w) != 0) {
         var xi: usize = 0;
         while (xi < 16) : (xi += 1) {
-            if (xmm_r & (@as(u16, 1) << @intCast(xi)) != 0) getXmm(&e, @intCast(xi));
+            if ((xmm_r | xmm_w) & (@as(u16, 1) << @intCast(xi)) != 0) getXmm(&e, @intCast(xi));
         }
     }
     if (need_fs) {
