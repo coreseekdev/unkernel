@@ -102,6 +102,54 @@ removed 22M interpreted instructions but did not move Tot and was
 reverted. Event hand-backs in that run: 23,297 prefix (SSE 17,518),
 341,433 read-TLB, 213,451 write-TLB, 19,623 budget.
 
+### Stage 1 measurement: per-entry state cost
+
+Sampled per block (first 256 entries), 4G md10, 414 blocks / 31,637 entries:
+
+| counter | per entry |
+|---|---|
+| prologue bytes (entry check + prologue + dispatch) | 146.3 |
+| epilogue bytes | 69.2 |
+| GPR loads / stores | 6.22 / 6.22 |
+| flags load / store | 0.88 / 0.88 |
+| FS / GS | 14.5% / 0% |
+
+Prologue+epilogue is **~215 wasm bytes per entry** and is the largest
+per-entry state cost. Two mask refinements were implemented and measured:
+FS/GS loads are now gated on `need_fs`/`need_gs` (GS is unused in this
+workload; FS in 14.5% of entries), and the epilogue stores only GPRs that
+the module actually writes (`markWritten`) instead of every touched GPR.
+After the change: 131.5 + 56.3 = **187.8 bytes/entry**, 4.41 stores/entry
+(1.82 saved). The full e2e is exact.
+
+Paired A/B (4G md10): 7-pair median 1.019 (0.969-1.055), 15-pair median
+**1.003** (0.943-1.083, spread 14%). The reduction is **within noise**:
+the static prologue/epilogue bytes are not the dynamic bottleneck at this
+window. Page-straddle fallback is only **296** instructions at 4G
+(warm/cold 239,606, u0 19,529, budget 22,168 of 327,003 interpreted).
+
+Decision: keep the exact, code-reducing state-mask refinement, but **do
+not** attempt a shared prologue/pinned-register model or a two-page block
+now. Neither is justified by the dynamic data; a future attempt needs a
+workload where per-entry state is shown to dominate the paired time.
+
+### Stage 3 SIMD readiness
+
+- `cap_simd` (caps bit 5) is negotiated in `jit.init` into `simd_ok`; the
+  Node host already advertises it after V8 accepts SIMD, and
+  `KWEMU_JIT_SIMD=0` turns it off.
+- ABI: XMM0..15 are reserved as **v128 locals 37..52**, after the i32
+  local 36; the integer local ABI (0..36) and the
+  `(i64 x4) -> i64` signature are unchanged. The memory image is
+  `Regs.xmm[16][2]u64` (16 bytes per XMM).
+- Probe: `x86_jit_simd_probe` emits a self-contained module that declares
+  one v128 local and uses `v128.const`, `v128.xor` and
+  `i32x4.extract_lane`, compiles it through `kw_host_jit_compile`, calls
+  it, and returns lane 0 (`0x11223344`). The e2e prints
+  `simd probe: ok (v128 local declared and used)`.
+- No guest SSE op is translated yet. The SSE subset remains staged behind
+  `simd_ok`; per-op SSE work is Stage 4, not this round.
+
 ## 3. Decisions
 
 ### D1 - Execution model: single-block modules + one direct edge
@@ -215,6 +263,7 @@ architecture is fixed.
 | lazy RFLAGS + `deferFlags` + partial CF | any second pending slot, cross-block flag liveness, region-shared flags |
 | shared cold-flag exit (reverted) | same flag-model changes; region ABI |
 | touched-GPR / RFLAGS masks | pinned registers, region-shared prologue/epilogue, v128 locals |
+| FS/GS load gating + write-only GPR store mask | pinned registers, region-shared prologue/epilogue, a different XMM load/store policy |
 | one-edge link (`link_len/jid/epoch`) | region/superblock model, block-cache layout, indirect-target policy |
 | charge-at-exit / `ret_pending` | region/trace retired accounting, budget model |
 | memory ADC/SBB partial CF (reverted) | flag model and cold-exit sharing |
@@ -224,8 +273,11 @@ architecture is fixed.
 ## 5. Recommended architecture
 
 **Single-block wasm64 modules with one directly linked successor, masked
-touched state, one lazy pending flag op, inline data-TLB with hand-back,
-and the fixed `(retired << 8) | kind` ABI.**
+touched state (load touched, store written, FS/GS only when used), one
+lazy pending flag op, inline data-TLB with hand-back, and the fixed
+`(retired << 8) | kind` ABI.** XMM0..15 are reserved as v128 locals for a
+capability-gated SSE stage; the integer ABI and modules are unchanged
+until an SSE op is enabled.
 
 Do not build a multi-block region for this workload. The hotness data
 (0.006% second-edge demand) and the direct gated experiment (1.033-1.079
@@ -236,18 +288,19 @@ rather than deepen chaining or chase per-op bytes.
 
 ## 6. Staged plan
 
-- **Stage 0 (this round):** freeze the architecture in this record, keep
-  the bounded per-member instrumentation, no codegen changes; required
-  builds/e2e pass.
-- **Stage 1:** measure per-entry module cost (prologue/epilogue bytes and
-  time) and the page-straddle tail; choose the next coverage lever
-  (two-page block vs capability-gated SSE) with paired data.
+- **Stage 0 (done):** freeze the architecture in this record, keep the
+  bounded per-member instrumentation.
+- **Stage 1 (done):** measured per-entry state cost and the page-straddle
+  tail; implemented the exact FS/GS + write-mask refinement (neutral
+  paired, smaller emitted state). No shared prologue/pinned registers and
+  no two-page block: the data does not justify either.
 - **Stage 2:** only if a workload reaches the >5% second-edge trigger,
   prototype a shared-prologue region behind a feature flag and gate it
   on dynamic exit share; otherwise skip.
-- **Stage 3:** state-model upgrades (two-slot pending flags, v128
-  locals/SIMD capability) as standalone architecture changes with their
-  own paired measurements.
+- **Stage 3 (readiness done):** `cap_simd`, v128 locals 37..52 and the
+  XMM representation are reserved; a v128 probe validates through the
+  host. The two-slot pending-flag model and the actual SSE subset remain
+  future standalone changes with their own paired measurements.
 - **Stage 4:** per-op tuning only inside the frozen architecture.
 
 ## 7. Consequences and risks

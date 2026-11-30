@@ -130,6 +130,8 @@ const names = [
   "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget", "links",
   "sample_blocks", "sample_hits", "sample_exits", "edge2_sample_exits",
   "edge2_ge32", "edge2_half", "edge2_80", "sample_done",
+  "sample_pro_bytes", "sample_epi_bytes", "sample_gpr_loads", "sample_gpr_stores",
+  "sample_store_save", "sample_flags_load", "sample_flags_store", "sample_fs", "sample_gs",
 ];
 let stats = null;
 if (ex.x86_jit_stats) {

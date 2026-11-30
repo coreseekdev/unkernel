@@ -67,6 +67,8 @@ const statNames = [
   "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget", "links",
   "sample_blocks", "sample_hits", "sample_exits", "edge2_sample_exits",
   "edge2_ge32", "edge2_half", "edge2_80", "sample_done",
+  "sample_pro_bytes", "sample_epi_bytes", "sample_gpr_loads", "sample_gpr_stores",
+  "sample_store_save", "sample_flags_load", "sample_flags_store", "sample_fs", "sample_gs",
 ];
 function readStats(ex, mem) {
   if (!ex.x86_jit_stats) return null;
@@ -837,5 +839,30 @@ await measure("shiftflags", shiftFlagsCode(1_000_001), null, null, { printStats:
 await measure("callbranch", callBranchCode(2_000_001), null, 5 + callBranchPerIter * 2_000_001, { eager: false, printStats: true });
 await measure("jmpchain", jmpChainCode(2_000_001), null, null, { printStats: true });
 await measure("cmpxchg", cmpxchgCode(100_000), null, null, { printStats: true });
+
+// Stage 3 readiness: a self-contained v128 module compiled through the same
+// host path. It declares one v128 local and uses v128.const/xor/extract.
+async function simdProbe() {
+  const host = createJitHost({ available: true, eager: true, table: true });
+  const imports = {
+    env: { host_write: () => {}, host_now_ns: () => Number(process.hrtime.bigint()) },
+    unkernel: host.imports,
+  };
+  const instance = await WebAssembly.instantiate(module, imports);
+  host.attach(instance.exports);
+  const p = instance.exports.x86_jit_simd_probe;
+  return p ? Number(p()) : null;
+}
+const sp = await simdProbe();
+if (sp === null) {
+  console.log("x86_64-jit simd probe: no export");
+} else if (sp === 0x11223344) {
+  console.log("x86_64-jit simd probe: ok (v128 local declared and used)");
+} else if (sp === 0) {
+  console.log("x86_64-jit simd probe: skipped (host cap_simd off)");
+} else {
+  console.error(`x86_64-jit simd probe: FAILED (0x${sp.toString(16)})`);
+  failed++;
+}
 
 process.exit(failed === 0 ? 0 : 1);

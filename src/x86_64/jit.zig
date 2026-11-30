@@ -89,6 +89,15 @@ pub const Stats = extern struct {
     edge2_half: u64 = 0,
     edge2_80: u64 = 0,
     sample_done: u64 = 0,
+    sample_pro_bytes: u64 = 0,
+    sample_epi_bytes: u64 = 0,
+    sample_gpr_loads: u64 = 0,
+    sample_gpr_stores: u64 = 0,
+    sample_store_save: u64 = 0,
+    sample_flags_load: u64 = 0,
+    sample_flags_store: u64 = 0,
+    sample_fs: u64 = 0,
+    sample_gs: u64 = 0,
 };
 
 var stats: Stats = .{};
@@ -265,6 +274,16 @@ pub fn noteSampleEntry(e: anytype) void {
         stats.sample_blocks += 1;
     }
     stats.sample_hits += 1;
+    const m = &e.jx;
+    stats.sample_pro_bytes += m.pro_bytes;
+    stats.sample_epi_bytes += m.epi_bytes;
+    stats.sample_gpr_loads += m.gpr_load;
+    stats.sample_gpr_stores += m.gpr_store;
+    stats.sample_store_save += m.store_save;
+    if (m.cost_flags & 1 != 0) stats.sample_flags_load += 1;
+    if (m.cost_flags & 2 != 0) stats.sample_flags_store += 1;
+    if (m.cost_flags & 4 != 0) stats.sample_fs += 1;
+    if (m.cost_flags & 8 != 0) stats.sample_gs += 1;
 }
 
 pub fn noteSampleExit(e: anytype, kind: u8, rip: u64) void {
@@ -293,12 +312,14 @@ pub fn endRun(executed: u64, compiled: u64) void {
 
 fn statsExport(out: [*]u64) callconv(.c) u32 {
     const fields = [_]*const u64{
-        &stats.modules,            &stats.compile_fails,     &stats.translated_insns, &stats.entries,
-        &stats.compiled_insns,     &stats.interpreted_insns, &stats.hb_prefix,        &stats.hb_read,
-        &stats.hb_write,           &stats.hb_code,           &stats.stops_irq,        &stats.stops_budget,
-        &stats.links,              &stats.sample_blocks,     &stats.sample_hits,      &stats.sample_exits,
-        &stats.edge2_sample_exits, &stats.edge2_ge32,        &stats.edge2_half,       &stats.edge2_80,
-        &stats.sample_done,
+        &stats.modules,            &stats.compile_fails,     &stats.translated_insns,  &stats.entries,
+        &stats.compiled_insns,     &stats.interpreted_insns, &stats.hb_prefix,         &stats.hb_read,
+        &stats.hb_write,           &stats.hb_code,           &stats.stops_irq,         &stats.stops_budget,
+        &stats.links,              &stats.sample_blocks,     &stats.sample_hits,       &stats.sample_exits,
+        &stats.edge2_sample_exits, &stats.edge2_ge32,        &stats.edge2_half,        &stats.edge2_80,
+        &stats.sample_done,        &stats.sample_pro_bytes,  &stats.sample_epi_bytes,  &stats.sample_gpr_loads,
+        &stats.sample_gpr_stores,  &stats.sample_store_save, &stats.sample_flags_load, &stats.sample_flags_store,
+        &stats.sample_fs,          &stats.sample_gs,
     };
     for (fields, 0..) |p, i| out[i] = p.*;
     return fields.len;
@@ -316,6 +337,7 @@ comptime {
         @export(&opSizeExport, .{ .name = "x86_jit_op_size" });
         @export(&thresholdExport, .{ .name = "x86_jit_threshold" });
         @export(&dbgExport, .{ .name = "x86_jit_dbg" });
+        @export(&simdProbeExport, .{ .name = "x86_jit_simd_probe" });
     }
 }
 
@@ -347,6 +369,14 @@ pub const Meta = extern struct {
     _pad2: u32 = 0,
     /// x86_64.state.code_epoch when the link was validated.
     link_epoch: u64 = 0,
+    /// Per-module state-mask cost (architecture measurement; not codegen).
+    pro_bytes: u16 = 0,
+    epi_bytes: u16 = 0,
+    gpr_load: u8 = 0,
+    gpr_store: u8 = 0,
+    store_save: u8 = 0,
+    /// bit0 flags load, bit1 flags store, bit2 fs, bit3 gs.
+    cost_flags: u8 = 0,
 };
 
 // Locals of the generated function.
@@ -370,6 +400,10 @@ const l_fs = 16;
 const l_gs = 17;
 const l_t2 = 18;
 const l_pcf = 19;
+/// XMM0..15: v128 locals, appended after the i32 local so the integer ABI
+/// (0..36) is unchanged. The memory image is Regs.xmm[16][2] (16 bytes).
+const l_xmm0 = 37;
+const n_xmm = 16;
 const l_idx = 36; // i32
 const n_i64_locals = 32; // locals 4..35
 
@@ -379,6 +413,9 @@ extern "unkernel" fn kw_host_jit_free(slot: u32) void;
 
 var caps: u32 = 0;
 var available: bool = false;
+/// Host compiles fixed-width SIMD (cap bit 5): v128 locals/instructions may
+/// be emitted and Regs.xmm is the backing store.
+var simd_ok: bool = false;
 var threshold: u16 = 16;
 /// Set by x86_jit_threshold before kwh_run; init() re-applies it.
 var threshold_override: u16 = 0;
@@ -431,6 +468,7 @@ pub fn init() void {
         }
     }
     if (!slots_ok) available = false;
+    simd_ok = available and caps & 32 != 0;
 }
 
 pub fn warmStart() u16 {
@@ -625,6 +663,11 @@ const Emit = struct {
         e.op(opc);
         e.uleb(alignment);
         e.uleb(off);
+    }
+    /// Fixed-width SIMD opcode: 0xfd prefix + uleb subopcode.
+    fn simd(e: *Emit, sub: u32) void {
+        e.op(0xfd);
+        e.uleb(sub);
     }
     fn open(e: *Emit, kind: u8, bt: u8) void {
         e.op(kind);
@@ -849,6 +892,62 @@ fn markGpr(gprs: *u16, ins: *const Insn, r: u4, src8: bool) void {
         }
     }
     gprs.* |= @as(u16, 1) << rr;
+}
+
+/// Conservative set of GPRs the instruction writes. Over-approximating is
+/// safe (a redundant store); under-approximating is not. Used for the
+/// per-entry cost measurement and a future store-mask split.
+fn markWritten(w: *u16, ins: *const Insn) void {
+    var mark_rm = false;
+    var mark_reg = false;
+    var mark_rax = false;
+    switch (ins.op) {
+        .mov => switch (ins.form) {
+            0, 1 => mark_rm = true,
+            2, 3 => mark_reg = true,
+            0xb0, 0xb8 => mark_rm = true,
+            0xc6 => mark_rm = true,
+            else => {
+                mark_reg = true;
+                mark_rm = true;
+            },
+        },
+        .movzx, .movsx, .movsxd, .lea => mark_reg = true,
+        .add, .sub, .and_, .or_, .xor_, .adc, .sbb => {
+            if (ins.form == 0x11) {
+                mark_rax = true;
+            } else if (ins.form == 2 or ins.form == 3) {
+                mark_reg = true;
+            } else {
+                mark_rm = true;
+            }
+        },
+        .cmp, .test_ => {},
+        .inc, .dec, .neg, .not => mark_rm = true,
+        .imul, .bsf, .bsr, .tzcnt, .lzcnt, .popcnt, .cmovcc => mark_reg = true,
+        .shl, .shr, .sar, .rol, .ror => mark_rm = true,
+        .setcc, .bswap => mark_rm = true,
+        .cmpxchg => {
+            mark_reg = true;
+            mark_rax = true;
+        },
+        .pop => mark_rm = true,
+        .push, .leave, .call, .ret, .jmp, .jcc, .nop, .endbr, .pause => {},
+        else => {
+            if (ins.has_modrm) {
+                mark_reg = true;
+                mark_rm = true;
+            }
+        },
+    }
+    if (mark_reg) markGpr(w, ins, ins.reg, false);
+    if (mark_rm and !ins.mem) markGpr(w, ins, ins.rm, false);
+    if (mark_rax) markGpr(w, ins, 0, false);
+    switch (ins.op) {
+        .push, .pop, .call, .ret, .leave => markGpr(w, ins, 4, false),
+        else => {},
+    }
+    if (ins.op == .leave) markGpr(w, ins, 5, false);
 }
 
 /// Target pc of a block whose last instruction is a direct call or jmp.
@@ -2583,7 +2682,19 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
 
 // ---- module ----------------------------------------------------------------------
 
-fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
+const ModuleCost = struct {
+    pro_bytes: u16 = 0,
+    epi_bytes: u16 = 0,
+    gpr_load: u8 = 0,
+    gpr_store: u8 = 0,
+    store_save: u8 = 0,
+    flags_load: bool = false,
+    flags_store: bool = false,
+    fs: bool = false,
+    gs: bool = false,
+};
+
+fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost) ?usize {
     const Ctx = struct {
         m0: @TypeOf(entry),
         u: usize,
@@ -2633,12 +2744,14 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     // prologue load nor an epilogue store; this is most of the per-entry
     // cost at ~18 guest instructions per entry.
     var gprs: u16 = 0;
+    var gprs_w: u16 = 0;
     var flags_read = false;
     var flags_write = false;
     var need_fs = false;
     var need_gs = false;
     for (0..ctx.n) |k| {
         const ins = ctx.ins(k);
+        markWritten(&gprs_w, ins);
         if (ins.has_modrm) {
             markGpr(&gprs, ins, ins.reg, false);
             if (ins.mem) {
@@ -2671,6 +2784,13 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
         if (ins.pfx.seg == 0x64) need_fs = true;
         if (ins.pfx.seg == 0x65) need_gs = true;
     }
+    mc.gpr_load = @intCast(@popCount(gprs));
+    mc.gpr_store = @intCast(@popCount(gprs_w));
+    mc.store_save = @intCast(@popCount(gprs & ~gprs_w));
+    mc.flags_load = flags_read or flags_write;
+    mc.flags_store = flags_write;
+    mc.fs = need_fs;
+    mc.gs = need_gs;
     var e: Emit = .{};
     e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
     // type 0: (i64 i64 i64 i64) -> i64
@@ -2687,6 +2807,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     const body = e.reserve();
     // locals: 28 i64 (4..31), 1 i32 (32)
     e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });
+    const pro_before = e.pos;
 
     // f(..., cpu = 0): return 0 at once (the host's warm-up call).
     e.get(l_cpu);
@@ -2709,12 +2830,16 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
         e.mem(W.i64_load32_u, 2, reg_eflags);
         e.set(l_flags);
     }
-    e.get(l_x);
-    e.mem(W.i64_load, 3, @offsetOf(Regs, "fs_base"));
-    e.set(l_fs);
-    e.get(l_x);
-    e.mem(W.i64_load, 3, @offsetOf(Regs, "gs_base"));
-    e.set(l_gs);
+    if (need_fs) {
+        e.get(l_x);
+        e.mem(W.i64_load, 3, @offsetOf(Regs, "fs_base"));
+        e.set(l_fs);
+    }
+    if (need_gs) {
+        e.get(l_x);
+        e.mem(W.i64_load, 3, @offsetOf(Regs, "gs_base"));
+        e.set(l_gs);
+    }
     e.k64(0);
     e.set(l_ret);
     e.k64(kind_done);
@@ -2738,6 +2863,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     e.uleb(ctx.n);
     for (0..ctx.n) |k| e.uleb(k);
     e.uleb(ctx.n - 1);
+    mc.pro_bytes = @intCast(@min(e.pos - pro_before, 65535));
 
     var prev_fall = false;
     for (0..ctx.n) |k| {
@@ -2777,9 +2903,10 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
         e.brExit();
     }
     e.close(); // exit block
+    const epi_before = e.pos;
 
     for (0..16) |i| {
-        if (gprs & (@as(u16, 1) << @intCast(i)) == 0) continue;
+        if (gprs_w & (@as(u16, 1) << @intCast(i)) == 0) continue;
         e.get(l_x);
         e.get(gprLocal(@intCast(i)));
         e.mem(W.i64_store, 3, gprOff(@intCast(i)));
@@ -2799,6 +2926,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     e.get(l_kind);
     e.op(W.i64_or);
     e.op(W.end);
+    mc.epi_bytes = @intCast(@min(e.pos - epi_before, 65535));
     e.patch(body);
     e.patch(code_sec);
     if (!e.ok) return null;
@@ -2823,7 +2951,8 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
             v = entry.link_len;
         }
     }
-    const len = emitModule(entry, u, lp, v) orelse {
+    var mc: ModuleCost = .{};
+    const len = emitModule(entry, u, lp, v, &mc) orelse {
         m.warm = 0;
         stats.compile_fails += 1;
         return false;
@@ -2842,9 +2971,87 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
     m.link_jid = if (lp != null) entry.link_jid else 0;
     m.link_epoch = if (lp != null) entry.link_epoch else 0;
     m.link_len = @intCast(v);
+    m.pro_bytes = mc.pro_bytes;
+    m.epi_bytes = mc.epi_bytes;
+    m.gpr_load = mc.gpr_load;
+    m.gpr_store = mc.gpr_store;
+    m.store_save = mc.store_save;
+    m.cost_flags = (if (mc.flags_load) @as(u8, 1) else 0) |
+        (if (mc.flags_store) @as(u8, 2) else 0) |
+        (if (mc.fs) @as(u8, 4) else 0) |
+        (if (mc.gs) @as(u8, 8) else 0);
     m.warm = 0;
     stats.modules += 1;
     stats.translated_insns += u + v;
     if (lp != null) stats.links += 1;
     return true;
+}
+
+// ---- SIMD readiness probe --------------------------------------------------------
+//
+// A self-contained module that declares one v128 local, uses v128.const /
+// v128.xor / i32x4.extract_lane, and returns lane 0 (0x11223344). It is
+// compiled through the host path and invoked once, proving the host accepts
+// v128 and that the emitter can declare/use it without touching the integer
+// module ABI. No guest SSE op is translated yet.
+
+var probe_meta: Meta = .{};
+
+fn emitSimdProbe() ?usize {
+    var e: Emit = .{};
+    e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+    // type 0: (i64 i64 i64 i64) -> i64
+    e.ops(&.{ 0x01, 0x09, 0x01, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
+    e.ops(&.{ 0x03, 0x02, 0x01, 0x00 });
+    e.ops(&.{ 0x07, 0x05, 0x01, 0x01, 'f', 0x00, 0x00 });
+    e.op(0x0a);
+    const code_sec = e.reserve();
+    e.uleb(1);
+    const body = e.reserve();
+    // The guest local layout: 32 i64 (4..35), 1 i32 (36), then the 16
+    // reserved v128 locals (37..52). Use XMM0 at 37.
+    e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm, W.v128_t });
+    // f(cpu = 0) returns 0 at once (host compile contract).
+    e.get(1);
+    e.op(W.i64_eqz);
+    e.open(W.@"if", W.void_t);
+    e.k64(0);
+    e.op(W.@"return");
+    e.close();
+    // local 4 = { 0x11223344, 0, 0, 0 }
+    e.simd(0x0c);
+    e.ops(&.{ 0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    e.set(l_xmm0);
+    // zero ^ local4, extract lane 0
+    e.simd(0x0c);
+    e.ops(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    e.get(l_xmm0);
+    e.simd(0x51); // v128.xor
+    e.simd(0x1b); // i32x4.extract_lane
+    e.op(0x00);
+    e.op(W.i64_ext_u);
+    e.op(W.end);
+    e.patch(body);
+    e.patch(code_sec);
+    if (!e.ok) return null;
+    return e.pos;
+}
+
+fn simdProbe() u64 {
+    if (!enabled or !available or !simd_ok) return 0;
+    const len = emitSimdProbe() orelse return 0;
+    const slot = allocSlot(&probe_meta);
+    if (kw_host_jit_compile(&buf, len, tableSlot(slot), 1) < 0) {
+        owner[slot] = 0;
+        return 0;
+    }
+    probe_meta.slot = @intCast(slot + 1);
+    const r = pool[slot](0, 1, 0, 0);
+    drop(&probe_meta);
+    return r;
+}
+
+fn simdProbeExport() callconv(.c) u64 {
+    init();
+    return simdProbe();
 }
