@@ -752,6 +752,29 @@ Native-oracle fixtures `test/x86-64-ssebench-aes.c` and
 widths, flags) pass native == interpreter == JIT; `tests.zig` adds
 per-extension no-#UD regressions and CPUID assertions.
 
+### Stage 4r: AVX/AVX2 architecture and first subset (2026-11-30)
+
+Extended the register file with the upper 128 bits of YMM0..YMM15 as
+`ymm_hi[16][2]u64` appended after the x87 fields (offset 640; size
+640 -> 896; ABI version 5 -> 6). Existing offsets are unchanged. Legacy
+SSE preserves the upper half; VEX.128 zeroes it; VEX.256 writes both;
+VZEROUPPER/VZEROALL clear it. FXSAVE/FXRSTOR stay XMM-only as on
+hardware.
+
+Generalised the VEX front end (2/3-byte, maps 0F/0F38/0F3A,
+R/X/B/W/vvvv/L/pp; EVEX rejected) and decoded the first subset:
+VMOVUPS/VMOVAPS/VMOVDQU/VMOVDQA 128/256 loads and stores (16/32-byte
+alignment faults on the aligned forms), VADDPS/VSUBPS/VMULPS/VDIVPS,
+VXORPS/VANDPS/VORPS, VPXOR/VPADDD, VSHUFPS, VBROADCASTSS, VPERM2F128
+and VZEROUPPER/VZEROALL. 256-bit stores pre-probe all 32 bytes for
+precise faults and go through the normal SMC-tracking write helpers.
+
+`test/x86-64-ssebench-avx.c` (explicit VEX asm, so the surrounding C
+stays baseline) is the native-oracle fixture, including the upper-lane
+zero/preserve rules; `tests.zig` covers one encoding per instruction,
+the misaligned VMOVAPS fault and out-of-subset VEX/EVEX #UD. AVX/AVX2
+stay **unadvertised** (leaf 1 ECX 28 and leaf 7 EBX 5/28 clear).
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -968,10 +991,14 @@ rather than deepen chaining or chase per-op bytes.
   forms and advertised; remaining 0F 38/0F 3A encodings implemented.
 - **Stage 4q (done):** BMI1/BMI2 via a minimal VEX decoder, AES-NI and
   PCLMULQDQ; advertised in CPUID with native-oracle fixtures.
-- **Stage 4r:** the full VEX/EVEX front end (AVX/AVX2/FMA, 3-operand
-  forms, YMM/ZMM state), or x87 bit-exactness / hardware-exact
-  packed-float flags, whichever a workload demands first. Integer per-op
-  performance stays frozen.
+- **Stage 4r (done):** AVX/AVX2 state/ABI (`ymm_hi`), VEX front end and
+  the first decoded subset (moves, packed float arithmetic, logical/
+  integer, shuffle/broadcast/perm2f128); unadvertised native-oracle
+  fixture.
+- **Stage 4s:** the rest of AVX/AVX2 per `.agents/x86_64-isa.md`
+  (Stage AVX-2/3: remaining integer ops, FMA, gather, variable shifts),
+  then advertise AVX/AVX2 with OSXSAVE/XSAVE. Integer per-op performance
+  stays frozen.
 
 ## 7. Consequences and risks
 

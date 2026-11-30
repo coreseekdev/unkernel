@@ -1576,11 +1576,128 @@ test "x86_64: AES/PCLMULQDQ and BMI encodings decode (no #UD)" {
             return error.TestUnexpectedResult;
         }
     }
-    // VEX-encoded AVX (including L=0 forms) must stay #UD.
+    // VEX encodings outside the implemented BMI/AVX subset stay #UD.
     const invalid = [_][]const u8{
+        &.{ 0xc4, 0xe2, 0x75, 0x36, 0xc2 }, // vpermd
+        &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
+    };
+    for (invalid) |bytes| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x1000, bytes);
+        try t.expectEqual(EV_ILLEGAL, m.run(1));
+    }
+}
+
+test "x86_64: AVX/AVX2 subset decodes and executes" {
+    const enc = [_][]const u8{
+        &.{ 0xc5, 0xf4, 0x58, 0xc2 }, // vaddps ymm0,ymm1,ymm2
+        &.{ 0xc5, 0xf4, 0x5c, 0xc2 }, // vsubps
+        &.{ 0xc5, 0xf4, 0x59, 0xc2 }, // vmulps
+        &.{ 0xc5, 0xf4, 0x5e, 0xc2 }, // vdivps
+        &.{ 0xc5, 0xf4, 0x57, 0xc2 }, // vxorps
+        &.{ 0xc5, 0xf4, 0x54, 0xc2 }, // vandps
+        &.{ 0xc5, 0xf4, 0x56, 0xc2 }, // vorps
+        &.{ 0xc5, 0xf5, 0xef, 0xc2 }, // vpxor
+        &.{ 0xc5, 0xf5, 0xfe, 0xc2 }, // vpaddd
+        &.{ 0xc5, 0xf4, 0xc6, 0xc2, 0x1b }, // vshufps
+        &.{ 0xc4, 0xe3, 0x75, 0x06, 0xc2, 0x20 }, // vperm2f128
+        &.{ 0xc4, 0xe2, 0x7d, 0x18, 0x01 }, // vbroadcastss (mem)
+        &.{ 0xc5, 0xfc, 0x10, 0xc1 }, // vmovups ymm0,ymm1
+        &.{ 0xc5, 0xfc, 0x11, 0xc1 }, // vmovups ymm1,ymm0
+        &.{ 0xc5, 0xfc, 0x28, 0xc1 }, // vmovaps ymm0,ymm1
+        &.{ 0xc5, 0xfc, 0x29, 0xc1 }, // vmovaps ymm1,ymm0
+        &.{ 0xc5, 0xfe, 0x6f, 0xc1 }, // vmovdqu ymm0,ymm1
+        &.{ 0xc5, 0xfe, 0x7f, 0xc1 }, // vmovdqu ymm1,ymm0
+        &.{ 0xc5, 0xfd, 0x6f, 0xc1 }, // vmovdqa ymm0,ymm1
+        &.{ 0xc5, 0xfd, 0x7f, 0xc1 }, // vmovdqa ymm1,ymm0
         &.{ 0xc5, 0xf8, 0x77 }, // vzeroupper
-        &.{ 0xc5, 0xf8, 0x58, 0xc1 }, // vaddps xmm0,xmm0,xmm1
-        &.{ 0xc5, 0xfc, 0x58, 0xc1 }, // vaddps ymm0,ymm0,ymm1
+        &.{ 0xc5, 0xfc, 0x77 }, // vzeroall
+    };
+    for (enc, 0..) |bytes, i| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rcx = 0x20000;
+        m.code(0x1000, bytes);
+        if (m.run(1) == EV_ILLEGAL) {
+            std.debug.print("AVX encoding {d} reported illegal\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // VEX.128 zeroes the upper half; legacy SSE preserves it.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[0] = .{ 1, 2 };
+        m.regs.ymm_hi[0] = .{ 3, 4 };
+        m.regs.xmm[1] = .{ 5, 6 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf8, 0x10, 0xc1 }); // vmovups xmm0,xmm1
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 5), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 6), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][1]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[0] = .{ 1, 2 };
+        m.regs.ymm_hi[0] = .{ 3, 4 };
+        m.regs.xmm[1] = .{ 5, 6 };
+        m.code(0x1000, &[_]u8{ 0x0f, 0x10, 0xc1 }); // movups (legacy)
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 5), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 3), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 4), m.regs.ymm_hi[0][1]);
+    }
+
+    // 256-bit load/store round trip.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (0..4) |i| std.mem.writeInt(u64, m.at(0x20000)[i * 8 ..][0..8], 0x1111_0000 + i, .little);
+        m.regs.rcx = 0x20000;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfc, 0x10, 0x01 }); // vmovups ymm0,[rcx]
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x1111_0000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x1111_0003), m.regs.ymm_hi[0][1]);
+        var n = try Machine.init(t.allocator);
+        defer n.deinit();
+        n.mapData(0x20000, 1);
+        n.regs.xmm[0] = .{ 0x2222_0000, 0x2222_0001 };
+        n.regs.ymm_hi[0] = .{ 0x2222_0002, 0x2222_0003 };
+        n.regs.rcx = 0x20000;
+        n.code(0x1000, &[_]u8{ 0xc5, 0xfc, 0x11, 0x01 }); // vmovups [rcx],ymm0
+        _ = n.run(1);
+        try t.expectEqual(@as(u64, 0x2222_0000), std.mem.readInt(u64, n.at(0x20000)[0..8], .little));
+        try t.expectEqual(@as(u64, 0x2222_0003), std.mem.readInt(u64, n.at(0x20018)[0..8], .little));
+    }
+
+    // VMOVAPS faults on a misaligned 32-byte operand.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rcx = 0x20001;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfc, 0x28, 0x01 }); // vmovaps ymm0,[rcx]
+        try t.expectEqual(EV_MISALIGNED, m.run(1));
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rcx = 0x20020;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfc, 0x28, 0x01 });
+        try t.expect(m.run(1) != EV_MISALIGNED and m.run(1) != EV_ILLEGAL);
+    }
+
+    // VEX encodings outside the subset and EVEX stay #UD.
+    const invalid = [_][]const u8{
+        &.{ 0xc4, 0xe2, 0x75, 0x36, 0xc2 }, // vpermd
+        &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
     };
     for (invalid) |bytes| {
         var m = try Machine.init(t.allocator);
