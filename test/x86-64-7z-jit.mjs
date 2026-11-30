@@ -76,7 +76,7 @@ const t0 = performance.now();
 const status = ex.kwh_run(BigInt(image.length), BigInt(argv.length), progress ? 3 : 1);
 const ms = performance.now() - t0;
 
-const opNames = ["invalid","add","or_","adc","sbb","and_","sub","xor_","cmp","test_","mov","movzx","movsx","movsxd","lea","xchg","push","pop","inc","dec","neg","not","mul","imul","div","idiv","shl","shr","sar","rol","ror","rcl","rcr","shld","shrd","bt","bts","btr","btc","bsf","bsr","tzcnt","lzcnt","popcnt","jmp","jcc","call","ret","loopne","loope","loop","jrcxz","cmovcc","setcc","movs","stos","lods","scas","cmps","cmpxchg","xadd","cmpxchg8b","cmpxchg16b","cbw","cwd","pushf","popf","sahf","lahf","leave","enter","int3","int_n","hlt","ud2","endbr","syscall","cpuid","rdtsc","rdtscp","xgetbv","clc","stc","cmc","cld","std","cli","sti","nop","bswap","mfence","lfence","sfence","fxsave","fxrstor","xsave","xrstor","pause","xlat","movnti","rdssp","sse","fpu"];
+const opNames = ["invalid","add","or_","adc","sbb","and_","sub","xor_","cmp","test_","mov","movzx","movsx","movsxd","lea","xchg","push","pop","inc","dec","neg","not","mul","imul","div","idiv","shl","shr","sar","rol","ror","rcl","rcr","shld","shrd","bt","bts","btr","btc","bsf","bsr","tzcnt","lzcnt","popcnt","jmp","jcc","call","ret","loopne","loope","loop","jrcxz","cmovcc","setcc","movs","stos","lods","scas","cmps","cmpxchg","xadd","cmpxchg8b","cmpxchg16b","cbw","cwd","pushf","popf","sahf","lahf","leave","enter","int3","int_n","hlt","ud2","endbr","syscall","cpuid","rdtsc","rdtscp","xgetbv","clc","stc","cmc","cld","std","cli","sti","nop","bswap","mfence","lfence","sfence","fxsave","fxrstor","xsave","xrstor","pause","xlat","movnti","rdssp","sse","fpu","crc32"];
 
 function readHist(ex, mem) {
   if (!ex.x86_jit_handback_hist) return null;
