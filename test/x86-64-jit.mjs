@@ -30,7 +30,7 @@ if (bad.length) {
 
 const dec = new TextDecoder();
 
-async function runWasm(elf, { jit, flags = 0, eager = jit } = {}) {
+async function runWasm(elf, { jit, flags = 0, eager = jit, scalar = false } = {}) {
   let out = "";
   let err = "";
   const host = createJitHost({ available: jit, eager, table: jit });
@@ -56,6 +56,7 @@ async function runWasm(elf, { jit, flags = 0, eager = jit } = {}) {
   if (!ptr) return { status: -1, out: "", err: "kwh_buf failed", jit: host.stats, ms: 0 };
   new Uint8Array(mem.buffer, ptr, total).set(image, 0);
   new Uint8Array(mem.buffer, ptr + image.length, argBytes.length).set(argBytes, 0);
+  if (scalar && ex.x86_jit_scalar) ex.x86_jit_scalar(1);
   const t0 = performance.now();
   const status = ex.kwh_run(BigInt(image.length), BigInt(argBytes.length), flags);
   const ms = performance.now() - t0;
@@ -1285,9 +1286,9 @@ if (sp === null) {
 
 // Real SSE2 workload (test/x86-64-ssebench.c), compiled here so the e2e
 // exercises the full JIT path with exact retired counts and status.
-async function measureElf(name, elfPath) {
+async function measureElf(name, elfPath, opts = {}) {
   const interp = await runWasm(elfPath, { jit: false, flags: 1 });
-  const jitted = await runWasm(elfPath, { jit: true, flags: 1, eager: true });
+  const jitted = await runWasm(elfPath, { jit: true, flags: 1, eager: true, scalar: opts.scalar });
   const stat = (s, key) => {
     const m = s.match(new RegExp(`${key}=([0-9]+)`));
     return m ? Number(m[1]) : 0;
@@ -1306,7 +1307,7 @@ async function measureElf(name, elfPath) {
     failed++;
   }
 }
-async function buildAndMeasure(name, file, extra) {
+async function buildAndMeasure(name, file, extra, opts = {}) {
   const src = join(import.meta.dirname, file);
   const out = join(prefix, "x86_64", name);
   const args = ["cc", "-target", "x86_64-linux-musl", "-static", "-O2", ...extra,
@@ -1316,10 +1317,11 @@ async function buildAndMeasure(name, file, extra) {
     console.error(`x86_64-jit ${name}: build FAILED\n${cc.stderr ?? ""}`);
     failed++;
   } else {
-    await measureElf(name, out);
+    await measureElf(name, out, opts);
   }
 }
 await buildAndMeasure("ssebench", "x86-64-ssebench.c", ["-msse4.1"]);
 await buildAndMeasure("ssebench-f32", "x86-64-ssebench-f32.c", ["-msse2"]);
+await buildAndMeasure("ssebench-scalar", "x86-64-ssebench-scalar.c", ["-msse2", "-fno-math-errno"], { scalar: true });
 
 process.exit(failed === 0 ? 0 : 1);

@@ -308,6 +308,42 @@ E2E: the real fixture (add/mul/div/sqrt/dot/matrix, NaN/inf/denormal/
 max, RNE/RDN/RUP/RTZ and MXCSR flags) plus the integer fixtures, all
 exact.
 
+### Stage 4e: host-table exact helpers and scalar float (2026-11-30)
+
+**ABI.** The x86-64 harness exports `kw_x86_jit_sse(x, cpu, pc, aux) -> i64`.
+A module that calls it imports `env.table` (funcref, table64) and uses
+`call_indirect` type 0 with the helper's table index
+(`@intFromPtr(&kw_x86_jit_sse)`). Before the call the module spills the
+loaded GPRs and XMMs to `Regs`; after it reloads the touched GPRs/XMMs.
+The helper decodes and executes exactly one instruction with
+`decode.one` + `exec.one` (softfloat/MXCSR/flags/NaN/faults), returns 0
+when retired and 1 when the interpreter must re-run it, in which case
+the JIT hands back at pc. MXCSR is updated in `Regs`; RFLAGS is
+unaffected by these ops. This is the same table mechanism the A64
+`generic` path uses.
+
+**Scalar subset** (behind `table_ok and scalar_float_jit`, default
+**off**): ADDSS/SUBSS/MULSS/DIVSS/SQRTSS/MINSS/MAXSS,
+CVTSI2SS/CVTTSS2SI/CVTSS2SI/CVTSS2SD/CVTSD2SS, plus inline
+ANDPS/ANDNPS/ORPS/XORPS. The scalar fixture (scalar dot/matrix,
+NaN/denormal/inf, all four MXCSR rounding modes and flags) is exact.
+
+**Measured decision.** On a 204,941,383-instruction scalar workload:
+interpreter 5.37s (38.2 MIPS); helper JIT 6.67s (30.7 MIPS), 99.99%
+compiled. Pinned paired baseline -> helper: median **1.110**
+(1.081-1.195, spread 10.2%), outside noise (11% **slower**). The
+per-op reference call (decode + exec + GPR/XMM spill/reload + call)
+costs more than the interpreter's inline op on scalar-heavy code.
+
+So the ABI and helper are kept as a proven enabler, but
+`scalar_float_jit` is off by default; `x86_jit_scalar(1)` enables it
+for tests. The next step is a **narrow helper** (`f32 add/mul/div/sqrt`
+with MXCSR rounding/flags in a status word/global) or a wasm softfloat
+implementation; both avoid the per-op decode/spill overhead. Packed
+float remains inline f32x4 (stage 4d) and scalar float remains
+interpreted by default. The decoded tier's packed-float
+hardware-exactness caveat is unchanged.
+
 ## 3. Decisions
 
 ### D1 - Execution model: single-block modules + one direct edge
@@ -470,11 +506,14 @@ rather than deepen chaining or chase per-op bytes.
   demanded SSE2/SSSE3 subset, and the real workload; paired 0.259.
 - **Stage 4d (done):** packed float inline (`ADDPS/SUBPS/MULPS/DIVPS/
   MINPS/MAXPS/SQRTPS/SHUFPS`); exact to the tier, paired 0.396.
-- **Stage 4e:** scalar float exactness (`ADDSS/MULSS/...`, MXCSR
-  flags/rounding) via host-table softfloat or wasm softfloat; and/or
-  hardware-exact packed flags/rounding as a decoded-tier change. More
-  packed ops (ANDPS/ORPS/XORPS/CMPPS/conversions) only with a workload.
-  Integer per-op tuning stays frozen.
+- **Stage 4e (ABI done, default off):** host-table one-op exact helper,
+  scalar SSE arithmetic/CVT. Exact but 11% slower paired, so
+  `scalar_float_jit` stays false; `x86_jit_scalar(1)` is the test
+  enabler.
+- **Stage 4f:** narrow softfloat helpers (result + MXCSR flags in one
+  call) or wasm softfloat for scalar float speed; hardware-exact packed
+  flags/rounding as a decoded-tier change; more packed ops only with a
+  workload. Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 
