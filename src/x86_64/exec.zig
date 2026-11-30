@@ -110,9 +110,19 @@ pub inline fn one(s: St, ins: *const Insn) Error!Exit {
         .rdtscp => try rdtsc(s, true),
         .xgetbv => {
             const xcr = s.r.rcx;
-            const v: u64 = if (xcr == 0) 3 else 0;
+            const v: u64 = if (xcr == 0) s.priv().xcr0 else 0;
             s.r.rax = @truncate(v);
             s.r.rdx = v >> 32;
+            return .next;
+        },
+        .xsetbv => {
+            // Privileged on hardware; the emulator's privilege model is the
+            // simplified user-mode one, so accept it and validate the value.
+            if (s.r.rcx != 0) return common.misaligned(s, 0);
+            const v = (s.r.rdx << 32) | (s.r.rax & 0xffff_ffff);
+            if (v & ~@as(u64, 7) != 0 or v & 1 == 0 or (v & 4 != 0 and v & 2 == 0))
+                return common.misaligned(s, 0);
+            s.priv().xcr0 = v;
             return .next;
         },
         .clc => {
@@ -163,8 +173,10 @@ pub inline fn one(s: St, ins: *const Insn) Error!Exit {
             s.r.rax = (s.r.rax & ~@as(u64, 0xff)) | b;
             return .next;
         },
-        .fxsave, .xsave => try fxsave(s, ins),
-        .fxrstor, .xrstor => try fxrstor(s, ins),
+        .fxsave => try fxsave(s, ins),
+        .fxrstor => try fxrstor(s, ins),
+        .xsave, .xsaveopt => try xsave(s, ins),
+        .xrstor => try xrstor(s, ins),
         .bmi => try bmiOp(s, ins),
         .avx => try avxOp(s, ins),
         .sse => try sseOp(s, ins),
@@ -1315,8 +1327,11 @@ fn cpuid(s: St) Error!Exit {
             // SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2 and POPCNT are
             // implemented for the XMM/GPR forms. (The MMX-register encodings
             // of SSSE3 are not: MMX itself is not advertised.)
-            c = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) |
-                (1 << 23) | (1 << 25);
+            // SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2,
+            // POPCNT, AES-NI, XSAVE, OSXSAVE and AVX. F16C and the other
+            // optional bits stay clear.
+            c = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 19) |
+                (1 << 20) | (1 << 23) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28);
             // Advertise only what is implemented completely for user mode:
             // TSC, PAE, CX8, PGE, CMOV, CLFSH, FXSR, SSE and SSE2.
             // FPU (x87) now decodes every encoding and is native-exact for
@@ -1329,14 +1344,41 @@ fn cpuid(s: St) Error!Exit {
                 (1 << 19) | (1 << 24) | (1 << 25) | (1 << 26);
         },
         7 => {
-            // Subleaf 0: BMI1 (EBX bit 3) and BMI2 (bit 8). AVX/AVX2 and
-            // the other leaf-7 extensions are not implemented.
+            // Subleaf 0: BMI1 (EBX bit 3), AVX2 (bit 5) and BMI2 (bit 8).
+            // F16C and the other leaf-7 extensions stay clear.
             const sub = s.r.rcx;
             a = 0;
             b = 0;
             c = 0;
             d = 0;
-            if (sub == 0) b = (1 << 3) | (1 << 8);
+            if (sub == 0) b = (1 << 3) | (1 << 5) | (1 << 8);
+        },
+        0x0d => {
+            // XSAVE state components: x87 (0), SSE (1), AVX (2). The area
+            // is 576 bytes (legacy 512 + header 64) plus 256 bytes of YMM
+            // upper halves at offset 576, for 832 bytes. Only XSAVEOPT is
+            // supported among the optional XSAVE subfeatures.
+            switch (s.r.rcx) {
+                0 => {
+                    a = 0x7;
+                    b = 832;
+                    c = 832;
+                    d = 0;
+                },
+                1 => {
+                    a = 1; // XSAVEOPT
+                    b = 832;
+                    c = 0;
+                    d = 0;
+                },
+                2 => {
+                    a = 256; // YMM_Hi128 component size
+                    b = 576; // component offset
+                    c = 0;
+                    d = 0;
+                },
+                else => {},
+            }
         },
         0x8000_0000 => a = 0x8000_0008,
         0x8000_0001 => {
@@ -2530,6 +2572,67 @@ fn avxCvtPackedCompute(form: u8, hi: bool, src: Ymm) CvtRes {
     }
 }
 
+fn mpsadbwVec(a: Vec, b: Vec, imm: u8) Vec {
+    const x = u8s(a);
+    const y = u8s(b);
+    const src_off: u32 = @as(u32, imm & 3) * 4;
+    const dst_off: u32 = @as(u32, (imm >> 2) & 1) * 4;
+    var r: [8]u16 = undefined;
+    inline for (0..8) |i| {
+        var sum: u16 = 0;
+        inline for (0..4) |j| {
+            const av: i16 = x[dst_off + i + j];
+            const bv: i16 = y[src_off + j];
+            sum += @intCast(@abs(av - bv));
+        }
+        r[i] = sum;
+    }
+    return fromU16s(r);
+}
+
+fn avxHoriz(sub: decode.Avx, a: Vec, b: Vec) Vec {
+    if (sub == .vaddsubps) {
+        const x = f32s(a);
+        const y = f32s(b);
+        return fromF32s(.{ x[0] - y[0], x[1] + y[1], x[2] - y[2], x[3] + y[3] });
+    }
+    if (sub == .vaddsubpd) {
+        const x = f64s(a);
+        const y = f64s(b);
+        return fromF64s(.{ x[0] - y[0], x[1] + y[1] });
+    }
+    const ps = sub == .vhaddps or sub == .vhsubps;
+    const add = sub == .vhaddps or sub == .vhaddpd;
+    if (ps) {
+        const x = f32s(a);
+        const y = f32s(b);
+        var r: [4]f32 = undefined;
+        r[0] = if (add) x[0] + x[1] else x[0] - x[1];
+        r[1] = if (add) x[2] + x[3] else x[2] - x[3];
+        r[2] = if (add) y[0] + y[1] else y[0] - y[1];
+        r[3] = if (add) y[2] + y[3] else y[2] - y[3];
+        return fromF32s(r);
+    }
+    const x = f64s(a);
+    const y = f64s(b);
+    return fromF64s(.{
+        if (add) x[0] + x[1] else x[0] - x[1],
+        if (add) y[0] + y[1] else y[0] - y[1],
+    });
+}
+
+fn avxMovDup(sub: decode.Avx, v: Vec) Vec {
+    if (sub == .vmovsldup) {
+        const x = u32s(v);
+        return fromU32s(.{ x[0], x[0], x[2], x[2] });
+    }
+    if (sub == .vmovshdup) {
+        const x = u32s(v);
+        return fromU32s(.{ x[1], x[1], x[3], x[3] });
+    }
+    return .{ v[0], v[0] };
+}
+
 fn avxOp(s: St, ins: *const Insn) Error!Exit {
     const r = s.r;
     const sub: decode.Avx = @enumFromInt(ins.aux);
@@ -3561,6 +3664,227 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             }
             ymmPut(r, dst_reg, dst, wide);
             ymmPut(r, mask_reg, mask, wide);
+        },
+        // ---- Stage AVX-4: remaining AVX and VEX forms of advertised SSE ----
+        .vlddqu => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            ymmPut(r, ins.reg, try avxReadMem(s, ins), hi);
+        },
+        .vmovd => {
+            if (ins.form == 0) {
+                const v = try rmRead(s, ins, ins.opsz);
+                ymmPut(r, ins.reg, .{ v, 0, 0, 0 }, false);
+            } else {
+                const v = if (ins.opsz == 8) r.xmm[ins.reg][0] else r.xmm[ins.reg][0] & 0xffff_ffff;
+                try rmWrite(s, ins, ins.opsz, v);
+            }
+        },
+        .vmovq => {
+            if (ins.form == 0) {
+                const v: u64 = if (ins.mem)
+                    try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg)
+                else
+                    r.xmm[ins.rm][0];
+                ymmPut(r, ins.reg, .{ v, 0, 0, 0 }, false);
+            } else {
+                if (ins.mem) {
+                    try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, r.xmm[ins.reg][0]);
+                } else {
+                    ymmPut(r, ins.rm, .{ r.xmm[ins.reg][0], 0, 0, 0 }, false);
+                }
+            }
+        },
+        .vpinsr => {
+            const a = ymmGet(r, ins.vvvv);
+            const form = ins.form;
+            const size: u8 = switch (form) {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                else => 8,
+            };
+            const v = try rmRead(s, ins, size);
+            var lo = Vec{ a[0], a[1] };
+            switch (form) {
+                0 => {
+                    const idx: u4 = @intCast(ins.imm & 0x0f);
+                    const sh: u6 = @intCast(@as(u32, idx & 7) * 8);
+                    const half: usize = idx >> 3;
+                    lo[half] = (lo[half] & ~(@as(u64, 0xff) << sh)) | ((v & 0xff) << sh);
+                },
+                1 => {
+                    const idx: u3 = @intCast(ins.imm & 7);
+                    const sh: u6 = @intCast(@as(u32, idx & 3) * 16);
+                    const half: usize = idx >> 2;
+                    lo[half] = (lo[half] & ~(@as(u64, 0xffff) << sh)) | ((v & 0xffff) << sh);
+                },
+                2 => {
+                    const idx: u2 = @intCast(ins.imm & 3);
+                    const sh: u6 = @intCast(@as(u32, idx & 1) * 32);
+                    const half: usize = idx >> 1;
+                    lo[half] = (lo[half] & ~(@as(u64, 0xffff_ffff) << sh)) | ((v & 0xffff_ffff) << sh);
+                },
+                else => {
+                    const half: usize = @intCast(ins.imm & 1);
+                    lo[half] = v;
+                },
+            }
+            ymmPut(r, ins.reg, .{ lo[0], lo[1], 0, 0 }, false);
+        },
+        .vpextr => {
+            var tmp = ins.*;
+            tmp.op = .sse;
+            switch (ins.form) {
+                0 => tmp.sse = .pextrb,
+                1 => tmp.sse = .pextrw,
+                2 => tmp.sse = .pextrw4,
+                else => {
+                    tmp.sse = .pextrd;
+                    tmp.opsz = if (ins.opsz == 8) 8 else 4;
+                },
+            }
+            return sseOp(s, &tmp);
+        },
+        .vmpsadbw => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const lo = mpsadbwVec(.{ a[0], a[1] }, .{ b[0], b[1] }, @truncate(ins.imm));
+            ymmPut(r, ins.reg, .{ lo[0], lo[1], 0, 0 }, false);
+        },
+        .vpcmpistri, .vpcmpistrm, .vpcmpestri, .vpcmpestrm => {
+            var tmp = ins.*;
+            tmp.op = .sse;
+            tmp.sse = switch (sub) {
+                .vpcmpistri => .pcmpistri,
+                .vpcmpistrm => .pcmpistrm,
+                .vpcmpestri => .pcmpestri,
+                else => .pcmpestrm,
+            };
+            const e = try sseOp(s, &tmp);
+            if (sub == .vpcmpistrm or sub == .vpcmpestrm) s.r.ymm_hi[0] = .{ 0, 0 };
+            return e;
+        },
+        .vaesimc => {
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            var st = u8s(.{ b[0], b[1] });
+            aesInvMixColumns(&st);
+            const out = fromU8s(st);
+            ymmPut(r, ins.reg, .{ out[0], out[1], 0, 0 }, false);
+        },
+        .vaesenc, .vaesenclast, .vaesdec, .vaesdeclast => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const dec = sub == .vaesdec or sub == .vaesdeclast;
+            const last = sub == .vaesenclast or sub == .vaesdeclast;
+            const out = if (dec)
+                (if (last) aesRound(.{ a[0], a[1] }, .{ b[0], b[1] }, true, true) else aesRound(.{ a[0], a[1] }, .{ b[0], b[1] }, true, false))
+            else
+                (if (last) aesRound(.{ a[0], a[1] }, .{ b[0], b[1] }, false, true) else aesRound(.{ a[0], a[1] }, .{ b[0], b[1] }, false, false));
+            ymmPut(r, ins.reg, .{ out[0], out[1], 0, 0 }, false);
+        },
+        .vaeskeygenassist => {
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const w = u32s(.{ b[0], b[1] });
+            const rcon: u32 = @as(u8, @truncate(ins.imm));
+            const s1 = aesSubWord(w[1]);
+            const s3 = aesSubWord(w[3]);
+            const out = fromU32s(.{ s1, aesRotWord(s1) ^ rcon, s3, aesRotWord(s3) ^ rcon });
+            ymmPut(r, ins.reg, .{ out[0], out[1], 0, 0 }, false);
+        },
+        .vpclmulqdq => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const q1: u64 = if (ins.imm & 1 != 0) a[1] else a[0];
+            const q2: u64 = if (ins.imm & 0x10 != 0) b[1] else b[0];
+            const p = clmul64(q1, q2);
+            ymmPut(r, ins.reg, .{ @truncate(p), @truncate(p >> 64), 0, 0 }, false);
+        },
+        .vaddsubps, .vaddsubpd, .vhaddps, .vhaddpd, .vhsubps, .vhsubpd => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const lo = avxHoriz(sub, .{ a[0], a[1] }, .{ b[0], b[1] });
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = avxHoriz(sub, .{ a[2], a[3] }, .{ b[2], b[3] });
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vmovsldup, .vmovshdup, .vmovddup => {
+            const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const lo = avxMovDup(sub, .{ src[0], src[1] });
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = avxMovDup(sub, .{ src[2], src[3] });
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vmovmskps => {
+            if (ins.md != 3) return common.ill(s, ins.raw);
+            const v = ymmGet(r, ins.rm);
+            const l = u32s(.{ v[0], v[1] });
+            const h = u32s(.{ v[2], v[3] });
+            var res: u64 = 0;
+            inline for (0..4) |i| res |= @as(u64, l[i] >> 31) << @intCast(i);
+            if (hi) {
+                inline for (0..4) |i| res |= @as(u64, h[i] >> 31) << @intCast(4 + i);
+            }
+            common.regWrite(s.r, ins.reg, 4, false, res);
+        },
+        .vmovmskpd => {
+            if (ins.md != 3) return common.ill(s, ins.raw);
+            const v = ymmGet(r, ins.rm);
+            var res: u64 = 0;
+            inline for (0..2) |i| res |= ((v[i] >> 63) & 1) << @intCast(i);
+            if (hi) {
+                inline for (0..2) |i| res |= ((v[2 + i] >> 63) & 1) << @intCast(2 + i);
+            }
+            common.regWrite(s.r, ins.reg, 4, false, res);
+        },
+        .vcomiss, .vucomiss, .vcomisd, .vucomisd => {
+            var tmp = ins.*;
+            tmp.op = .sse;
+            tmp.sse = switch (sub) {
+                .vcomiss => .comiss,
+                .vucomiss => .ucomiss,
+                .vcomisd => .comisd,
+                else => .ucomisd,
+            };
+            return sseOp(s, &tmp);
+        },
+        .vtestps, .vtestpd => {
+            const a = ymmGet(r, ins.reg);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const pd = sub == .vtestpd;
+            const sign: u64 = if (pd) 0x8000_0000_0000_0000 else 0x8000_0000_8000_0000;
+            const n: usize = if (hi) 4 else 2;
+            var andv: u64 = 0;
+            var andn: u64 = 0;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                andv |= a[i] & b[i] & sign;
+                andn |= ~a[i] & b[i] & sign;
+            }
+            s.r.eflags &= ~(state.ZF | state.CF | state.OF | state.SF | state.AF | state.PF);
+            if (andv == 0) s.r.eflags |= state.ZF;
+            if (andn == 0) s.r.eflags |= state.CF;
+        },
+        .vphminposuw => {
+            var tmp = ins.*;
+            tmp.op = .sse;
+            tmp.sse = .phminposuw;
+            const e = try sseOp(s, &tmp);
+            s.r.ymm_hi[ins.reg] = .{ 0, 0 };
+            return e;
+        },
+        .vldmxcsr, .vstmxcsr => {
+            var tmp = ins.*;
+            tmp.op = .sse;
+            tmp.sse = if (sub == .vldmxcsr) .ldmxcsr else .stmxcsr;
+            return sseOp(s, &tmp);
         },
         // ---- vptest ---------------------------------------------------------
         .vptest => {
@@ -5401,7 +5725,7 @@ fn packShift(op: Sse, v: Vec, count: u32) Vec {
     }
 }
 
-// ---- FXSAVE/FXRSTOR --------------------------------------------------------------
+// ---- FXSAVE/FXRSTOR/XSAVE/XRSTOR -------------------------------------------------
 
 fn xsaveWrite(s: St, ins: *const Insn, off: u64, v: u64) Error!void {
     try common.writeMem(s, eaOf(s, ins) + off, 8, ins.pfx.seg, v);
@@ -5420,7 +5744,9 @@ fn x87AbridgedFtw(r: *Regs) u8 {
     return b;
 }
 
-fn fxsave(s: St, ins: *const Insn) Error!Exit {
+/// Write the 512-byte legacy FXSAVE image (bytes 0..415; the reserved tail is
+/// left alone, as FXSAVE/XSAVE do).
+fn fxsaveLegacy(s: St, ins: *const Insn) Error!void {
     const r = s.r;
     const ab = x87AbridgedFtw(r);
     try xsaveWrite(s, ins, 0, (@as(u64, r.fop) << 48) | (@as(u64, ab) << 32) |
@@ -5437,38 +5763,108 @@ fn fxsave(s: St, ins: *const Insn) Error!Exit {
         try xsaveWrite(s, ins, 160 + i * 16, r.xmm[i][0]);
         try xsaveWrite(s, ins, 168 + i * 16, r.xmm[i][1]);
     }
+}
+
+/// Restore selected legacy components from the 52 qwords (416 bytes) that
+/// cover the used FXSAVE fields. Components whose XSTATE_BV bit is clear are
+/// left untouched.
+fn fxrstorFields(r: *Regs, q: *const [52]u64, load_x87: bool, load_sse: bool) void {
+    if (load_x87) {
+        const w = q[0];
+        r.fcw = @truncate(w);
+        r.fsw = @truncate(w >> 16);
+        const ab: u8 = @truncate(w >> 32);
+        r.fop = @truncate(w >> 48);
+        r.fip = q[1];
+        r.fdp = q[2];
+        const top = x87Top(r);
+        for (0..8) |i| {
+            const phys = (top +% @as(u3, @intCast(i))) & 7;
+            r.x87[phys][0] = q[4 + 2 * i];
+            r.x87[phys][1] = q[5 + 2 * i] & 0xffff;
+        }
+        for (0..8) |p| {
+            const u: u80 = (@as(u80, r.x87[p][1] & 0xffff) << 64) | r.x87[p][0];
+            if ((ab >> @intCast(p)) & 1 != 0) {
+                x87SetTag(r, @intCast(p), x87TagOf(@bitCast(u)));
+            } else {
+                x87SetTag(r, @intCast(p), 3);
+            }
+        }
+    }
+    if (load_sse) {
+        r.mxcsr = @truncate(q[3]);
+        for (0..16) |i| {
+            r.xmm[i][0] = q[20 + 2 * i];
+            r.xmm[i][1] = q[21 + 2 * i];
+        }
+    }
+}
+
+fn fxsave(s: St, ins: *const Insn) Error!Exit {
+    if (eaOf(s, ins) & 15 != 0) return common.misaligned(s, eaOf(s, ins));
+    try fxsaveLegacy(s, ins);
     return .next;
 }
 
 fn fxrstor(s: St, ins: *const Insn) Error!Exit {
-    const r = s.r;
-    const w = try xsaveRead(s, ins, 0);
-    r.fcw = @truncate(w);
-    r.fsw = @truncate(w >> 16);
-    const ab: u8 = @truncate(w >> 32);
-    r.fop = @truncate(w >> 48);
-    r.fip = try xsaveRead(s, ins, 8);
-    r.fdp = try xsaveRead(s, ins, 16);
-    r.mxcsr = @truncate(try xsaveRead(s, ins, 24));
-    const top = x87Top(r);
-    for (0..8) |i| {
-        const lo = try xsaveRead(s, ins, 32 + i * 16);
-        const hi = (try xsaveRead(s, ins, 40 + i * 16)) & 0xffff;
-        const phys = (top +% @as(u3, @intCast(i))) & 7;
-        r.x87[phys][0] = lo;
-        r.x87[phys][1] = hi;
-    }
-    for (0..8) |p| {
-        const u: u80 = (@as(u80, r.x87[p][1] & 0xffff) << 64) | r.x87[p][0];
-        if ((ab >> @intCast(p)) & 1 != 0) {
-            x87SetTag(r, @intCast(p), x87TagOf(@bitCast(u)));
-        } else {
-            x87SetTag(r, @intCast(p), 3);
+    if (eaOf(s, ins) & 15 != 0) return common.misaligned(s, eaOf(s, ins));
+    // Read all used fields first: a fault must not leave partial state.
+    var q: [52]u64 = undefined;
+    for (0..52) |i| q[i] = try xsaveRead(s, ins, @as(u64, i) * 8);
+    fxrstorFields(s.r, &q, true, true);
+    return .next;
+}
+
+fn xsave(s: St, ins: *const Insn) Error!Exit {
+    const ea = eaOf(s, ins);
+    if (ea & 63 != 0) return common.misaligned(s, ea);
+    const mask = (s.r.rdx << 32) | (s.r.rax & 0xffff_ffff);
+    const xcr0 = s.priv().xcr0;
+    if (mask & ~xcr0 != 0) return common.misaligned(s, ea);
+    // Pre-probe the whole area so a page-straddling save leaves memory
+    // unchanged. The legacy image is 512 bytes, the header 64, and the AVX
+    // component 256 bytes at offset 576.
+    const size: u64 = 576 + @as(u64, if (mask & 4 != 0) 256 else 0);
+    const va = ea +% common.segBase(s.r, ins.pfx.seg);
+    var off: u64 = 0;
+    while (off < size) : (off += 8) try s.m.probe(va + off, .write);
+
+    if (mask & 3 != 0) try fxsaveLegacy(s, ins);
+    try xsaveWrite(s, ins, 512, mask & xcr0);
+    try xsaveWrite(s, ins, 520, 0); // XCOMP_BV: uncompressed
+    var h: u64 = 528;
+    while (h < 576) : (h += 8) try xsaveWrite(s, ins, h, 0);
+    if (mask & 4 != 0) {
+        for (0..16) |i| {
+            try xsaveWrite(s, ins, 576 + @as(u64, i) * 16, s.r.ymm_hi[i][0]);
+            try xsaveWrite(s, ins, 584 + @as(u64, i) * 16, s.r.ymm_hi[i][1]);
         }
     }
-    for (0..16) |i| {
-        r.xmm[i][0] = try xsaveRead(s, ins, 160 + i * 16);
-        r.xmm[i][1] = try xsaveRead(s, ins, 168 + i * 16);
+    return .next;
+}
+
+fn xrstor(s: St, ins: *const Insn) Error!Exit {
+    const ea = eaOf(s, ins);
+    if (ea & 63 != 0) return common.misaligned(s, ea);
+    const xstate = try xsaveRead(s, ins, 512);
+    const xcomp = try xsaveRead(s, ins, 520);
+    if (xcomp != 0 or xstate & ~s.priv().xcr0 != 0) return common.misaligned(s, ea);
+    // Read all selected components before touching architectural state.
+    var q: [52]u64 = undefined;
+    if (xstate & 3 != 0) {
+        for (0..52) |i| q[i] = try xsaveRead(s, ins, @as(u64, i) * 8);
+    }
+    var yq: [32]u64 = undefined;
+    if (xstate & 4 != 0) {
+        for (0..32) |i| yq[i] = try xsaveRead(s, ins, 576 + @as(u64, i) * 8);
+    }
+    if (xstate & 3 != 0) fxrstorFields(s.r, &q, xstate & 1 != 0, xstate & 2 != 0);
+    if (xstate & 4 != 0) {
+        for (0..16) |i| {
+            s.r.ymm_hi[i][0] = yq[2 * i];
+            s.r.ymm_hi[i][1] = yq[2 * i + 1];
+        }
     }
     return .next;
 }

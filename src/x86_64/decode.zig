@@ -99,6 +99,7 @@ pub const Op = enum(u8) {
     rdtsc,
     rdtscp,
     xgetbv,
+    xsetbv,
     clc,
     stc,
     cmc,
@@ -115,6 +116,7 @@ pub const Op = enum(u8) {
     fxrstor,
     xsave,
     xrstor,
+    xsaveopt,
     pause,
     xlat,
     movnti,
@@ -339,6 +341,45 @@ pub const Avx = enum(u8) {
     vpsrav,
     vfma,
     vgather,
+    // Stage AVX-4: remaining AVX instructions and the VEX forms of the
+    // advertised SSE/SSE2/SSE3/SSSE3/SSE4/AES/PCLMUL features.
+    vlddqu,
+    vmovd,
+    vmovq,
+    vpinsr,
+    vpextr,
+    vmpsadbw,
+    vpcmpistri,
+    vpcmpistrm,
+    vpcmpestri,
+    vpcmpestrm,
+    vaesimc,
+    vaesenc,
+    vaesenclast,
+    vaesdec,
+    vaesdeclast,
+    vaeskeygenassist,
+    vpclmulqdq,
+    vaddsubps,
+    vaddsubpd,
+    vhaddps,
+    vhaddpd,
+    vhsubps,
+    vhsubpd,
+    vmovsldup,
+    vmovshdup,
+    vmovddup,
+    vmovmskps,
+    vmovmskpd,
+    vcomiss,
+    vucomiss,
+    vcomisd,
+    vucomisd,
+    vtestps,
+    vtestpd,
+    vphminposuw,
+    vldmxcsr,
+    vstmxcsr,
 };
 
 pub const Bmi = enum(u8) {
@@ -1528,6 +1569,38 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 avxSet(ins, if (w) .vpmaskmovq_store else .vpmaskmovd_store);
                 return;
             },
+            0x0e => if (pp == 1 and !w and vvvv == 0) {
+                avxSet(ins, .vtestps);
+                return;
+            },
+            0x0f => if (pp == 1 and !w and vvvv == 0) {
+                avxSet(ins, .vtestpd);
+                return;
+            },
+            0x41 => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSet(ins, .vphminposuw);
+                return;
+            },
+            0xdb => if (pp == 1 and !l and vvvv == 0) {
+                avxSet(ins, .vaesimc);
+                return;
+            },
+            0xdc => if (pp == 1 and !l) {
+                avxSet(ins, .vaesenc);
+                return;
+            },
+            0xdd => if (pp == 1 and !l) {
+                avxSet(ins, .vaesenclast);
+                return;
+            },
+            0xde => if (pp == 1 and !l) {
+                avxSet(ins, .vaesdec);
+                return;
+            },
+            0xdf => if (pp == 1 and !l) {
+                avxSet(ins, .vaesdeclast);
+                return;
+            },
             0x45 => if (pp == 1) {
                 avxSet(ins, .vpsrlv);
                 return;
@@ -1662,6 +1735,66 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
             },
             0x4c => if (pp == 1 and !w) {
                 avxSet(ins, .vpblendvb);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x14 => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSetForm(ins, .vpextr, 0);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x15 => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSetForm(ins, .vpextr, 2);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x16 => if (pp == 1 and !l and vvvv == 0) {
+                avxSetForm(ins, .vpextr, 3);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x20 => if (pp == 1 and !w and !l) {
+                avxSetForm(ins, .vpinsr, 0);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x22 => if (pp == 1 and !l) {
+                avxSetForm(ins, .vpinsr, if (w) 3 else 2);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x42 => if (pp == 1 and !w and !l) {
+                avxSet(ins, .vmpsadbw);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x44 => if (pp == 1 and !w and !l) {
+                avxSet(ins, .vpclmulqdq);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x60 => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSet(ins, .vpcmpestrm);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x61 => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSet(ins, .vpcmpestri);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x62 => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSet(ins, .vpcmpistrm);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x63 => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSet(ins, .vpcmpistri);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0xdf => if (pp == 1 and !w and !l and vvvv == 0) {
+                avxSet(ins, .vaeskeygenassist);
                 ins.imm = try d.immN(1);
                 return;
             },
@@ -1842,6 +1975,27 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                     ins.imm = try d.immN(1);
                     return;
                 },
+                0x2e => if (vvvv == 0) {
+                    avxSet(ins, .vucomiss);
+                    return;
+                },
+                0x2f => if (vvvv == 0) {
+                    avxSet(ins, .vcomiss);
+                    return;
+                },
+                0x50 => if (vvvv == 0 and ins.md == 3) {
+                    avxSet(ins, .vmovmskps);
+                    return;
+                },
+                0xae => if (pp == 0 and !l and vvvv == 0 and ins.mem) {
+                    ins.op = .avx;
+                    ins.aux = switch (ins.opx) {
+                        2 => @intFromEnum(Avx.vldmxcsr),
+                        3 => @intFromEnum(Avx.vstmxcsr),
+                        else => return common.invalid(d.s, d.raw),
+                    };
+                    return;
+                },
                 else => {},
             }
         } else if (pp == 1) {
@@ -1957,6 +2111,52 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 },
                 0x2b => if (ins.mem and vvvv == 0) {
                     avxSet(ins, .vmovntpd);
+                    return;
+                },
+                0x2e => if (vvvv == 0) {
+                    avxSet(ins, .vucomisd);
+                    return;
+                },
+                0x2f => if (vvvv == 0) {
+                    avxSet(ins, .vcomisd);
+                    return;
+                },
+                0x50 => if (vvvv == 0 and ins.md == 3) {
+                    avxSet(ins, .vmovmskpd);
+                    return;
+                },
+                0x6e => if (!l and vvvv == 0) {
+                    avxSetForm(ins, .vmovd, 0);
+                    return;
+                },
+                0x7e => if (!l and vvvv == 0) {
+                    avxSetForm(ins, .vmovd, 1);
+                    return;
+                },
+                0x7c => {
+                    avxSet(ins, .vhaddpd);
+                    return;
+                },
+                0x7d => {
+                    avxSet(ins, .vhsubpd);
+                    return;
+                },
+                0xc4 => if (!l) {
+                    avxSetForm(ins, .vpinsr, 1);
+                    ins.imm = try d.immN(1);
+                    return;
+                },
+                0xc5 => if (!l and vvvv == 0) {
+                    avxSetForm(ins, .vpextr, 1);
+                    ins.imm = try d.immN(1);
+                    return;
+                },
+                0xd0 => {
+                    avxSet(ins, .vaddsubpd);
+                    return;
+                },
+                0xd6 => if (!l and vvvv == 0) {
+                    avxSetForm(ins, .vmovq, 1);
                     return;
                 },
                 0x60 => {
@@ -2224,6 +2424,18 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
             }
         } else if (pp == 2) {
             switch (op) {
+                0x12 => if (vvvv == 0) {
+                    avxSet(ins, .vmovsldup);
+                    return;
+                },
+                0x16 => if (vvvv == 0) {
+                    avxSet(ins, .vmovshdup);
+                    return;
+                },
+                0x7e => if (!l and vvvv == 0) {
+                    avxSetForm(ins, .vmovq, 0);
+                    return;
+                },
                 0x6f => {
                     avxMove(ins, .vmovdqu_load, vvvv);
                     return;
@@ -2382,6 +2594,26 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                     avxSetForm(ins, .vcvtpacked, 6);
                     return;
                 },
+                0x12 => if (vvvv == 0) {
+                    avxSet(ins, .vmovddup);
+                    return;
+                },
+                0x7c => {
+                    avxSet(ins, .vhaddps);
+                    return;
+                },
+                0x7d => {
+                    avxSet(ins, .vhsubps);
+                    return;
+                },
+                0xd0 => {
+                    avxSet(ins, .vaddsubps);
+                    return;
+                },
+                0xf0 => if (vvvv == 0 and ins.mem) {
+                    avxSet(ins, .vlddqu);
+                    return;
+                },
                 else => {},
             }
         }
@@ -2455,6 +2687,7 @@ fn twoByte(d: *Dec) common.DecodeError!void {
             ins.aux = b;
             switch (b) {
                 0xd0 => ins.op = .xgetbv,
+                0xd1 => ins.op = .xsetbv,
                 0xf9 => ins.op = .rdtscp,
                 else => return common.invalid(d.s, d.raw),
             }
@@ -2571,6 +2804,7 @@ fn twoByte(d: *Dec) common.DecodeError!void {
                 },
                 4 => ins.op = .xsave,
                 5 => ins.op = .xrstor,
+                6 => ins.op = .xsaveopt,
                 else => return common.invalid(d.s, d.raw),
             }
         },
