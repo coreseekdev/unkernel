@@ -1578,7 +1578,8 @@ test "x86_64: AES/PCLMULQDQ and BMI encodings decode (no #UD)" {
     }
     // VEX encodings outside the implemented BMI/AVX subset stay #UD.
     const invalid = [_][]const u8{
-        &.{ 0xc4, 0xe2, 0x75, 0x36, 0xc2 }, // vpermd
+        &.{ 0xc4, 0xe2, 0x75, 0x98, 0xc2 }, // vfmadd132ps (Stage AVX-3)
+        &.{ 0xc4, 0xe2, 0xf5, 0x47, 0xc2 }, // vpsllvq (Stage AVX-3)
         &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
     };
     for (invalid) |bytes| {
@@ -1696,7 +1697,8 @@ test "x86_64: AVX/AVX2 subset decodes and executes" {
 
     // VEX encodings outside the subset and EVEX stay #UD.
     const invalid = [_][]const u8{
-        &.{ 0xc4, 0xe2, 0x75, 0x36, 0xc2 }, // vpermd
+        &.{ 0xc4, 0xe2, 0x75, 0x98, 0xc2 }, // vfmadd132ps (Stage AVX-3)
+        &.{ 0xc4, 0xe2, 0xf5, 0x47, 0xc2 }, // vpsllvq (Stage AVX-3)
         &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
     };
     for (invalid) |bytes| {
@@ -1704,5 +1706,386 @@ test "x86_64: AVX/AVX2 subset decodes and executes" {
         defer m.deinit();
         m.code(0x1000, bytes);
         try t.expectEqual(EV_ILLEGAL, m.run(1));
+    }
+}
+
+test "x86_64: AVX/AVX2 integer subset corpus (no #UD)" {
+    // One representative encoding per implemented mnemonic/operand form. All
+    // memory operands point at a mapped, 32-byte aligned page. Anything not
+    // implemented must remain #UD (checked separately).
+    const enc = [_][]const u8{
+        &.{ 0xc5, 0xf5, 0xdb, 0xc2 }, // vpand %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xdf, 0xc2 }, // vpandn %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xeb, 0xc2 }, // vpor %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xfc, 0xc2 }, // vpaddb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xfd, 0xc2 }, // vpaddw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xfe, 0xc2 }, // vpaddd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xd4, 0xc2 }, // vpaddq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xf8, 0xc2 }, // vpsubb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xf9, 0xc2 }, // vpsubw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xfa, 0xc2 }, // vpsubd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xfb, 0xc2 }, // vpsubq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xec, 0xc2 }, // vpaddsb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xed, 0xc2 }, // vpaddsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xdc, 0xc2 }, // vpaddusb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xdd, 0xc2 }, // vpaddusw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe8, 0xc2 }, // vpsubsb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe9, 0xc2 }, // vpsubsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xd8, 0xc2 }, // vpsubusb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xd9, 0xc2 }, // vpsubusw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x74, 0xc2 }, // vpcmpeqb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x75, 0xc2 }, // vpcmpeqw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x76, 0xc2 }, // vpcmpeqd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x29, 0xc2 }, // vpcmpeqq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x64, 0xc2 }, // vpcmpgtb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x65, 0xc2 }, // vpcmpgtw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x66, 0xc2 }, // vpcmpgtd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x37, 0xc2 }, // vpcmpgtq %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x00, 0xc2 }, // vpshufb %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x00, 0x01 }, // vpshufb (%rcx), %ymm1, %ymm0
+        &.{ 0xc5, 0xfd, 0x70, 0xc2, 0x1b }, // vpshufd $0x1b, %ymm2, %ymm0
+        &.{ 0xc5, 0xfe, 0x70, 0xc2, 0x1b }, // vpshufhw $0x1b, %ymm2, %ymm0
+        &.{ 0xc5, 0xff, 0x70, 0xc2, 0x1b }, // vpshuflw $0x1b, %ymm2, %ymm0
+        &.{ 0xc5, 0xf5, 0x60, 0xc2 }, // vpunpcklbw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x61, 0xc2 }, // vpunpcklwd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x62, 0xc2 }, // vpunpckldq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x6c, 0xc2 }, // vpunpcklqdq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x68, 0xc2 }, // vpunpckhbw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x69, 0xc2 }, // vpunpckhwd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x6a, 0xc2 }, // vpunpckhdq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x6d, 0xc2 }, // vpunpckhqdq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x63, 0xc2 }, // vpacksswb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x6b, 0xc2 }, // vpackssdw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x67, 0xc2 }, // vpackuswb %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x2b, 0xc2 }, // vpackusdw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xd5, 0xc2 }, // vpmullw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x40, 0xc2 }, // vpmulld %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xf4, 0xc2 }, // vpmuludq %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x28, 0xc2 }, // vpmuldq %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe5, 0xc2 }, // vpmulhw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe4, 0xc2 }, // vpmulhuw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xf5, 0xc2 }, // vpmaddwd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x04, 0xc2 }, // vpmaddubsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x0b, 0xc2 }, // vpmulhrsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xfd, 0x71, 0xf2, 0x03 }, // vpsllw $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x72, 0xf2, 0x03 }, // vpslld $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x73, 0xf2, 0x03 }, // vpsllq $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x71, 0xd2, 0x03 }, // vpsrlw $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x72, 0xd2, 0x03 }, // vpsrld $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x73, 0xd2, 0x03 }, // vpsrlq $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x71, 0xe2, 0x03 }, // vpsraw $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x72, 0xe2, 0x03 }, // vpsrad $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xf5, 0xf1, 0xc2 }, // vpsllw %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xf2, 0xc2 }, // vpslld %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xf3, 0xc2 }, // vpsllq %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xd1, 0xc2 }, // vpsrlw %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xd2, 0xc2 }, // vpsrld %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xd3, 0xc2 }, // vpsrlq %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe1, 0xc2 }, // vpsraw %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe2, 0xc2 }, // vpsrad %xmm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xfd, 0x73, 0xfa, 0x03 }, // vpslldq $3, %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x73, 0xda, 0x03 }, // vpsrldq $3, %ymm2, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0c, 0xc2, 0x05 }, // vblendps $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0d, 0xc2, 0x05 }, // vblendpd $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0e, 0xc2, 0x05 }, // vpblendw $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x02, 0xc2, 0x05 }, // vpblendd $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x4c, 0xc2, 0x30 }, // vpblendvb %ymm3, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x4a, 0xc2, 0x30 }, // vblendvps %ymm3, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x4b, 0xc2, 0x30 }, // vblendvpd %ymm3, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x18, 0xc2, 0x01 }, // vinsertf128 $1, %xmm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x19, 0xd0, 0x01 }, // vextractf128 $1, %ymm2, %xmm0
+        &.{ 0xc4, 0xe3, 0x75, 0x38, 0xc2, 0x01 }, // vinserti128 $1, %xmm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x39, 0xd0, 0x01 }, // vextracti128 $1, %ymm2, %xmm0
+        &.{ 0xc4, 0xe3, 0x75, 0x18, 0x01, 0x01 }, // vinsertf128 $1, (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x19, 0x11, 0x01 }, // vextractf128 $1, %ymm2, (%rcx)
+        &.{ 0xc4, 0xe3, 0x7d, 0x04, 0xc2, 0x1b }, // vpermilps $0x1b, %ymm2, %ymm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x05, 0xc2, 0x1b }, // vpermilpd $0x1b, %ymm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x0c, 0xc2 }, // vpermilps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x0d, 0xc2 }, // vpermilpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x0c, 0x01 }, // vpermilps (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x36, 0xc2 }, // vpermd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x36, 0x01 }, // vpermd (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x16, 0xc2 }, // vpermps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0xfd, 0x00, 0xc2, 0x1b }, // vpermq $0x1b, %ymm2, %ymm0
+        &.{ 0xc4, 0xe3, 0xfd, 0x01, 0xc2, 0x1b }, // vpermpd $0x1b, %ymm2, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x46, 0xc2, 0x20 }, // vperm2i128 $0x20, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x06, 0xc2, 0x20 }, // vperm2f128 $0x20, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x08, 0xc2 }, // vpsignb %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x09, 0xc2 }, // vpsignw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x0a, 0xc2 }, // vpsignd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x1c, 0xc2 }, // vpabsb %ymm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x1d, 0xc2 }, // vpabsw %ymm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x1e, 0xc2 }, // vpabsd %ymm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x20, 0xc2 }, // vpmovsxbw %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x21, 0xc2 }, // vpmovsxbd %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x22, 0xc2 }, // vpmovsxbq %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x23, 0xc2 }, // vpmovsxwd %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x24, 0xc2 }, // vpmovsxwq %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x25, 0xc2 }, // vpmovsxdq %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x30, 0xc2 }, // vpmovzxbw %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x31, 0xc2 }, // vpmovzxbd %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x32, 0xc2 }, // vpmovzxbq %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x33, 0xc2 }, // vpmovzxwd %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x34, 0xc2 }, // vpmovzxwq %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x35, 0xc2 }, // vpmovzxdq %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x20, 0x01 }, // vpmovsxbw (%rcx), %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x30, 0x01 }, // vpmovzxbw (%rcx), %ymm0
+        &.{ 0xc5, 0xfd, 0xd7, 0xc2 }, // vpmovmskb %ymm2, %eax
+        &.{ 0xc5, 0xf9, 0xd7, 0xc2 }, // vpmovmskb %xmm2, %eax
+        &.{ 0xc4, 0xe2, 0x75, 0x2c, 0x01 }, // vmaskmovps (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x2d, 0x01 }, // vmaskmovpd (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x8c, 0x01 }, // vpmaskmovd (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0xf5, 0x8c, 0x01 }, // vpmaskmovq (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x6d, 0x2e, 0x09 }, // vmaskmovps %ymm1, %ymm2, (%rcx)
+        &.{ 0xc4, 0xe2, 0x6d, 0x2f, 0x09 }, // vmaskmovpd %ymm1, %ymm2, (%rcx)
+        &.{ 0xc4, 0xe2, 0x6d, 0x8e, 0x09 }, // vpmaskmovd %ymm1, %ymm2, (%rcx)
+        &.{ 0xc4, 0xe2, 0xed, 0x8e, 0x09 }, // vpmaskmovq %ymm1, %ymm2, (%rcx)
+        &.{ 0xc5, 0xf9, 0xf7, 0xca }, // vmaskmovdqu %xmm2, %xmm1
+        &.{ 0xc5, 0xfc, 0x2b, 0x09 }, // vmovntps %ymm1, (%rcx)
+        &.{ 0xc5, 0xfd, 0x2b, 0x09 }, // vmovntpd %ymm1, (%rcx)
+        &.{ 0xc5, 0xfd, 0xe7, 0x09 }, // vmovntdq %ymm1, (%rcx)
+        &.{ 0xc4, 0xe2, 0x7d, 0x2a, 0x01 }, // vmovntdqa (%rcx), %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x78, 0xc2 }, // vpbroadcastb %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x79, 0xc2 }, // vpbroadcastw %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x58, 0xc2 }, // vpbroadcastd %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x59, 0xc2 }, // vpbroadcastq %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x78, 0x01 }, // vpbroadcastb (%rcx), %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x58, 0x01 }, // vpbroadcastd (%rcx), %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x18, 0xc2 }, // vbroadcastss %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x19, 0xc2 }, // vbroadcastsd %xmm2, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x1a, 0x01 }, // vbroadcastf128 (%rcx), %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x5a, 0x01 }, // vbroadcasti128 (%rcx), %ymm0
+        &.{ 0xc5, 0xf5, 0xda, 0xc2 }, // vpminub %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xea, 0xc2 }, // vpminsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xde, 0xc2 }, // vpmaxub %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xee, 0xc2 }, // vpmaxsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x38, 0xc2 }, // vpminsb %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x39, 0xc2 }, // vpminsd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x3a, 0xc2 }, // vpminuw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x3b, 0xc2 }, // vpminud %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x3c, 0xc2 }, // vpmaxsb %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x3d, 0xc2 }, // vpmaxsd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x3e, 0xc2 }, // vpmaxuw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x3f, 0xc2 }, // vpmaxud %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x01, 0xc2 }, // vphaddw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x02, 0xc2 }, // vphaddd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x03, 0xc2 }, // vphaddsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x05, 0xc2 }, // vphsubw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x06, 0xc2 }, // vphsubd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x07, 0xc2 }, // vphsubsw %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0f, 0xc2, 0x05 }, // vpalignr $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0f, 0xc2, 0x1f }, // vpalignr $31, %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xf6, 0xc2 }, // vpsadbw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe0, 0xc2 }, // vpavgb %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xe3, 0xc2 }, // vpavgw %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xc6, 0xc2, 0x05 }, // vshufpd $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x7d, 0x17, 0xca }, // vptest %ymm2, %ymm1
+        &.{ 0xc5, 0xf5, 0xfc, 0x01 }, // vpaddb (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0f, 0x01, 0x05 }, // vpalignr $5, (%rcx), %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0c, 0x01, 0x05 }, // vblendps $5, (%rcx), %ymm1, %ymm0
+    };
+    for (enc, 0..) |bytes, i| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 4);
+        m.regs.rcx = 0x20000;
+        m.regs.rdi = 0x20000;
+        m.regs.xmm[1] = .{ 0x0706050403020100, 0x0f0e0d0c0b0a0908 };
+        m.regs.xmm[2] = .{ 0x1716151413121110, 0x1f1e1d1c1b1a1918 };
+        m.regs.xmm[3] = .{ 0x8080808080808080, 0x8080808080808080 };
+        m.code(0x1000, bytes);
+        const e = m.run(1);
+        if (e == EV_ILLEGAL) {
+            std.debug.print("AVX corpus encoding {d} reported illegal\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "x86_64: AVX/AVX2 lane rules, immediate edges and precise faults" {
+    // PALIGNR imm 16..31 reaches into the destination half; >=32 is zero.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x0706050403020100, 0x0f0e0d0c0b0a0908 };
+        m.regs.xmm[2] = .{ 0x1716151413121110, 0x1f1e1d1c1b1a1918 };
+        m.regs.ymm_hi[0] = .{ 0xaa, 0xbb };
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x75, 0x0f, 0xc2, 0x1f }); // vpalignr $31
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0f), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x0706050403020100, 0x0f0e0d0c0b0a0908 };
+        m.regs.xmm[2] = .{ 0x1716151413121110, 0x1f1e1d1c1b1a1918 };
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x75, 0x0f, 0xc2, 0x20 }); // vpalignr $32
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][1]);
+    }
+
+    // PSHUFB zeroes an output byte whose control byte has bit 7 set.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x1111111111111111, 0x2222222222222222 };
+        m.regs.xmm[2] = .{ 0x8080808080808080, 0x8080808080808080 };
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x71, 0x00, 0xc2 }); // vpshufb xmm
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][1]);
+    }
+
+    // VPERMD takes indices from VEX.vvvv and masks them with 7.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0xffffffffffffffff, 0xffffffffffffffff };
+        m.regs.ymm_hi[1] = .{ 0xffffffffffffffff, 0xffffffffffffffff };
+        m.regs.xmm[2] = .{ 10 | (11 << 32), 12 | (13 << 32) };
+        m.regs.ymm_hi[2] = .{ 14 | (15 << 32), 16 | (17 << 32) };
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x75, 0x36, 0xc2 }); // vpermd
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x00000011_00000011), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x00000011_00000011), m.regs.ymm_hi[0][0]);
+    }
+
+    // VEX.128 zeroes the upper half; legacy SSE preserves it.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 1, 2 };
+        m.regs.xmm[2] = .{ 3, 4 };
+        m.regs.ymm_hi[0] = .{ 0xaaaa, 0xbbbb };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf1, 0xfc, 0xc2 }); // vpaddb xmm0,xmm1,xmm2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 4), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 6), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 1, 2 };
+        m.regs.xmm[2] = .{ 3, 4 };
+        m.regs.ymm_hi[1] = .{ 0x111, 0x222 };
+        m.code(0x1000, &[_]u8{ 0x66, 0x0f, 0xfc, 0xca }); // paddb xmm1,xmm2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 4), m.regs.xmm[1][0]);
+        try t.expectEqual(@as(u64, 0x111), m.regs.ymm_hi[1][0]);
+        try t.expectEqual(@as(u64, 0x222), m.regs.ymm_hi[1][1]);
+    }
+
+    // A 32-byte store that straddles into an unmapped page must leave the
+    // mapped page untouched (all 32 bytes are probed before the first store).
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (m.at(0x20ff0)[0..16]) |*b| b.* = 0xaa;
+        m.regs.rcx = 0x20ff0;
+        m.regs.xmm[0] = .{ 0x1111, 0x2222 };
+        m.regs.ymm_hi[0] = .{ 0x3333, 0x4444 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfc, 0x11, 0x01 }); // vmovups [rcx],ymm0
+        try t.expectEqual(EV_FAULT, m.run(1));
+        for (m.at(0x20ff0)[0..16]) |b| try t.expectEqual(@as(u8, 0xaa), b);
+    }
+
+    // PMOVSX reads exactly 8 bytes for VEX.128 (a 16-byte read would fault at
+    // the end of the page), and 16 bytes for VEX.256.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (0..8) |i| m.at(0x20ff8)[i] = @intCast(i);
+        m.regs.rcx = 0x20ff8;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x79, 0x20, 0x01 }); // vpmovsxbw xmm0,[rcx]
+        try t.expect(m.run(1) != EV_FAULT);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x20ff8;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x7d, 0x20, 0x01 }); // vpmovsxbw ymm0,[rcx]
+        try t.expectEqual(EV_FAULT, m.run(1));
+    }
+
+    // VPBROADCASTB reads one byte; VPBROADCASTW reads two.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.at(0x20fff)[0] = 0x5a;
+        m.regs.rcx = 0x20fff;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x7d, 0x78, 0x01 }); // vpbroadcastb
+        try t.expect(m.run(1) != EV_FAULT);
+        try t.expectEqual(@as(u64, 0x5a5a5a5a5a5a5a5a), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x5a5a5a5a5a5a5a5a), m.regs.ymm_hi[0][1]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x20fff;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x7d, 0x79, 0x01 }); // vpbroadcastw
+        try t.expectEqual(EV_FAULT, m.run(1));
+    }
+
+    // VMASKMOV suppresses faults for masked-off elements.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x30000; // unmapped
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x75, 0x2c, 0x01 }); // vmaskmovps ymm0,[rcx],ymm1
+        try t.expect(m.run(1) != EV_FAULT);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][1]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x30000;
+        m.regs.xmm[1] = .{ 0xffffffffffffffff, 0xffffffffffffffff };
+        m.regs.ymm_hi[1] = .{ 0xffffffffffffffff, 0xffffffffffffffff };
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x75, 0x2c, 0x01 });
+        try t.expectEqual(EV_FAULT, m.run(1));
+    }
+
+    // Aligned non-temporal forms fault on a 32-byte-misaligned address.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rcx = 0x20010;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfd, 0xe7, 0x01 }); // vmovntdq
+        try t.expectEqual(EV_MISALIGNED, m.run(1));
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rcx = 0x20010;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x7d, 0x2a, 0x01 }); // vmovntdqa
+        try t.expectEqual(EV_MISALIGNED, m.run(1));
+    }
+
+    // VMASKMOVDQU stores data from ModRM.reg using the mask in ModRM.rm.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (m.at(0x20000)[0..16]) |*b| b.* = 0xaa;
+        m.regs.rdi = 0x20000;
+        m.regs.xmm[1] = .{ 0x0706050403020100, 0x0f0e0d0c0b0a0908 };
+        m.regs.xmm[2] = .{ 0x8080808080808080, 0x8080808080808080 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0xf7, 0xca }); // vmaskmovdqu xmm2,xmm1
+        _ = m.run(1);
+        for (0..16) |i| try t.expectEqual(@as(u8, @intCast(i)), m.at(0x20000)[i]);
     }
 }

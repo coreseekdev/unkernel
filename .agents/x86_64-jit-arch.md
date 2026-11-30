@@ -775,6 +775,38 @@ zero/preserve rules; `tests.zig` covers one encoding per instruction,
 the misaligned VMOVAPS fault and out-of-subset VEX/EVEX #UD. AVX/AVX2
 stay **unadvertised** (leaf 1 ECX 28 and leaf 7 EBX 5/28 clear).
 
+### Stage 4s: AVX/AVX2 128/256-bit integer set (2026-11-30)
+
+Completed Stage AVX-2 on top of the Stage 4r front end (no ABI change;
+still version 6, still unadvertised). The whole 128/256-bit integer
+subset is decoded and executed lane-wise by reusing the SSE helpers per
+128-bit lane: VPAND/N/OR/XOR, VPADD/PSUB b/w/d/q and the saturating
+forms, VPCMPEQ/GT b/w/d/q, VPMULL*/VPMADD*/VPMULHRSW, VPABS/VPSIGN,
+VPMIN/MAX, VPHADD/SUB, VPSADBW/VPAVG, VPUNPCK, VPACK, VPSHUFB/D/HW/LW,
+VPSLLDQ/VPSRLDQ, VPSLL/PSRL/VPSRA (imm and xmm count), VPALIGNR,
+VPERMILPS/PD (imm and variable), VPERMD/PS/Q/PD, VPERM2I128, blends
+(VBLEND*, VPBLEND*), VINSERT/VEXTRACTF128 and I128, VPMOVSX/ZX,
+VPMOVMSKB, VPBROADCAST*, VBROADCASTSS/SD/F128/I128, VMASKMOV*,
+VMOVNT*, VPTEST.
+
+Cross-lane semantics were pinned to the host: VPERMD/VPERMPS take the
+indices from VEX.vvvv and the data from r/m; VPERMILPD's variable
+selector is bit 1 of each control qword; VMASKMOVDQU takes data from
+ModRM.reg and the mask from ModRM.rm. The shared PALIGNR helper was
+fixed for imm 16..31 (previously it read past the 16-byte halves), and
+the immediate shift count is no longer masked to 7 bits (imm8 >= 128
+must fold to zero/sign, not wrap).
+
+`test/x86-64-ssebench-avx2.c` is a file-scope-asm native-oracle fixture
+covering every group with register and memory forms, lane-crossing
+permutes, masking, exact narrow operands, upper-lane rules and the
+legacy preservation rule; native == interpreter == JIT (9,772 output
+bytes). `tests.zig` adds a 169-encoding no-#UD corpus plus edge/fault
+tests (PALIGNR 31/32, PSHUFB high-bit zero, VPERMD index mask, VEX.128
+zero vs legacy preserve, page-straddling 256-bit store precise fault,
+PMOVSX/VPBROADCAST exact sizes, masked-load fault suppression, NT
+alignment faults, VMASKMOVDQU order).
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -995,9 +1027,11 @@ rather than deepen chaining or chase per-op bytes.
   the first decoded subset (moves, packed float arithmetic, logical/
   integer, shuffle/broadcast/perm2f128); unadvertised native-oracle
   fixture.
-- **Stage 4s:** the rest of AVX/AVX2 per `.agents/x86_64-isa.md`
-  (Stage AVX-2/3: remaining integer ops, FMA, gather, variable shifts),
-  then advertise AVX/AVX2 with OSXSAVE/XSAVE. Integer per-op performance
+- **Stage 4s (done):** the 128/256-bit AVX/AVX2 integer set (Stage
+  AVX-2) with native-oracle coverage and precise-fault/edge tests.
+- **Stage 4t:** Stage AVX-3 per `.agents/x86_64-isa.md` (scalar/remaining
+  packed FP, FMA, gather, variable shifts, VTESTPS/PD), then advertise
+  AVX/AVX2 with OSXSAVE/XSAVE (Stage AVX-4). Integer per-op performance
   stays frozen.
 
 ## 7. Consequences and risks
