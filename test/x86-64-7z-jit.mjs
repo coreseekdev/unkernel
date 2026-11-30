@@ -131,6 +131,7 @@ const names = [
   "sample_blocks", "sample_hits", "sample_exits", "edge2_sample_exits",
   "edge2_ge32", "edge2_half", "edge2_80", "sample_done",
   "sample_pro_bytes", "sample_epi_bytes", "sample_gpr_loads", "sample_gpr_stores",
+  "sample_xmm_loads", "sample_xmm_stores",
   "sample_store_save", "sample_flags_load", "sample_flags_store", "sample_fs", "sample_gs",
 ];
 let stats = null;
@@ -148,7 +149,7 @@ if (stats) {
   const totalInsn = stats.compiled_insns + stats.interpreted_insns;
   const share = totalInsn ? (100 * Number(stats.compiled_insns) / Number(totalInsn)).toFixed(2) : "0";
   console.log(`jit: compiled ${stats.compiled_insns.toLocaleString()} / interpreted ${stats.interpreted_insns.toLocaleString()} = ${share}% compiled`);
-  for (const k of names) console.log(`  ${k}=${stats[k].toLocaleString()}`);
+  for (const k of names) console.log(`  ${k}=${(stats[k] ?? 0n).toLocaleString()}`);
   const hist = readHist(ex, mem);
   if (hist) {
     const top = hist.map((n, i) => [opNames[i], n]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
