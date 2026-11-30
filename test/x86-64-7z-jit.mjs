@@ -110,6 +110,13 @@ function readWhy(ex, mem, which) {
   return Array.from(new BigUint64Array(mem.buffer, p, n));
 }
 
+function readOpSize(ex, mem, which) {
+  if (!ex.x86_jit_op_size) return null;
+  const p = Number(ex.kwh_buf(BigInt(opNames.length * 8)));
+  const n = Number(ex.x86_jit_op_size(BigInt(p), opNames.length, which));
+  return Array.from(new BigUint64Array(mem.buffer, p, n));
+}
+
 function readInterpHist(ex, mem) {
   if (!ex.x86_jit_interp_hist) return null;
   const p = Number(ex.kwh_buf(BigInt(opNames.length * 8)));
@@ -152,6 +159,12 @@ if (stats) {
       ex.x86_jit_dbg(BigInt(p), 5);
       const a = new BigUint64Array(mem.buffer, p, 5);
       console.log(`  decode warm: blocks=${a[0]} warm0=${a[1]} warm0hits=${a[2]} compileTry=${a[3]} compileFalse=${a[4]}`);
+    }
+    const ob = readOpSize(ex, mem, 0);
+    const oc = readOpSize(ex, mem, 1);
+    if (ob) {
+      const r = ob.map((n, i) => [opNames[i], n, oc[i]]).filter((x) => x[1] > 0n).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 15);
+      if (r.length) console.log(`  op code bytes/inst (total/count/avg): ${r.map(([n, b, c]) => `${n}=${b}/${c}/${(Number(b) / Number(c)).toFixed(1)}`).join(" ")}`);
     }
     if (ex.x86_jit_why) {
       const we = readWhy(ex, mem, 0);
