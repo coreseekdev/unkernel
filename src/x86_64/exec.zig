@@ -1875,6 +1875,257 @@ fn shufps(x: Vec, y: Vec, imm: u8) Vec {
     return fromU32s(.{ a[imm & 3], a[(imm >> 2) & 3], b[(imm >> 4) & 3], b[(imm >> 6) & 3] });
 }
 
+// ---- AVX/AVX2 128/256-bit integer subset ---------------------------------------
+//
+// All lane-wise integer ops operate independently on the two 128-bit lanes of
+// a YMM register; the legacy 128-bit helpers below are reused per lane. Only
+// the pshufb/pshuf*/blend/align ops are lane-local by definition; VPERM* and
+// the broadcasts are explicitly cross-lane.
+
+inline fn avxLane2(sub: decode.Avx, a: Ymm, b: Ymm, hi: bool) Ymm {
+    const lo = avxBin128(sub, .{ a[0], a[1] }, .{ b[0], b[1] });
+    var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+    if (hi) {
+        const h = avxBin128(sub, .{ a[2], a[3] }, .{ b[2], b[3] });
+        out[2] = h[0];
+        out[3] = h[1];
+    }
+    return out;
+}
+
+fn avxBin128(sub: decode.Avx, a: Vec, b: Vec) Vec {
+    return switch (sub) {
+        .vpand => .{ a[0] & b[0], a[1] & b[1] },
+        .vpandn => .{ ~a[0] & b[0], ~a[1] & b[1] },
+        .vpor => .{ a[0] | b[0], a[1] | b[1] },
+        .vpxor => .{ a[0] ^ b[0], a[1] ^ b[1] },
+        .vpaddb => packAddSub(.paddb, a, b),
+        .vpaddw => packAddSub(.paddw, a, b),
+        .vpaddd => packAddSub(.paddd, a, b),
+        .vpaddq => packAddSub(.paddq, a, b),
+        .vpsubb => packAddSub(.psubb, a, b),
+        .vpsubw => packAddSub(.psubw, a, b),
+        .vpsubd => packAddSub(.psubd, a, b),
+        .vpsubq => packAddSub(.psubq, a, b),
+        .vpaddsb => packAddSub(.paddsb, a, b),
+        .vpaddsw => packAddSub(.paddsw, a, b),
+        .vpaddusb => packAddSub(.paddusb, a, b),
+        .vpaddusw => packAddSub(.paddusw, a, b),
+        .vpsubsb => packAddSub(.psubsb, a, b),
+        .vpsubsw => packAddSub(.psubsw, a, b),
+        .vpsubusb => packAddSub(.psubusb, a, b),
+        .vpsubusw => packAddSub(.psubusw, a, b),
+        .vpcmpeqb => packCompare(.pcmpeqb, a, b, false),
+        .vpcmpeqw => packCompare(.pcmpeqw, a, b, false),
+        .vpcmpeqd => packCompare(.pcmpeqd, a, b, false),
+        .vpcmpgtb => packCompare(.pcmpgtb, a, b, true),
+        .vpcmpgtw => packCompare(.pcmpgtw, a, b, true),
+        .vpcmpgtd => packCompare(.pcmpgtd, a, b, true),
+        .vpcmpeqq => packExtBin(.pcmpeqq, a, b),
+        .vpcmpgtq => packExtBin(.pcmpgtq, a, b),
+        .vpshufb => pshufbVec(a, b),
+        .vpunpcklbw => packMiscBin(.punpcklbw, a, b),
+        .vpunpcklwd => packMiscBin(.punpcklwd, a, b),
+        .vpunpckldq => packMiscBin(.punpckldq, a, b),
+        .vpunpcklqdq => packMiscBin(.punpcklqdq, a, b),
+        .vpunpckhbw => packMiscBin(.punpckhbw, a, b),
+        .vpunpckhwd => packMiscBin(.punpckhwd, a, b),
+        .vpunpckhdq => packMiscBin(.punpckhdq, a, b),
+        .vpunpckhqdq => packMiscBin(.punpckhqdq, a, b),
+        .vpacksswb => packMiscBin(.packsswb, a, b),
+        .vpackssdw => packMiscBin(.packssdw, a, b),
+        .vpackuswb => packMiscBin(.packuswb, a, b),
+        .vpackusdw => packMiscBin(.packusdw, a, b),
+        .vpmullw => packMiscBin(.pmullw, a, b),
+        .vpmulhw => packMiscBin(.pmulhw, a, b),
+        .vpmulhuw => packMiscBin(.pmulhuw, a, b),
+        .vpmuludq => packMiscBin(.pmuludq, a, b),
+        .vpmaddwd => packMiscBin(.pmaddwd, a, b),
+        .vpsadbw => packMiscBin(.psadbw, a, b),
+        .vpavgb => packMiscBin(.pavgb, a, b),
+        .vpavgw => packMiscBin(.pavgw, a, b),
+        .vpminub => packMiscBin(.pminub, a, b),
+        .vpminsw => packMiscBin(.pminsw, a, b),
+        .vpmaxub => packMiscBin(.pmaxub, a, b),
+        .vpmaxsw => packMiscBin(.pmaxsw, a, b),
+        .vpmulld => packExtBin(.pmulld, a, b),
+        .vpmuldq => packExtBin(.pmuldq, a, b),
+        .vpmaddubsw => packExtBin(.pmaddubsw, a, b),
+        .vphaddw => packExtBin(.phaddw, a, b),
+        .vphaddd => packExtBin(.phaddd, a, b),
+        .vphaddsw => packExtBin(.phaddsw, a, b),
+        .vphsubw => packExtBin(.phsubw, a, b),
+        .vphsubd => packExtBin(.phsubd, a, b),
+        .vphsubsw => packExtBin(.phsubsw, a, b),
+        .vpsignb => packExtBin(.psignb, a, b),
+        .vpsignw => packExtBin(.psignw, a, b),
+        .vpsignd => packExtBin(.psignd, a, b),
+        .vpmulhrsw => packMulhrs(a, b),
+        .vpminsb => packMinMax(.pminsb, a, b),
+        .vpminsd => packMinMax(.pminsd, a, b),
+        .vpminuw => packMinMax(.pminuw, a, b),
+        .vpminud => packMinMax(.pminud, a, b),
+        .vpmaxsb => packMinMax(.pmaxsb, a, b),
+        .vpmaxsd => packMinMax(.pmaxsd, a, b),
+        .vpmaxuw => packMinMax(.pmaxuw, a, b),
+        .vpmaxud => packMinMax(.pmaxud, a, b),
+        else => a,
+    };
+}
+
+fn pshufbVec(a: Vec, b: Vec) Vec {
+    const x = u8s(a);
+    const c = u8s(b);
+    var r: [16]u8 = undefined;
+    inline for (0..16) |i| r[i] = if (c[i] & 0x80 != 0) 0 else x[c[i] & 0x0f];
+    return fromU8s(r);
+}
+
+fn pshufdVec(a: Vec, imm: u8) Vec {
+    const x = u32s(a);
+    return fromU32s(.{ x[imm & 3], x[(imm >> 2) & 3], x[(imm >> 4) & 3], x[(imm >> 6) & 3] });
+}
+
+fn pshufhwVec(a: Vec, imm: u8) Vec {
+    const x = u16s(a);
+    return fromU16s(.{ x[0], x[1], x[2], x[3], x[4 + (imm & 3)], x[4 + ((imm >> 2) & 3)], x[4 + ((imm >> 4) & 3)], x[4 + ((imm >> 6) & 3)] });
+}
+
+fn pshuflwVec(a: Vec, imm: u8) Vec {
+    const x = u16s(a);
+    return fromU16s(.{ x[imm & 3], x[(imm >> 2) & 3], x[(imm >> 4) & 3], x[(imm >> 6) & 3], x[4], x[5], x[6], x[7] });
+}
+
+fn shufpdVec(a: Vec, b: Vec, imm: u8) Vec {
+    return .{ if (imm & 1 != 0) a[1] else a[0], if ((imm >> 1) & 1 != 0) b[1] else b[0] };
+}
+
+fn blenddVec(a: Vec, b: Vec, imm: u8) Vec {
+    const x = u32s(a);
+    const y = u32s(b);
+    var r: [4]u32 = undefined;
+    inline for (0..4) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) y[i] else x[i];
+    return fromU32s(r);
+}
+
+fn blendpdVec(a: Vec, b: Vec, imm: u8) Vec {
+    var r: [2]u64 = undefined;
+    inline for (0..2) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) b[i] else a[i];
+    return r;
+}
+
+fn blendwVec(a: Vec, b: Vec, imm: u8) Vec {
+    const x = u16s(a);
+    const y = u16s(b);
+    var r: [8]u16 = undefined;
+    inline for (0..8) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) y[i] else x[i];
+    return fromU16s(r);
+}
+
+fn blendvpsVec(a: Vec, b: Vec, mask: Vec) Vec {
+    const x = u32s(a);
+    const y = u32s(b);
+    const m = u32s(mask);
+    var r: [4]u32 = undefined;
+    inline for (0..4) |i| r[i] = if (m[i] & 0x8000_0000 != 0) y[i] else x[i];
+    return fromU32s(r);
+}
+
+fn blendvpdVec(a: Vec, b: Vec, mask: Vec) Vec {
+    var r: [2]u64 = undefined;
+    inline for (0..2) |i| r[i] = if (mask[i] & 0x8000_0000_0000_0000 != 0) b[i] else a[i];
+    return r;
+}
+
+fn permilpsImmVec(a: Vec, imm: u8) Vec {
+    const x = u32s(a);
+    return fromU32s(.{ x[imm & 3], x[(imm >> 2) & 3], x[(imm >> 4) & 3], x[(imm >> 6) & 3] });
+}
+
+fn permilpdImmVec(a: Vec, imm: u8) Vec {
+    return .{ if (imm & 1 != 0) a[1] else a[0], if ((imm >> 1) & 1 != 0) a[1] else a[0] };
+}
+
+fn permilpsVarVec(a: Vec, ctrl: Vec) Vec {
+    const x = u32s(a);
+    const c = u32s(ctrl);
+    var r: [4]u32 = undefined;
+    inline for (0..4) |i| r[i] = x[c[i] & 3];
+    return fromU32s(r);
+}
+
+fn permilpdVarVec(a: Vec, ctrl: Vec) Vec {
+    var r: [2]u64 = undefined;
+    // The per-qword selector is bit 1 of the control element.
+    inline for (0..2) |i| r[i] = if (ctrl[i] & 2 != 0) a[1] else a[0];
+    return r;
+}
+
+fn byteShiftVec(v: Vec, n: u32, left: bool) Vec {
+    if (n >= 16) return .{ 0, 0 };
+    const b: u32 = n * 8;
+    if (b == 0) return v;
+    if (left) return if (b < 64)
+        .{ v[0] << @intCast(b), (v[1] << @intCast(b)) | (v[0] >> @intCast(64 - b)) }
+    else
+        .{ 0, v[0] << @intCast(b - 64) };
+    return if (b < 64)
+        .{ (v[0] >> @intCast(b)) | (v[1] << @intCast(64 - b)), v[1] >> @intCast(b) }
+    else
+        .{ v[1] >> @intCast(b - 64), 0 };
+}
+
+inline fn shiftSseOf(sub: decode.Avx) Sse {
+    return switch (sub) {
+        .vpsllw => .psllw,
+        .vpslld => .pslld,
+        .vpsllq => .psllq,
+        .vpsrlw => .psrlw,
+        .vpsrld => .psrld,
+        .vpsrlq => .psrlq,
+        .vpsraw => .psraw,
+        else => .psrad,
+    };
+}
+
+inline fn pmovSseOf(sub: decode.Avx) Sse {
+    return switch (sub) {
+        .vpmovsxbw => .pmovsxbw,
+        .vpmovsxbd => .pmovsxbd,
+        .vpmovsxbq => .pmovsxbq,
+        .vpmovsxwd => .pmovsxwd,
+        .vpmovsxwq => .pmovsxwq,
+        .vpmovsxdq => .pmovsxdq,
+        .vpmovzxbw => .pmovzxbw,
+        .vpmovzxbd => .pmovzxbd,
+        .vpmovzxbq => .pmovzxbq,
+        .vpmovzxwd => .pmovzxwd,
+        .vpmovzxwq => .pmovzxwq,
+        else => .pmovzxdq,
+    };
+}
+
+inline fn pmovInBytes(sub: decode.Avx) u32 {
+    return switch (sub) {
+        .vpmovsxbw, .vpmovzxbw, .vpmovsxwd, .vpmovzxwd, .vpmovsxdq, .vpmovzxdq => 8,
+        .vpmovsxbd, .vpmovzxbd, .vpmovsxwq, .vpmovzxwq => 4,
+        else => 2,
+    };
+}
+
+fn avxReadSized(s: St, ins: *const Insn, sz: u8) Error!Vec {
+    if (sz == 16) return common.readMem128(s, eaOf(s, ins), ins.pfx.seg);
+    return .{ try common.readMem(s, eaOf(s, ins), sz, ins.pfx.seg), 0 };
+}
+
+fn vecShiftBytes(v: Vec, off: u32) Vec {
+    const b: [16]u8 = @bitCast(v);
+    var r: [16]u8 = undefined;
+    var i: u32 = 0;
+    while (i < 16) : (i += 1) r[i] = if (i + off < 16) b[i + off] else 0;
+    return @bitCast(r);
+}
+
 fn avxOp(s: St, ins: *const Insn) Error!Exit {
     const r = s.r;
     const sub: decode.Avx = @enumFromInt(ins.aux);
@@ -1938,18 +2189,6 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             }
             ymmPut(r, ins.reg, out, hi);
         },
-        .vpxor, .vpaddd => {
-            const a = ymmGet(r, ins.vvvv);
-            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
-            const lo = if (sub == .vpaddd) pdAdd(.{ a[0], a[1] }, .{ b[0], b[1] }) else Vec{ a[0] ^ b[0], a[1] ^ b[1] };
-            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
-            if (hi) {
-                const h = if (sub == .vpaddd) pdAdd(.{ a[2], a[3] }, .{ b[2], b[3] }) else Vec{ a[2] ^ b[2], a[3] ^ b[3] };
-                out[2] = h[0];
-                out[3] = h[1];
-            }
-            ymmPut(r, ins.reg, out, hi);
-        },
         .vshufps => {
             const a = ymmGet(r, ins.vvvv);
             const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
@@ -1971,7 +2210,19 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             const b64: u64 = @as(u64, bits) | (@as(u64, bits) << 32);
             ymmPut(r, ins.reg, .{ b64, b64, if (hi) b64 else 0, if (hi) b64 else 0 }, hi);
         },
-        .vperm2f128 => {
+        .vbroadcastsd => {
+            const q: u64 = if (ins.mem)
+                try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg)
+            else
+                s.r.xmm[ins.rm][0];
+            ymmPut(r, ins.reg, .{ q, q, q, q }, true);
+        },
+        .vbroadcastf128, .vbroadcasti128 => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            const v = try common.readMem128(s, eaOf(s, ins), ins.pfx.seg);
+            ymmPut(r, ins.reg, .{ v[0], v[1], v[0], v[1] }, true);
+        },
+        .vperm2f128, .vperm2i128 => {
             const a = ymmGet(r, ins.vvvv);
             const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
             const imm: u8 = @truncate(ins.imm);
@@ -1988,6 +2239,489 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             const lo = if (imm & 0x08 != 0) Vec{ 0, 0 } else pick(a, b, @intCast(imm & 3));
             const h = if (imm & 0x80 != 0) Vec{ 0, 0 } else pick(a, b, @intCast((imm >> 4) & 3));
             ymmPut(r, ins.reg, .{ lo[0], lo[1], h[0], h[1] }, true);
+        },
+        // ---- lane-wise binary integer ops ----------------------------------
+        .vpand,
+        .vpandn,
+        .vpor,
+        .vpxor,
+        .vpaddb,
+        .vpaddw,
+        .vpaddd,
+        .vpaddq,
+        .vpsubb,
+        .vpsubw,
+        .vpsubd,
+        .vpsubq,
+        .vpaddsb,
+        .vpaddsw,
+        .vpaddusb,
+        .vpaddusw,
+        .vpsubsb,
+        .vpsubsw,
+        .vpsubusb,
+        .vpsubusw,
+        .vpcmpeqb,
+        .vpcmpeqw,
+        .vpcmpeqd,
+        .vpcmpeqq,
+        .vpcmpgtb,
+        .vpcmpgtw,
+        .vpcmpgtd,
+        .vpcmpgtq,
+        .vpshufb,
+        .vpunpcklbw,
+        .vpunpcklwd,
+        .vpunpckldq,
+        .vpunpcklqdq,
+        .vpunpckhbw,
+        .vpunpckhwd,
+        .vpunpckhdq,
+        .vpunpckhqdq,
+        .vpacksswb,
+        .vpackssdw,
+        .vpackuswb,
+        .vpackusdw,
+        .vpmullw,
+        .vpmulld,
+        .vpmuludq,
+        .vpmuldq,
+        .vpmulhw,
+        .vpmulhuw,
+        .vpmaddwd,
+        .vpmaddubsw,
+        .vpmulhrsw,
+        .vpsignb,
+        .vpsignw,
+        .vpsignd,
+        .vpminub,
+        .vpminsw,
+        .vpmaxub,
+        .vpmaxsw,
+        .vpminsb,
+        .vpminsd,
+        .vpminuw,
+        .vpminud,
+        .vpmaxsb,
+        .vpmaxsd,
+        .vpmaxuw,
+        .vpmaxud,
+        .vphaddw,
+        .vphaddd,
+        .vphaddsw,
+        .vphsubw,
+        .vphsubd,
+        .vphsubsw,
+        .vpsadbw,
+        .vpavgb,
+        .vpavgw,
+        => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            ymmPut(r, ins.reg, avxLane2(sub, a, b, hi), hi);
+        },
+        // ---- lane-wise unary ------------------------------------------------
+        .vpabsb, .vpabsw, .vpabsd => {
+            const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const op: Sse = switch (sub) {
+                .vpabsb => .pabsb,
+                .vpabsw => .pabsw,
+                else => .pabsd,
+            };
+            const lo = packExtUn(op, .{ src[0], src[1] });
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = packExtUn(op, .{ src[2], src[3] });
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vpmovsxbw,
+        .vpmovsxbd,
+        .vpmovsxbq,
+        .vpmovsxwd,
+        .vpmovsxwq,
+        .vpmovsxdq,
+        .vpmovzxbw,
+        .vpmovzxbd,
+        .vpmovzxbq,
+        .vpmovzxwd,
+        .vpmovzxwq,
+        .vpmovzxdq,
+        => {
+            const n = pmovInBytes(sub);
+            const src: Vec = if (ins.mem) try avxReadSized(s, ins, @intCast(if (hi) n * 2 else n)) else r.xmm[ins.rm];
+            const op = pmovSseOf(sub);
+            const lo = packExtUn(op, src);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = packExtUn(op, vecShiftBytes(src, n));
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        // ---- lane-wise ps(p)huf with immediate -----------------------------
+        .vpshufd, .vpshufhw, .vpshuflw => {
+            const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const f = struct {
+                fn g(kind: decode.Avx, v: Vec, i: u8) Vec {
+                    return switch (kind) {
+                        .vpshufd => pshufdVec(v, i),
+                        .vpshufhw => pshufhwVec(v, i),
+                        else => pshuflwVec(v, i),
+                    };
+                }
+            }.g;
+            const lo = f(sub, .{ src[0], src[1] }, imm);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = f(sub, .{ src[2], src[3] }, imm);
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        // ---- immediate shifts (destination is VEX.vvvv) --------------------
+        .vpsllw, .vpslld, .vpsllq, .vpsrlw, .vpsrld, .vpsrlq, .vpsraw, .vpsrad => {
+            const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const op = shiftSseOf(sub);
+            if (ins.form == 1) {
+                const cnt: u32 = @truncate(ins.imm);
+                const lo = packShift(op, .{ src[0], src[1] }, cnt);
+                var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+                if (hi) {
+                    const h = packShift(op, .{ src[2], src[3] }, cnt);
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+                ymmPut(r, ins.vvvv, out, hi);
+            } else {
+                // Count comes from the low 64 bits of an xmm/m128 operand,
+                // independent of VEX.L.
+                const cntv: u64 = if (ins.mem)
+                    (try common.readMem128(s, eaOf(s, ins), ins.pfx.seg))[0]
+                else
+                    r.xmm[ins.rm][0];
+                const cnt: u32 = @truncate(cntv);
+                const a = ymmGet(r, ins.vvvv);
+                const lo = packShift(op, .{ a[0], a[1] }, cnt);
+                var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+                if (hi) {
+                    const h = packShift(op, .{ a[2], a[3] }, cnt);
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+                ymmPut(r, ins.reg, out, hi);
+            }
+        },
+        .vpslldq, .vpsrldq => {
+            const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const n: u32 = @truncate(ins.imm);
+            const left = sub == .vpslldq;
+            const lo = byteShiftVec(.{ src[0], src[1] }, n, left);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = byteShiftVec(.{ src[2], src[3] }, n, left);
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.vvvv, out, hi);
+        },
+        // ---- lane-wise immediate align/shuffle -----------------------------
+        .vpalignr => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const lo = palignr(.{ a[0], a[1] }, .{ b[0], b[1] }, imm);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = palignr(.{ a[2], a[3] }, .{ b[2], b[3] }, imm);
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vshufpd => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const lo = shufpdVec(.{ a[0], a[1] }, .{ b[0], b[1] }, imm & 3);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = shufpdVec(.{ a[2], a[3] }, .{ b[2], b[3] }, (imm >> 2) & 3);
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        // ---- blends ---------------------------------------------------------
+        .vblendps, .vpblendd, .vblendpd => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const lo = switch (sub) {
+                .vblendpd => blendpdVec(.{ a[0], a[1] }, .{ b[0], b[1] }, imm & 3),
+                else => blenddVec(.{ a[0], a[1] }, .{ b[0], b[1] }, imm & 0x0f),
+            };
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = switch (sub) {
+                    .vblendpd => blendpdVec(.{ a[2], a[3] }, .{ b[2], b[3] }, (imm >> 2) & 3),
+                    else => blenddVec(.{ a[2], a[3] }, .{ b[2], b[3] }, (imm >> 4) & 0x0f),
+                };
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vpblendw => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const lo = blendwVec(.{ a[0], a[1] }, .{ b[0], b[1] }, imm);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = blendwVec(.{ a[2], a[3] }, .{ b[2], b[3] }, imm);
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vpblendvb, .vblendvps, .vblendvpd => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const m = ymmGet(r, @truncate((ins.imm >> 4) & 0xf));
+            const lo = switch (sub) {
+                .vpblendvb => pblendvb(.{ a[0], a[1] }, .{ b[0], b[1] }, .{ m[0], m[1] }),
+                .vblendvpd => blendvpdVec(.{ a[0], a[1] }, .{ b[0], b[1] }, .{ m[0], m[1] }),
+                else => blendvpsVec(.{ a[0], a[1] }, .{ b[0], b[1] }, .{ m[0], m[1] }),
+            };
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = switch (sub) {
+                    .vpblendvb => pblendvb(.{ a[2], a[3] }, .{ b[2], b[3] }, .{ m[2], m[3] }),
+                    .vblendvpd => blendvpdVec(.{ a[2], a[3] }, .{ b[2], b[3] }, .{ m[2], m[3] }),
+                    else => blendvpsVec(.{ a[2], a[3] }, .{ b[2], b[3] }, .{ m[2], m[3] }),
+                };
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        // ---- insert/extract 128-bit lanes ----------------------------------
+        .vinsertf128, .vinserti128 => {
+            const src1 = ymmGet(r, ins.vvvv);
+            const src2: Vec = if (ins.mem) try common.readMem128(s, eaOf(s, ins), ins.pfx.seg) else r.xmm[ins.rm];
+            var out: Ymm = .{ src1[0], src1[1], src1[2], src1[3] };
+            if (ins.imm & 1 == 0) {
+                out[0] = src2[0];
+                out[1] = src2[1];
+            } else {
+                out[2] = src2[0];
+                out[3] = src2[1];
+            }
+            ymmPut(r, ins.reg, out, true);
+        },
+        .vextractf128, .vextracti128 => {
+            const src = ymmGet(r, ins.reg);
+            const lane: Vec = if (ins.imm & 1 == 0) .{ src[0], src[1] } else .{ src[2], src[3] };
+            if (ins.mem) {
+                try common.writeMem128(s, eaOf(s, ins), ins.pfx.seg, lane);
+            } else {
+                ymmPut(r, ins.rm, .{ lane[0], lane[1], 0, 0 }, false);
+            }
+        },
+        // ---- permutes -------------------------------------------------------
+        .vpermilps, .vpermilpd => {
+            if (ins.form == 1) {
+                // Immediate form: one source.
+                const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+                const imm: u8 = @truncate(ins.imm);
+                const lo = if (sub == .vpermilps) permilpsImmVec(.{ src[0], src[1] }, imm) else permilpdImmVec(.{ src[0], src[1] }, imm);
+                var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+                if (hi) {
+                    const h = if (sub == .vpermilps) permilpsImmVec(.{ src[2], src[3] }, imm) else permilpdImmVec(.{ src[2], src[3] }, (imm >> 2) & 3);
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+                ymmPut(r, ins.reg, out, hi);
+            } else {
+                const a = ymmGet(r, ins.vvvv);
+                const c = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+                const lo = if (sub == .vpermilps) permilpsVarVec(.{ a[0], a[1] }, .{ c[0], c[1] }) else permilpdVarVec(.{ a[0], a[1] }, .{ c[0], c[1] });
+                var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+                if (hi) {
+                    const h = if (sub == .vpermilps) permilpsVarVec(.{ a[2], a[3] }, .{ c[2], c[3] }) else permilpdVarVec(.{ a[2], a[3] }, .{ c[2], c[3] });
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+                ymmPut(r, ins.reg, out, hi);
+            }
+        },
+        .vpermd, .vpermps => {
+            // Indices are in VEX.vvvv; the data being permuted is the r/m
+            // operand (Intel operand order: dst, indices, data).
+            const c = ymmGet(r, ins.vvvv);
+            const a = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            var da: [8]u32 = undefined;
+            var ca: [8]u32 = undefined;
+            const al = u32s(.{ a[0], a[1] });
+            const ah = u32s(.{ a[2], a[3] });
+            const cl = u32s(.{ c[0], c[1] });
+            const ch = u32s(.{ c[2], c[3] });
+            inline for (0..4) |i| {
+                da[i] = al[i];
+                da[4 + i] = ah[i];
+                ca[i] = cl[i];
+                ca[4 + i] = ch[i];
+            }
+            var rl: [4]u32 = undefined;
+            var rh: [4]u32 = undefined;
+            inline for (0..4) |i| {
+                rl[i] = da[ca[i] & 7];
+                rh[i] = da[ca[4 + i] & 7];
+            }
+            ymmPut(r, ins.reg, .{ fromU32s(rl)[0], fromU32s(rl)[1], fromU32s(rh)[0], fromU32s(rh)[1] }, true);
+        },
+        .vpermq, .vpermpd => {
+            const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            var rl: [2]u64 = undefined;
+            var rh: [2]u64 = undefined;
+            inline for (0..2) |i| {
+                rl[i] = src[(imm >> @intCast(2 * i)) & 3];
+                rh[i] = src[(imm >> @intCast(2 * (i + 2))) & 3];
+            }
+            ymmPut(r, ins.reg, .{ rl[0], rl[1], rh[0], rh[1] }, true);
+        },
+        // ---- broadcasts -----------------------------------------------------
+        .vpbroadcastb, .vpbroadcastw, .vpbroadcastd, .vpbroadcastq => {
+            const esz: u8 = switch (sub) {
+                .vpbroadcastb => 1,
+                .vpbroadcastw => 2,
+                .vpbroadcastd => 4,
+                else => 8,
+            };
+            const bits: u64 = if (ins.mem)
+                try common.readMem(s, eaOf(s, ins), esz, ins.pfx.seg)
+            else
+                r.xmm[ins.rm][0];
+            var word: u64 = bits;
+            switch (sub) {
+                .vpbroadcastb => word = (bits & 0xff) * 0x0101_0101_0101_0101,
+                .vpbroadcastw => word = (bits & 0xffff) * 0x0001_0001_0001_0001,
+                .vpbroadcastd => {
+                    const d: u64 = bits & 0xffff_ffff;
+                    word = d | (d << 32);
+                },
+                else => word = bits,
+            }
+            ymmPut(r, ins.reg, .{ word, word, if (hi) word else 0, if (hi) word else 0 }, hi);
+        },
+        // ---- movnt ----------------------------------------------------------
+        .vmovntps, .vmovntpd, .vmovntdq => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            if (sub == .vmovntdq and eaOf(s, ins) & @as(u64, if (hi) 31 else 15) != 0)
+                return common.misaligned(s, eaOf(s, ins));
+            try avxWriteMem(s, ins, ymmGet(r, ins.reg));
+        },
+        .vmovntdqa => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            if (eaOf(s, ins) & @as(u64, if (hi) 31 else 15) != 0)
+                return common.misaligned(s, eaOf(s, ins));
+            ymmPut(r, ins.reg, try avxReadMem(s, ins), hi);
+        },
+        // ---- movmskb --------------------------------------------------------
+        .vpmovmskb => {
+            if (ins.md != 3) return common.ill(s, ins.raw);
+            const v = ymmGet(r, ins.rm);
+            const l = u8s(.{ v[0], v[1] });
+            const h = u8s(.{ v[2], v[3] });
+            var res: u64 = 0;
+            inline for (0..16) |i| res |= @as(u64, l[i] >> 7) << @intCast(i);
+            if (hi) {
+                inline for (0..16) |i| res |= @as(u64, h[i] >> 7) << @intCast(16 + i);
+            }
+            common.regWrite(s.r, ins.reg, 4, false, res);
+        },
+        // ---- maskmov --------------------------------------------------------
+        .vmaskmovps_load, .vmaskmovpd_load, .vpmaskmovd_load, .vpmaskmovq_load => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            const esz: u32 = switch (sub) {
+                .vmaskmovps_load, .vpmaskmovd_load => 4,
+                else => 8,
+            };
+            const mask = ymmGet(r, ins.vvvv);
+            const ea = eaOf(s, ins);
+            const total: u32 = if (hi) (if (esz == 4) 8 else 4) else (if (esz == 4) 4 else 2);
+            var out: Ymm = .{ 0, 0, 0, 0 };
+            var i: u32 = 0;
+            while (i < total) : (i += 1) {
+                const mbits: u64 = if (esz == 4)
+                    mask[i / 2] >> @intCast((i % 2) * 32)
+                else
+                    mask[i];
+                const on = if (esz == 4) (mbits & 0x8000_0000) != 0 else (mbits & 0x8000_0000_0000_0000) != 0;
+                if (!on) continue;
+                const v = try common.readMem(s, ea +% i * esz, @intCast(esz), ins.pfx.seg);
+                if (esz == 4) {
+                    out[i / 2] |= (v & 0xffff_ffff) << @intCast((i % 2) * 32);
+                } else {
+                    out[i] = v;
+                }
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vmaskmovps_store, .vmaskmovpd_store, .vpmaskmovd_store, .vpmaskmovq_store => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            const esz: u32 = switch (sub) {
+                .vmaskmovps_store, .vpmaskmovd_store => 4,
+                else => 8,
+            };
+            const data = ymmGet(r, ins.reg);
+            const mask = ymmGet(r, ins.vvvv);
+            const ea = eaOf(s, ins);
+            const total: u32 = if (hi) (if (esz == 4) 8 else 4) else (if (esz == 4) 4 else 2);
+            var i: u32 = 0;
+            while (i < total) : (i += 1) {
+                const mbits: u64 = if (esz == 4)
+                    mask[i / 2] >> @intCast((i % 2) * 32)
+                else
+                    mask[i];
+                const on = if (esz == 4) (mbits & 0x8000_0000) != 0 else (mbits & 0x8000_0000_0000_0000) != 0;
+                if (!on) continue;
+                const v: u64 = if (esz == 4)
+                    data[i / 2] >> @intCast((i % 2) * 32)
+                else
+                    data[i];
+                try common.writeMem(s, ea +% i * esz, @intCast(esz), ins.pfx.seg, v);
+            }
+        },
+        .vmaskmovdqu => {
+            // ModRM.reg is the data source and ModRM.rm is the mask.
+            const data = u8s(.{ r.xmm[ins.reg][0], r.xmm[ins.reg][1] });
+            const mask = u8s(.{ r.xmm[ins.rm][0], r.xmm[ins.rm][1] });
+            var i: usize = 0;
+            while (i < 16) : (i += 1) {
+                if (mask[i] & 0x80 != 0) try common.writeMem(s, r.rdi +% i, 1, 0, data[i]);
+            }
+        },
+        // ---- vptest ---------------------------------------------------------
+        .vptest => {
+            const a = ymmGet(r, ins.reg);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            var andv: u64 = 0;
+            var andn: u64 = 0;
+            inline for (0..4) |i| {
+                andv |= a[i] & b[i];
+                andn |= ~a[i] & b[i];
+            }
+            s.r.eflags &= ~(state.ZF | state.CF | state.OF | state.SF | state.AF | state.PF);
+            if (andv == 0) s.r.eflags |= state.ZF;
+            if (andn == 0) s.r.eflags |= state.CF;
         },
     }
     return .next;
@@ -2612,8 +3346,8 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
         },
         .movntps, .movntpd, .movntdq => try sseStore(s, ins, dst.*),
         .maskmovdqu => {
-            const mask = u8s(s.r.xmm[ins.reg]);
-            const data = u8s(s.r.xmm[ins.rm]);
+            const data = u8s(s.r.xmm[ins.reg]);
+            const mask = u8s(s.r.xmm[ins.rm]);
             var i: usize = 0;
             while (i < 16) : (i += 1) {
                 if (mask[i] & 0x80 != 0) try common.writeMem(s, s.r.rdi +% i, 1, 0, data[i]);
@@ -3563,7 +4297,9 @@ fn palignr(a: Vec, b: Vec, imm: u8) Vec {
     var r: [16]u8 = undefined;
     inline for (0..16) |i| {
         const k = @as(u16, imm) + i;
-        r[i] = if (k < 16) y[k] else x[k - 16];
+        // Concatenate a (high) and b (low); imm >= 16 reaches into `a`,
+        // and anything at or past byte 32 is zero.
+        r[i] = if (k < 16) y[k] else if (k < 32) x[k - 16] else 0;
     }
     return fromU8s(r);
 }
@@ -3624,8 +4360,13 @@ fn packMisc(s: St, ins: *const Insn, a: Vec) Error!Vec {
         const b = try sseSrc(s, ins);
         return packShift(ins.sse, a, @truncate(b[0]));
     }
-    const b = try sseSrc(s, ins);
-    switch (ins.sse) {
+    return packMiscBin(ins.sse, a, try sseSrc(s, ins));
+}
+
+/// The pure binary part of `packMisc`: everything except the variable-count
+/// shifts, which the caller resolves before calling this.
+fn packMiscBin(op: Sse, a: Vec, b: Vec) Vec {
+    switch (op) {
         .pmullw => {
             const x = u16s(a);
             const y = u16s(b);
@@ -3686,14 +4427,14 @@ fn packMisc(s: St, ins: *const Insn, a: Vec) Error!Vec {
             const x = u8s(a);
             const y = u8s(b);
             var r: [16]u8 = undefined;
-            inline for (0..16) |i| r[i] = if (ins.sse == .pminub) @min(x[i], y[i]) else @max(x[i], y[i]);
+            inline for (0..16) |i| r[i] = if (op == .pminub) @min(x[i], y[i]) else @max(x[i], y[i]);
             return fromU8s(r);
         },
         .pminsw, .pmaxsw => {
             const x: [8]i16 = @bitCast(a);
             const y: [8]i16 = @bitCast(b);
             var r: [8]i16 = undefined;
-            inline for (0..8) |i| r[i] = if (ins.sse == .pminsw) @min(x[i], y[i]) else @max(x[i], y[i]);
+            inline for (0..8) |i| r[i] = if (op == .pminsw) @min(x[i], y[i]) else @max(x[i], y[i]);
             return @bitCast(r);
         },
         .packsswb => {
@@ -3734,7 +4475,7 @@ fn packMisc(s: St, ins: *const Insn, a: Vec) Error!Vec {
             const x = u8s(a);
             const y = u8s(b);
             var r: [16]u8 = undefined;
-            const base: usize = if (ins.sse == .punpcklbw) 0 else 8;
+            const base: usize = if (op == .punpcklbw) 0 else 8;
             inline for (0..8) |i| {
                 r[2 * i] = x[base + i];
                 r[2 * i + 1] = y[base + i];
@@ -3745,7 +4486,7 @@ fn packMisc(s: St, ins: *const Insn, a: Vec) Error!Vec {
             const x = u16s(a);
             const y = u16s(b);
             var r: [8]u16 = undefined;
-            const base: usize = if (ins.sse == .punpcklwd) 0 else 4;
+            const base: usize = if (op == .punpcklwd) 0 else 4;
             inline for (0..4) |i| {
                 r[2 * i] = x[base + i];
                 r[2 * i + 1] = y[base + i];
@@ -3755,11 +4496,11 @@ fn packMisc(s: St, ins: *const Insn, a: Vec) Error!Vec {
         .punpckldq, .punpckhdq => {
             const x = u32s(a);
             const y = u32s(b);
-            const base: usize = if (ins.sse == .punpckldq) 0 else 2;
+            const base: usize = if (op == .punpckldq) 0 else 2;
             return fromU32s(.{ x[base], y[base], x[base + 1], y[base + 1] });
         },
         .punpcklqdq, .punpckhqdq => {
-            return if (ins.sse == .punpcklqdq) .{ a[0], b[0] } else .{ a[1], b[1] };
+            return if (op == .punpcklqdq) .{ a[0], b[0] } else .{ a[1], b[1] };
         },
         else => return a,
     }

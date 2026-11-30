@@ -1480,5 +1480,6 @@ await buildAndMeasure("ssebench-x87", "x86-64-ssebench-x87.c", [], { compareOut:
 await buildAndMeasure("ssebench-aes", "x86-64-ssebench-aes.c", ["-maes", "-mpclmul", "-msse4.1"], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-bmi", "x86-64-ssebench-bmi.c", ["-mbmi", "-mbmi2"], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-avx", "x86-64-ssebench-avx.c", [], { compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-avx2", "x86-64-ssebench-avx2.c", [], { compareOut: true, nativeOracle: true });
 
 process.exit(failed === 0 ? 0 : 1);
