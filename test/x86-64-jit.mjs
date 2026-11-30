@@ -1484,5 +1484,6 @@ await buildAndMeasure("ssebench-avx2", "x86-64-ssebench-avx2.c", [], { compareOu
 await buildAndMeasure("ssebench-avx3", "x86-64-ssebench-avx3.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-avx4", "x86-64-ssebench-avx4.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-xsave", "x86-64-ssebench-xsave.c", [], { compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-feat", "x86-64-ssebench-feat.c", [], { compareOut: true, nativeOracle: true });
 
 process.exit(failed === 0 ? 0 : 1);

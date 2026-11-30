@@ -126,6 +126,9 @@ pub const Op = enum(u8) {
     crc32,
     bmi,
     avx,
+    sha,
+    gfni,
+    adx,
 };
 
 /// BMI1/BMI2 sub-ops (VEX-encoded; see vexOp).
@@ -380,6 +383,27 @@ pub const Avx = enum(u8) {
     vphminposuw,
     vldmxcsr,
     vstmxcsr,
+    // F16C.
+    vcvtph2ps,
+    vcvtps2ph,
+};
+
+/// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
+pub const Sha = enum(u8) {
+    sha1rnds4,
+    sha1nexte,
+    sha1msg1,
+    sha1msg2,
+    sha256rnds2,
+    sha256msg1,
+    sha256msg2,
+};
+
+/// GFNI (legacy and VEX forms; `Insn.form` distinguishes them).
+pub const Gfni = enum(u8) {
+    gf2p8mulb,
+    gf2p8affineqb,
+    gf2p8affineinvqb,
 };
 
 pub const Bmi = enum(u8) {
@@ -1384,6 +1408,10 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 avxSet(ins, .vpermilpd);
                 return;
             },
+            0x13 => if (pp == 1 and !w and vvvv == 0) {
+                avxSet(ins, .vcvtph2ps);
+                return;
+            },
             0x16 => if (pp == 1 and l and !w) {
                 avxSet(ins, .vpermps);
                 return;
@@ -1601,6 +1629,12 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 avxSet(ins, .vaesdeclast);
                 return;
             },
+            0xcf => if (pp == 1 and !w) {
+                ins.op = .gfni;
+                ins.aux = @intFromEnum(Gfni.gf2p8mulb);
+                ins.form = 1;
+                return;
+            },
             0x45 => if (pp == 1) {
                 avxSet(ins, .vpsrlv);
                 return;
@@ -1698,6 +1732,11 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 ins.imm = try d.immN(1);
                 return;
             },
+            0x1d => if (pp == 1 and !w and vvvv == 0) {
+                avxSet(ins, .vcvtps2ph);
+                ins.imm = try d.immN(1);
+                return;
+            },
             0x18 => if (pp == 1 and l and !w) {
                 avxSet(ins, .vinsertf128);
                 ins.imm = try d.immN(1);
@@ -1765,6 +1804,20 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
             },
             0x42 => if (pp == 1 and !w and !l) {
                 avxSet(ins, .vmpsadbw);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0xce => if (pp == 1 and w) {
+                ins.op = .gfni;
+                ins.aux = @intFromEnum(Gfni.gf2p8affineqb);
+                ins.form = 1;
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0xcf => if (pp == 1 and w) {
+                ins.op = .gfni;
+                ins.aux = @intFromEnum(Gfni.gf2p8affineinvqb);
+                ins.form = 1;
                 ins.imm = try d.immN(1);
                 return;
             },
@@ -2903,6 +2956,29 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
         try d.modrm();
         return;
     }
+    // SHA1/SHA256 are NP 0F 38 C8..CD.
+    if (op >= 0xc8 and op <= 0xcd and !ins.pfx.opsz16 and ins.pfx.rep == 0) {
+        ins.op = .sha;
+        ins.aux = switch (op) {
+            0xc8 => @intFromEnum(Sha.sha1nexte),
+            0xc9 => @intFromEnum(Sha.sha1msg1),
+            0xca => @intFromEnum(Sha.sha1msg2),
+            0xcb => @intFromEnum(Sha.sha256rnds2),
+            0xcc => @intFromEnum(Sha.sha256msg1),
+            else => @intFromEnum(Sha.sha256msg2),
+        };
+        try d.modrm();
+        return;
+    }
+    // ADCX (66) / ADOX (F3) 0F 38 F6.
+    if (op == 0xf6 and (ins.pfx.opsz16 or ins.pfx.rep == 0xf3)) {
+        if (ins.pfx.opsz16 and ins.pfx.rep != 0) return common.invalid(d.s, d.raw);
+        ins.op = .adx;
+        ins.form = if (ins.pfx.rep == 0xf3) 1 else 0;
+        ins.opsz = if (ins.pfx.w()) 8 else 4;
+        try d.modrm();
+        return;
+    }
     if (!ins.pfx.opsz16) return common.invalid(d.s, d.raw);
     ins.op = .sse;
     ins.opsz = 0;
@@ -2993,6 +3069,12 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
         0x3f => ins.sse = .pmaxud,
         0x40 => ins.sse = .pmulld,
         0x41 => ins.sse = .phminposuw,
+        0xcf => {
+            ins.op = .gfni;
+            ins.aux = @intFromEnum(Gfni.gf2p8mulb);
+            ins.form = 0;
+            return;
+        },
         0xdb => ins.sse = .aesimc,
         0xdc => ins.sse = .aesenc,
         0xdd => ins.sse = .aesenclast,
@@ -3006,6 +3088,14 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
 fn sseOp3a(d: *Dec) common.DecodeError!void {
     const ins = d.ins;
     const op = try d.byte();
+    // SHA1RNDS4 is NP 0F 3A CC.
+    if (op == 0xcc and !ins.pfx.opsz16 and ins.pfx.rep == 0) {
+        ins.op = .sha;
+        ins.aux = @intFromEnum(Sha.sha1rnds4);
+        try d.modrm();
+        ins.imm = try d.immN(1);
+        return;
+    }
     if (!ins.pfx.opsz16) return common.invalid(d.s, d.raw);
     ins.op = .sse;
     ins.opsz = 0;
@@ -3091,6 +3181,18 @@ fn sseOp3a(d: *Dec) common.DecodeError!void {
         },
         0x42 => {
             ins.sse = .mpsadbw;
+            ins.imm = try d.immN(1);
+        },
+        0xce => {
+            ins.op = .gfni;
+            ins.aux = @intFromEnum(Gfni.gf2p8affineqb);
+            ins.form = 0;
+            ins.imm = try d.immN(1);
+        },
+        0xcf => {
+            ins.op = .gfni;
+            ins.aux = @intFromEnum(Gfni.gf2p8affineinvqb);
+            ins.form = 0;
             ins.imm = try d.immN(1);
         },
         0x44 => {

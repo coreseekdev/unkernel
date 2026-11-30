@@ -877,6 +877,30 @@ SHA, GFNI, ADX and AVX-512 (ZMM/opmask state). Documented tier
 deviations (VRCP/RSQRT approximation, softfloat NaN sign, packed
 conversion RC) are unchanged.
 
+### Stage 4v: F16C, SHA, GFNI, ADX and their advertisement (2026-12-01)
+
+Implemented and advertised the remaining tractable feature bits. F16C
+adds VCVTPH2PS/VCVTPS2PH with exact IEEE half conversion, imm8/MXCSR
+rounding, denormal/overflow/NaN handling and sticky IE/DE/OE/UE/PE.
+SHA adds SHA1RNDS4/SHA1NEXTE/SHA1MSG1/SHA1MSG2 and
+SHA256RNDS2/SHA256MSG1/SHA256MSG2 from the Intel pseudocode (including
+the implicit XMM0 operand). GFNI adds GF2P8MULB and
+GF2P8AFFINEQB/AFFINEINVQB in legacy and VEX.128/256 forms on GF(2^8)
+with the 0x11B polynomial and 8x8 affine matrices. ADX adds ADCX/ADOX
+with exact selective CF/OF updates and other-flag preservation.
+
+CPUID now sets leaf 1 ECX bit 29 (F16C), leaf 7 EBX bits 19 (ADX) and
+29 (SHA), and leaf 7 ECX bit 8 (GFNI). XSAVEC/XSAVES and AVX-512 stay
+unadvertised; their encodings remain `#UD`.
+
+`test/x86-64-ssebench-feat.c` is the native-oracle fixture for all four
+families (SHA state/message, GFNI legacy/VEX, ADX reg/mem 32/64 and
+F16C conversions across imm and MXCSR modes, including stored MXCSR
+flags) and passes native == interpreter == JIT. `tests.zig` adds a
+37-encoding no-#UD corpus, ADCX/ADOX flag tests, GF(2^8) multiply and
+PH2PS/PS2PH rounding/overflow/SNaN tests, and the advertised CPUID
+assertions.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -1102,9 +1126,11 @@ rather than deepen chaining or chase per-op bytes.
 - **Stage 4u (done):** closed the remaining AVX instructions and the VEX
   forms of the advertised SSE set, implemented XSAVE/OSXSAVE/XCR0/
   XSAVEOPT and advertised AVX/AVX2/FMA.
-- **Stage 4v:** F16C (VCVTPH2PS/VCVTPS2PH), SHA/GFNI/ADX, or AVX-512
-  (ZMM/opmask state), whichever a workload demands first. Integer per-op
-  performance stays frozen.
+- **Stage 4v (done):** F16C/SHA/GFNI/ADX with exact conversions,
+  GF(2^8), SHA rounds and selective ADX flags, all advertised.
+- **Stage 4w:** AVX-512 scope (ZMM/opmask/EVEX), or the XSAVEC/XSAVES
+  compressed save formats, whichever a workload demands first. Integer
+  per-op performance stays frozen.
 
 ## 7. Consequences and risks
 
