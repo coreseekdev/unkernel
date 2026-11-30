@@ -128,6 +128,12 @@ const BEntry = struct {
     ins: [block_insns]BIns = @splat(.{}),
 };
 var bcache: [block_sets * block_ways]BEntry = @splat(std.mem.zeroes(BEntry));
+/// Decoded fallback instructions (a first instruction that cannot enter a
+/// block, usually because it crosses a page). `code_epoch` covers any code
+/// rewrite or remap, so the decoded form is valid while it is unchanged.
+const micro_n = 512;
+const Micro = struct { pc: u64 = 0, epoch: u64 = 0, ins: decode.Insn = .{} };
+var micro: [micro_n]Micro = @splat(.{});
 var jid_seq: u32 = 0;
 fn nextJid() u32 {
     jid_seq +%= 1;
@@ -503,16 +509,22 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
         // The first instruction could not be cached (long, straddling or a
         // decode fault): run it alone, exactly as the reference loop does.
         var local: decode.Insn = undefined;
-        decode.one(s, &local) catch |err| switch (err) {
-            error.PageFault => {
-                cpu.priv.smc = 0;
-                return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
-            },
-            error.Illegal => {
-                regs.rip = ipc;
-                return event(cpu, .illegal, 0, ipc, h.trap_val);
-            },
-        };
+        const mi = &micro[@intCast(((ipc >> 2) ^ (ipc >> 13)) & (micro_n - 1))];
+        if (mi.pc == ipc and mi.epoch == xstate.code_epoch) {
+            local = mi.ins;
+        } else {
+            decode.one(s, &local) catch |err| switch (err) {
+                error.PageFault => {
+                    cpu.priv.smc = 0;
+                    return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
+                },
+                error.Illegal => {
+                    regs.rip = ipc;
+                    return event(cpu, .illegal, 0, ipc, h.trap_val);
+                },
+            };
+            mi.* = .{ .pc = ipc, .epoch = xstate.code_epoch, .ins = local };
+        }
         if ((ipc & 4095) + local.len > 4096) {
             cpu.probe(ipc +% local.len - 1, .exec) catch {
                 cpu.priv.smc = 0;

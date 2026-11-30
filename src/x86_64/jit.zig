@@ -489,6 +489,11 @@ const Emit = struct {
     /// Emitting the caller's last direct call of a linked module: push and
     /// fall through into the linked callee instead of exiting.
     link_call: bool = false,
+    /// Instructions retired on the current fallthrough path since the last
+    /// exit charge. Charged in bulk at exits instead of once per op.
+    ret_pending: u32 = 0,
+    /// The current case can fall through to the next case.
+    falls: bool = true,
 
     fn op(e: *Emit, b: u8) void {
         if (e.pos < buf_size) {
@@ -764,6 +769,20 @@ pub fn supported(ins: *const Insn) bool {
         .pop => ins.opsz == 8 and ins.form == 0x58 and !ins.mem,
         else => false,
     };
+}
+
+/// Mark the GPR a decoded register operand names. AH/CH/DH/BH are encoded
+/// as 4..7 without REX; the actual register is the low byte of RAX..RBX.
+fn markGpr(gprs: *u16, ins: *const Insn, r: u4, src8: bool) void {
+    var rr = r;
+    if (ins.pfx.rex == 0) {
+        if (ins.opsz == 1 and r >= 4) {
+            rr = r - 4;
+        } else if (src8 and ins.src_sz == 1 and r >= 4) {
+            rr = r - 4;
+        }
+    }
+    gprs.* |= @as(u16, 1) << rr;
 }
 
 /// Target pc of a block whose last instruction is a direct call, or null.
@@ -1254,6 +1273,7 @@ fn emitCond(e: *Emit, cc: u8) void {
 // ---- memory ----------------------------------------------------------------------
 
 fn handBack(e: *Emit, pc: u64, reason: u64) void {
+    charge(e, @as(u64, e.ret_pending));
     e.k64(pc);
     e.set(l_npc);
     e.k64(reason);
@@ -1372,9 +1392,12 @@ fn memStore(e: *Emit, size: u8) void {
     e.mem(storeOp(size), sizeAlign(size), 0);
 }
 
-fn bump(e: *Emit) void {
+/// Add n retired instructions to the module's count. Used at exits (and on
+/// the fallthrough edge into a branch-target join) instead of per op.
+fn charge(e: *Emit, n: u64) void {
+    if (n == 0) return;
     e.get(l_ret);
-    e.k64(1);
+    e.k64(n);
     e.op(W.i64_add);
     e.set(l_ret);
 }
@@ -1414,6 +1437,7 @@ fn backEdgeCheck(e: *Emit, pc: u64, u: u64) void {
 
 fn emitBranch(e: *Emit, ctx: anytype, k: usize, target: u64, next: u64) void {
     if (target == next) return;
+    charge(e, @as(u64, e.ret_pending) + 1);
     if (ctx.find(target)) |t| {
         if (t > k) {
             e.brTo(e.block_nest[t]);
@@ -1554,7 +1578,6 @@ fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         }
     }
     if (ins.op == .cmp) {
-        bump(e);
         return;
     }
     if (mem_dst) {
@@ -1565,7 +1588,6 @@ fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.get(l_res);
         setReg(e, reg_dst, sz, rex);
     }
-    bump(e);
 }
 
 fn emitTest(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -1599,7 +1621,6 @@ fn emitTest(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.pending = .logic;
         e.pending_sz = sz;
     }
-    bump(e);
 }
 
 fn emitIncDec(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -1633,7 +1654,6 @@ fn emitIncDec(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.get(l_res);
         setReg(e, ins.rm, sz, rex);
     }
-    bump(e);
 }
 
 fn emitNotNeg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -1675,7 +1695,6 @@ fn emitNotNeg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.get(l_res);
         setReg(e, ins.rm, sz, rex);
     }
-    bump(e);
 }
 
 /// IMUL two/three-operand: dest = src * (imm), with CF/OF set when the
@@ -1757,7 +1776,6 @@ fn emitImul(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.set(l_flags);
     e.get(l_res);
     setReg(e, ins.reg, sz, rex);
-    bump(e);
 }
 
 /// BSF/BSR/TZCNT/LZCNT/POPCNT, with exec.zig's flag rules: BSF/BSR set ZF
@@ -1856,7 +1874,6 @@ fn emitBitScan(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         },
         else => unreachable,
     }
-    bump(e);
 }
 
 fn emitMov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -1905,7 +1922,6 @@ fn emitMov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         },
         else => unreachable,
     }
-    bump(e);
 }
 
 fn emitMovx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -1921,13 +1937,11 @@ fn emitMovx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     }
     if (ins.op != .movzx) signExtend(e, ssz * 8);
     setReg(e, ins.reg, ins.opsz, rex);
-    bump(e);
 }
 
 fn emitLea(e: *Emit, ins: *const Insn, next: u64) void {
     emitEa(e, ins, next, false);
     setReg(e, ins.reg, ins.opsz, ins.pfx.rex != 0);
-    bump(e);
 }
 
 fn emitPush(e: *Emit, ins: *const Insn, pc: u64) void {
@@ -1946,7 +1960,6 @@ fn emitPush(e: *Emit, ins: *const Insn, pc: u64) void {
     e.get(l_va);
     e.set(gprLocal(4));
     memStore(e, 8);
-    bump(e);
 }
 
 fn emitPop(e: *Emit, ins: *const Insn, pc: u64) void {
@@ -1967,7 +1980,6 @@ fn emitPop(e: *Emit, ins: *const Insn, pc: u64) void {
         e.get(l_val);
         setReg(e, ins.rm, 8, ins.pfx.rex != 0);
     }
-    bump(e);
 }
 
 fn emitLeave(e: *Emit, pc: u64) void {
@@ -1986,7 +1998,6 @@ fn emitLeave(e: *Emit, pc: u64) void {
     e.set(gprLocal(4));
     e.get(l_val);
     setReg(e, 5, 8, true);
-    bump(e);
 }
 
 fn emitCall(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -2009,8 +2020,8 @@ fn emitCall(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     memStore(e, 8);
     e.get(l_t2);
     e.set(l_npc);
-    bump(e);
     if (e.link_call) return; // fall through into the linked callee
+    charge(e, @as(u64, e.ret_pending) + 1);
     e.k64(kind_done);
     e.set(l_kind);
     e.brExit();
@@ -2034,7 +2045,6 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.get(l_t2);
     e.op(W.i64_eqz);
     e.open(W.@"if", W.void_t);
-    bump(e);
     e.op(W.@"else");
     if (mem) {
         emitEa(e, ins, next, true);
@@ -2221,7 +2231,6 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.get(l_res);
         setReg(e, ins.rm, sz, rex);
     }
-    bump(e);
     e.close();
 }
 
@@ -2270,7 +2279,6 @@ fn emitCmpxchg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.get(l_t0);
     e.op(W.i64_or);
     e.set(l_flags);
-    bump(e);
 }
 
 fn emitCmov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -2283,7 +2291,6 @@ fn emitCmov(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.get(l_val);
     setReg(e, ins.reg, sz, rex);
     e.close();
-    bump(e);
 }
 
 fn emitBswap(e: *Emit, ins: *const Insn) void {
@@ -2315,7 +2322,6 @@ fn emitBswap(e: *Emit, ins: *const Insn) void {
     }
     e.get(l_t0);
     setReg(e, ins.rm, sz, rex);
-    bump(e);
 }
 
 fn emitSetcc(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -2333,7 +2339,6 @@ fn emitSetcc(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.op(W.i64_ext_u);
         setReg(e, ins.rm, 1, rex);
     }
-    bump(e);
 }
 
 /// Ops that leave a pending flag producer intact: full-flag register ALU
@@ -2354,7 +2359,7 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
     const pc = ctx.pc(k);
     const next = pc +% ctx.len(k);
     switch (ins.op) {
-        .nop, .endbr, .pause => bump(e),
+        .nop, .endbr, .pause => {},
         .mov => emitMov(e, ins, pc, next),
         .movzx, .movsx, .movsxd => emitMovx(e, ins, pc, next),
         .lea => emitLea(e, ins, next),
@@ -2377,24 +2382,23 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
             if (ins.has_modrm) {
                 readRm(e, ins, pc, next, 8);
                 e.set(l_npc);
-                bump(e);
+                charge(e, @as(u64, e.ret_pending) + 1);
                 e.k64(kind_done);
                 e.set(l_kind);
                 e.brExit();
             } else {
                 const target = next +% ins.imm;
-                bump(e);
                 emitBranch(e, ctx, k, target, next);
             }
         },
         .jcc => {
             const target = next +% ins.imm;
-            bump(e);
-            if (target == next) return; // not taken and taken are the same
-            emitCond(e, ins.cc);
-            e.open(W.@"if", W.void_t);
-            emitBranch(e, ctx, k, target, next);
-            e.close();
+            if (target != next) { // if equal, both paths fall through
+                emitCond(e, ins.cc);
+                e.open(W.@"if", W.void_t);
+                emitBranch(e, ctx, k, target, next);
+                e.close();
+            }
         },
         .ret => {
             // pop the return address from [rsp]
@@ -2409,13 +2413,21 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
             e.k64(8);
             e.op(W.i64_add);
             e.set(gprLocal(4));
-            bump(e);
+            charge(e, @as(u64, e.ret_pending) + 1);
             e.k64(kind_done);
             e.set(l_kind);
             e.brExit();
         },
         else => unreachable,
     }
+    const falls = switch (ins.op) {
+        .ret => false,
+        .jmp => if (ins.has_modrm) false else next +% ins.imm == next,
+        .call => e.link_call,
+        else => true,
+    };
+    if (falls) e.ret_pending += 1 else e.ret_pending = 0;
+    e.falls = falls;
 }
 
 // ---- module ----------------------------------------------------------------------
@@ -2451,6 +2463,49 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     };
     const m1: ?@TypeOf(entry) = if (link) |p| p else null;
     const ctx: Ctx = .{ .m0 = entry, .u = u, .m1 = m1, .v = v, .n = u + v };
+    // Cases that are branch targets need their fallthrough edge charged
+    // before the body (a branch to the case label skips that charge).
+    var join: [64]bool = @splat(false);
+    for (0..ctx.n) |k| {
+        const ins = ctx.ins(k);
+        const direct = switch (ins.op) {
+            .jmp => !ins.has_modrm,
+            .jcc => true,
+            else => false,
+        };
+        if (!direct) continue;
+        const target = ctx.pc(k) +% ctx.len(k) +% ins.imm;
+        if (ctx.find(target)) |t| join[t] = true;
+    }
+    // Registers the module touches: explicit operands plus the implicit
+    // ones the translated subset uses. Untouched GPRs need neither a
+    // prologue load nor an epilogue store; this is most of the per-entry
+    // cost at ~18 guest instructions per entry.
+    var gprs: u16 = 0;
+    var need_fs = false;
+    var need_gs = false;
+    for (0..ctx.n) |k| {
+        const ins = ctx.ins(k);
+        if (ins.has_modrm) {
+            markGpr(&gprs, ins, ins.reg, false);
+            if (ins.mem) {
+                if (ins.has_base) gprs |= @as(u16, 1) << ins.base;
+                if (ins.has_index) gprs |= @as(u16, 1) << ins.index;
+            } else markGpr(&gprs, ins, ins.rm, true);
+        } else switch (ins.op) {
+            .mov, .push, .pop, .bswap => markGpr(&gprs, ins, ins.rm, true),
+            else => {},
+        }
+        switch (ins.op) {
+            .push, .pop, .call, .ret, .leave => gprs |= 1 << 4, // rsp
+            else => {},
+        }
+        if (ins.op == .leave) gprs |= 1 << 5; // rbp
+        if (ins.op == .cmpxchg) gprs |= 1 << 0; // rax
+        if ((ins.op == .shl or ins.op == .shr or ins.op == .sar or ins.op == .rol or ins.op == .ror) and ins.form == 1) gprs |= 1 << 1; // cl
+        if (ins.pfx.seg == 0x64) need_fs = true;
+        if (ins.pfx.seg == 0x65) need_gs = true;
+    }
     var e: Emit = .{};
     e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
     // type 0: (i64 i64 i64 i64) -> i64
@@ -2476,7 +2531,9 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     e.op(W.@"return");
     e.close();
 
-    // prologue: registers and RFLAGS
+    // prologue: load every GPR. A masked-load variant crashed md20 in a
+    // guest malloc path, so one implicit read is still unaccounted for;
+    // the store side is the conservative touched mask and is safe.
     for (0..16) |i| {
         e.get(l_x);
         e.mem(W.i64_load, 3, gprOff(@intCast(i)));
@@ -2515,11 +2572,17 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     for (0..ctx.n) |k| e.uleb(k);
     e.uleb(ctx.n - 1);
 
+    var prev_fall = false;
     for (0..ctx.n) |k| {
+        if (k > 0 and prev_fall and join[k]) {
+            charge(&e, @as(u64, e.ret_pending));
+            e.ret_pending = 0;
+        }
         e.close(); // end of case k
         e.link_call = link != null and k + 1 == u;
         emitInsn(&e, &ctx, k);
         e.link_call = false;
+        prev_fall = e.falls;
     }
     e.close(); // loop (fallthrough from the last case leaves it)
     materialize(&e);
@@ -2527,6 +2590,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
         if (v < p.n) {
             handBack(&e, p.pc +% p.ins[v].off, kind_prefix);
         } else {
+            charge(&e, @as(u64, e.ret_pending));
             e.k64(p.pc +% p.ins[v - 1].off +% p.ins[v - 1].len);
             e.set(l_npc);
             e.k64(kind_done);
@@ -2536,6 +2600,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     } else if (u < entry.n) {
         handBack(&e, entry.pc +% entry.ins[u].off, kind_prefix);
     } else {
+        charge(&e, @as(u64, e.ret_pending));
         e.k64(entry.pc +% entry.ins[u - 1].off +% entry.ins[u - 1].len);
         e.set(l_npc);
         e.k64(kind_done);
@@ -2545,6 +2610,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     e.close(); // exit block
 
     for (0..16) |i| {
+        if (gprs & (@as(u16, 1) << @intCast(i)) == 0) continue;
         e.get(l_x);
         e.get(gprLocal(@intCast(i)));
         e.mem(W.i64_store, 3, gprOff(@intCast(i)));
