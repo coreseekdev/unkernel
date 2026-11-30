@@ -1494,6 +1494,7 @@ await buildAndMeasure("ssebench-gather", "x86-64-ssebench-gather.c", [], { compa
 await buildAndMeasure("ssebench-scalar-cvt", "x86-64-ssebench-scalar-cvt.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-xsave512", "x86-64-ssebench-xsave512.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-cd", "x86-64-ssebench-cd.c", [], { compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-dq", "x86-64-ssebench-dq.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-feat", "x86-64-ssebench-feat.c", [], { compareOut: true, nativeOracle: true });
 
 process.exit(failed === 0 ? 0 : 1);

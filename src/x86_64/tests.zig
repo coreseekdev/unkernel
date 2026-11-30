@@ -1545,9 +1545,10 @@ test "x86_64: cpuid leaf 7 advertises BMI/AVX2/ADX/SHA/GFNI" {
     try t.expect(ebx & (1 << 29) != 0); // SHA
     try t.expect(ecx & (1 << 8) != 0); // GFNI
     try t.expect(ebx & (@as(u64, 1) << 16) != 0); // AVX512F advertised
+    try t.expect(ebx & (@as(u64, 1) << 17) != 0); // AVX512DQ
     try t.expect(ebx & (@as(u64, 1) << 28) != 0); // AVX512CD
     try t.expect(ebx & (@as(u64, 1) << 31) != 0); // AVX512VL
-    const avx512_clear = [_]u6{ 17, 21, 26, 27, 30 };
+    const avx512_clear = [_]u6{ 21, 26, 27, 30 };
     for (avx512_clear) |bit| {
         try t.expect(ebx & (@as(u64, 1) << bit) == 0);
     }
