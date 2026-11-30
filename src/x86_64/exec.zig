@@ -1488,6 +1488,32 @@ fn mxcsrRm(r: *const Regs) u32 {
     };
 }
 
+/// Input-denormal predicates for the x86-only DE sticky bit. The shared
+/// `fpu` has no DE flag (A64 has a different model), so SSE instructions
+/// detect denormal source operands here and OR MXCSR.DE. DAZ/FTZ are not
+/// modeled by the tier; this assumes DAZ=0, FTZ=0 (the reset state).
+fn denormF32(bits: u32) bool {
+    const b = bits & 0x7fff_ffff;
+    return b -% 1 < 0x007f_ffff;
+}
+
+fn denormF64(bits: u64) bool {
+    const b = bits & 0x7fff_ffff_ffff_ffff;
+    return b -% 1 < 0x000f_ffff_ffff_ffff;
+}
+
+fn nanF32(bits: u32) bool {
+    return (bits & 0x7fff_ffff) > 0x7f80_0000;
+}
+
+fn nanF64(bits: u64) bool {
+    return (bits & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000;
+}
+
+fn setDe(r: *Regs, on: bool) void {
+    if (on) r.mxcsr |= 0x02;
+}
+
 /// Fold the softfloat exception flags into MXCSR's sticky bits
 /// (IE DE ZE OE UE PE = bits 0..5).
 fn mxcsrFlags(r: *Regs, fl: u32) void {
@@ -1721,6 +1747,14 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
         .addss, .subss, .mulss, .divss, .minss, .maxss, .sqrtss, .cmpss => {
             const a = f32s(dst.*);
             const b = f32s(try sseSrc(s, ins));
+            {
+                const ab: u32 = @bitCast(a[0]);
+                const bb: u32 = @bitCast(b[0]);
+                const den = if (ins.sse == .sqrtss) denormF32(bb) else denormF32(ab) or denormF32(bb);
+                setDe(s.r, den and
+                    !(if (ins.sse == .sqrtss) nanF32(bb) else nanF32(ab) or nanF32(bb)) and
+                    !(ins.sse == .divss and (bb & 0x7fff_ffff) == 0));
+            }
             if (ins.sse == .cmpss) {
                 const cur = u32s(dst.*);
                 var r = cur;
@@ -1740,17 +1774,29 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
                 .maxss => maxx(a[0], b[0]),
                 else => @bitCast(fpu.F32.sqrt(@bitCast(b[0]), rm, &fl)),
             };
+            if ((ins.sse == .minss or ins.sse == .maxss) and
+                (std.math.isNan(a[0]) or std.math.isNan(b[0]))) s.r.mxcsr |= 0x01;
             mxcsrFlags(s.r, fl);
             dst.* = fromF32s(r);
         },
         .addsd, .subsd, .mulsd, .divsd, .minsd, .maxsd, .sqrtsd, .cmpsd => {
             var a = f64s(dst.*);
             const b = f64s(try sseSrc(s, ins));
+            {
+                const ab: u64 = @bitCast(a[0]);
+                const bb: u64 = @bitCast(b[0]);
+                const den = if (ins.sse == .sqrtsd) denormF64(bb) else denormF64(ab) or denormF64(bb);
+                setDe(s.r, den and
+                    !(if (ins.sse == .sqrtsd) nanF64(bb) else nanF64(ab) or nanF64(bb)) and
+                    !(ins.sse == .divsd and (bb << 1) == 0));
+            }
             if (ins.sse == .cmpsd) {
                 const cur = dst.*;
                 dst.* = .{ if (cmpF64(imm, a[0], b[0]) != 0) 0xffff_ffff_ffff_ffff else 0, cur[1] };
                 return .next;
             }
+            const a_nan = std.math.isNan(a[0]);
+            const b_nan = std.math.isNan(b[0]);
             var fl: u32 = 0;
             const rm = mxcsrRm(s.r);
             a[0] = switch (ins.sse) {
@@ -1762,6 +1808,8 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
                 .maxsd => maxxD(a[0], b[0]),
                 else => @bitCast(fpu.F64.sqrt(@bitCast(b[0]), rm, &fl)),
             };
+            if ((ins.sse == .minsd or ins.sse == .maxsd) and
+                (a_nan or b_nan)) s.r.mxcsr |= 0x01;
             mxcsrFlags(s.r, fl);
             dst.* = fromF64s(a);
         },
@@ -1789,11 +1837,19 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
             var a: f64 = undefined;
             var b: f64 = undefined;
             if (is_d) {
-                a = f64s(dst.*)[0];
-                b = f64s(try sseSrc(s, ins))[0];
+                const av = f64s(dst.*)[0];
+                const bv = f64s(try sseSrc(s, ins))[0];
+                setDe(s.r, (denormF64(@bitCast(av)) or denormF64(@bitCast(bv))) and
+                    !nanF64(@bitCast(av)) and !nanF64(@bitCast(bv)));
+                a = av;
+                b = bv;
             } else {
-                a = f32s(dst.*)[0];
-                b = f32s(try sseSrc(s, ins))[0];
+                const av = f32s(dst.*)[0];
+                const bv = f32s(try sseSrc(s, ins))[0];
+                setDe(s.r, (denormF32(@bitCast(av)) or denormF32(@bitCast(bv))) and
+                    !nanF32(@bitCast(av)) and !nanF32(@bitCast(bv)));
+                a = av;
+                b = bv;
             }
             s.r.eflags &= ~(state.ZF | state.PF | state.CF | state.OF | state.AF | state.SF);
             if (std.math.isNan(a) or std.math.isNan(b)) {
@@ -1846,6 +1902,7 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
         },
         .cvtss2sd => {
             const f = f32s(try sseSrc(s, ins))[0];
+            setDe(s.r, denormF32(@bitCast(f)));
             var fl: u32 = 0;
             const d = fpu.F64.fromOther(u32, @as(u32, @bitCast(f)), mxcsrRm(s.r), &fl);
             mxcsrFlags(s.r, fl);
@@ -1855,6 +1912,7 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
         },
         .cvtsd2ss => {
             const f = f64s(try sseSrc(s, ins))[0];
+            setDe(s.r, denormF64(@bitCast(f)));
             var fl: u32 = 0;
             const sb = fpu.F32.fromOther(u64, @as(u64, @bitCast(f)), mxcsrRm(s.r), &fl);
             mxcsrFlags(s.r, fl);

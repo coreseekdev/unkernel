@@ -450,19 +450,68 @@ returned -2). The scalar battery still compares interp == JIT across all
 modes. Remaining decoded-tier gaps: DE sticky bit, NaN payloads, packed
 float flags/rounding.
 
+### Stage 4i: input-denormal (DE) sticky bit (2026-11-30)
+
+**Design.** `src/cpu/fpu.zig` is shared with A64 and has no DE flag (A64
+has a different exception model). The smaller exact design is an
+**x86-only wrapper**: `denormF32`/`denormF64` and `nanF32`/`nanF64`
+predicates in `exec.zig`, with `setDe` OR-ing MXCSR bit 1; the narrow
+helper mirrors the same predicates. `fpu.zig` and the A64 paths are
+untouched.
+
+**Rules measured on the host (DAZ=0, FTZ=0).** DE is set when a source
+operand in the *source* format is denormal for ADDSS/SUBSS/MULSS/DIVSS/
+SQRTSS/MINSS/MAXSS, the SD forms, CVTSS2SD, CVTSD2SS, COMISS/UCOMISS and
+CMPSS. It is **suppressed** when any source is NaN (qNaN or sNaN) and,
+for DIV only, when the divisor is +-0 (that case reports ZE, not DE). It
+is not set by CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI, by CVTSI2SS (no
+denormal source), or by bitwise/MOV instructions. DE coexists with
+PE/UE/OE and is sticky until MXCSR is reloaded/cleared.
+
+**Not modeled.** DAZ=1 and FTZ=1 are pre-existing gaps: the tier neither
+flushes denormal inputs/results nor suppresses DE under DAZ. The fixture
+and native oracle use DAZ=FTZ=0; a DAZ=1 native probe diverges and is
+documented rather than half-implemented.
+
+**Tests.** `test/x86-64-ssebench-denorm.c` covers all four RC modes,
+min/max denormals, f32 and f64, zero/+-inf/qNaN/sNaN, DE sticky and
+clearing, UE/PE/OE interaction, CVT, COMISS/UCOMISS/CMPSS, and
+divide-by-zero. NaN result payloads are canonicalized (the documented
+gap) before folding, so the **native binary, interpreter and JIT** must
+agree exactly; `measureElf` now has a `nativeOracle` mode that runs the
+ELF on the host and compares status+stdout. It matches.
+
+**Small NaN flag fix in the same round.** Scalar MINSS/MAXSS and
+MINSD/MAXSD set IE for any NaN operand (the result remains the second
+operand, whose payload/sign the tier already preserves); native now
+matches. This is separate from payload propagation.
+
+**Cost.** On the scalar microbenchmark (Callgrind 5M/10M), DE
+instrumentation raises host Ir/guest from 65.13 (pre-DE) to 71.54,
+**B/A 1.099 (9.85%)**. Range predicates plus denorm-first
+short-circuiting reduced this from an initial 18.5%; the checks are
+paid per scalar op even when no operand is denormal. This is the
+scalar worst case (7z's scalar SSE share is tiny and was not separately
+re-measured). Correctness is not a benchmark decision; an
+fpu-integrated DE would remove duplicate exponent work but would touch
+the shared A64 path.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
-  `roundRm` from MXCSR.RC in `exec.zig` and the narrow helper; CVTT stays
-  RTZ; native cross-check matches all modes.
-- **DE (denormal-operand) sticky bit:** `fpu.F32/F64` tracks
-  NV/DZ/OF/UF/NX but has no DE flag. Adding it means detecting denormal
-  inputs in every arithmetic op and the x87 paths, and deciding what the
-  shared A64 users should see. Medium risk; separate increment.
+- **DE (input-denormal) sticky bit:** *done (Stage 4i)* with the x86-only
+  wrapper; fpu/A64 unchanged. DAZ/FTZ remain unmodeled.
 - **NaN payloads:** the tier canonicalizes NaNs to 0x7fc00000; hardware
-  quiets and propagates source payloads with operand-order rules. This
-  is a deliberate fpu default; changing it touches every FP operation
-  and needs exhaustive per-op tests. Large; defer.
+  propagates the qNaN operand's payload (both orders) and quiets sNaN
+  payloads. Measured: only the payload bits differ for ADD/SUB/MUL/DIV/
+  SQRT; flags match. MIN/MAX results already use the second operand.
+  Fixing this touches every `fpu` arithmetic/conversion path (and every
+  packed op to be consistent), so it is a deliberate large change; the
+  denorm fixture canonicalizes payloads to keep the native oracle
+  meaningful.
+- **COMISS/UCOMISS and CMPSS NaN flags:** COMISS (signaling) and CMPSS
+  predicate variants can set MXCSR.IE for qNaN/sNaN; the tier only sets
+  EFLAGS. Small but predicate-dependent; separate increment.
 - **Packed-float flags/rounding:** the tier uses plain wasm f32x4 (RNE,
   no MXCSR flags) for ADDPS/...; hardware uses MXCSR.RC and sets sticky
   flags. Exactness needs per-lane softfloat or a vector softfloat path,
@@ -641,8 +690,11 @@ rather than deepen chaining or chase per-op bytes.
   Deterministic `sseuntakenxmm` regression; exact.
 - **Stage 4h (done):** CVTSS2SI/CVTSD2SI MXCSR.RC rounding, mirrored in
   the narrow helper; native-checked, `cvtss2si-rdn` regression.
-- **Stage 4i:** DE sticky bit, NaN payloads and hardware-exact packed
-  flags/rounding as decoded-tier projects; more packed ops only with a
+- **Stage 4i (done):** x86-only DE sticky bit + scalar MIN/MAX NaN IE;
+  native-oracle denormal fixture; A64/fpu untouched.
+- **Stage 4j:** NaN payload propagation (large, fpu-wide), COMISS/CMPSS
+  NaN flags (small/predicate), DAZ/FTZ modeling, and hardware-exact
+  packed flags as decoded-tier projects; more packed ops only with a
   workload. Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks

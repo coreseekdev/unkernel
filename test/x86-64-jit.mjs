@@ -1377,6 +1377,11 @@ await measure("cvtss2si-rdn", cvtRdnCode(), 0xfd, null, { printStats: true });
 async function measureElf(name, elfPath, opts = {}) {
   const interp = await runWasm(elfPath, { jit: false, flags: 1 });
   const jitted = await runWasm(elfPath, { jit: true, flags: 1, eager: true, scalar: opts.scalar });
+  let native = null;
+  if (opts.nativeOracle && process.arch === "x64") {
+    const n = spawnSync(elfPath, [], { encoding: "utf8", timeout: 120000 });
+    native = { status: n.status, out: n.stdout ?? "", err: n.stderr ?? "" };
+  }
   const stat = (s, key) => {
     const m = s.match(new RegExp(`${key}=([0-9]+)`));
     return m ? Number(m[1]) : 0;
@@ -1388,8 +1393,13 @@ async function measureElf(name, elfPath, opts = {}) {
     : "?";
   console.log(`${name}: interpreter status=${interp.status} insns=${ii.toLocaleString()} (${(ii / interp.ms / 1000).toFixed(1)} MIPS)`);
   console.log(`  jit: status=${jitted.status} insns=${ji.toLocaleString()} (${(ji / jitted.ms / 1000).toFixed(1)} MIPS), ${share}% compiled`);
+  if (opts.nativeOracle) {
+    if (native) console.log(`  native: status=${native.status} (oracle)`);
+    else console.log(`  native: skipped (host is ${process.arch})`);
+  }
   const ok = jitted.status === interp.status && ji === ii && jitted.jit.errors.length === 0 && jitted.jit.compiles > 0 &&
-    (!opts.compareOut || jitted.out === interp.out);
+    (!opts.compareOut || jitted.out === interp.out) &&
+    (!opts.nativeOracle || !native || (native.status === interp.status && native.out === interp.out));
   if (ok) console.log(`x86_64-jit ${name}: ok`);
   else {
     console.error(`x86_64-jit ${name}: FAILED (interp status=${interp.status}, jit status=${jitted.status}, interp insns=${ii}, jit insns=${ji}, errors=${jitted.jit.errors.join("; ")})`);
@@ -1412,5 +1422,6 @@ async function buildAndMeasure(name, file, extra, opts = {}) {
 await buildAndMeasure("ssebench", "x86-64-ssebench.c", ["-msse4.1"]);
 await buildAndMeasure("ssebench-f32", "x86-64-ssebench-f32.c", ["-msse2"]);
 await buildAndMeasure("ssebench-scalar", "x86-64-ssebench-scalar.c", ["-msse2", "-fno-math-errno"], { scalar: true, compareOut: true });
+await buildAndMeasure("ssebench-denorm", "x86-64-ssebench-denorm.c", ["-msse2", "-fno-math-errno"], { scalar: true, compareOut: true, nativeOracle: true });
 
 process.exit(failed === 0 ? 0 : 1);
