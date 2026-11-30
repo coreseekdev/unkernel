@@ -841,6 +841,42 @@ VHADD/HSUB, VMOVSLDUP/SHDUP/DDUP, VMOVMSK, VCOMISS/SD, VTESTPS/PD,
 VPHMINPOSUW, VLDMXCSR/VSTMXCSR (all `#UD`), plus OSXSAVE/XSAVE and the
 YMM save area.
 
+### Stage 4u: remaining AVX, XSAVE/OSXSAVE and advertisement (2026-12-01)
+
+Closed the AVX set and advertised AVX/AVX2/FMA. Added the remaining AVX
+instructions and the VEX forms of every advertised SSE/SSE2/SSE3/SSSE3/
+SSE4.1/SSE4.2/AES/PCLMUL instruction: VLDDQU, VMOVD/VMOVQ,
+VPINSRB/W/D/Q, VPEXTRB/W/D/Q, VMPSADBW,
+VPCMPISTRI/ESTRI/ISTRM/ESTRM,
+VAESIMC/ENC/ENCLAST/DEC/DECLAST/KEYGENASSIST, VPCLMULQDQ,
+VADDSUBPS/PD, VHADDPS/PD, VHSUBPS/PD, VMOVSLDUP/SHDUP/DDUP,
+VMOVMSKPS/PD, VCOMISS/UCOMISS/COMISD/UCOMISD, VTESTPS/PD,
+VPHMINPOSUW, VLDMXCSR/VSTMXCSR.
+
+Implemented XSAVE/XRSTOR/XSAVEOPT and FXSAVE/FXRSTOR for user mode,
+including the 64-byte XSAVE header, XSTATE_BV/XCOMP_BV validation, the
+832-byte area for XCR0=7, the 16 YMM_Hi128 components at offset 576
+taken from the ABI-6 `ymm_hi` field, selective restore, 64-byte
+alignment faults and a whole-area pre-probe for precise faults. XCR0
+starts at 7; XGETBV/XSETBV are implemented (XSETBV accepted under the
+emulator's simplified privilege model). CPUID leaf 1 ECX now sets
+FMA (12), XSAVE (26), OSXSAVE (27) and AVX (28); leaf 7 EBX sets AVX2
+(5); leaf 0xD reports XCR0=7, area 832 and the YMM component (256 at
+576), with XSAVEOPT but not XSAVEC/XSAVES.
+
+`test/x86-64-ssebench-avx4.c` and `test/x86-64-ssebench-xsave.c` are
+native-oracle fixtures (normalizing the x87 FIP/FDP/FOP fields, which
+name the saving instruction) and pass native == interpreter == JIT.
+`tests.zig` adds a 54-encoding no-#UD corpus, XGETBV/XSETBV/XCR0,
+XSAVE/XRSTOR component selection, header validation, alignment and
+page-straddle faults, FXSAVE-not-YMM, CPUID leaf 0xD and VTEST/VCOMISS/
+MOVMSK/PHMINPOSUW tests.
+
+Remaining outside the advertised bits: F16C (VCVTPH2PS/VCVTPS2PH),
+SHA, GFNI, ADX and AVX-512 (ZMM/opmask state). Documented tier
+deviations (VRCP/RSQRT approximation, softfloat NaN sign, packed
+conversion RC) are unchanged.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -1063,10 +1099,12 @@ rather than deepen chaining or chase per-op bytes.
   fixture.
 - **Stage 4s (done):** the 128/256-bit AVX/AVX2 integer set (Stage
   AVX-2) with native-oracle coverage and precise-fault/edge tests.
-- **Stage 4u:** close the remaining AVX instruction gaps (VADDSUB,
-  VHADD/HSUB, VMOVSHDUP etc., VMOVMSK, VCOMISS, VTESTPS/PD,
-  VPHMINPOSUW, VLDMXCSR/VSTMXCSR), then advertise AVX/AVX2/FMA with
-  OSXSAVE/XSAVE (Stage AVX-4). Integer per-op performance stays frozen.
+- **Stage 4u (done):** closed the remaining AVX instructions and the VEX
+  forms of the advertised SSE set, implemented XSAVE/OSXSAVE/XCR0/
+  XSAVEOPT and advertised AVX/AVX2/FMA.
+- **Stage 4v:** F16C (VCVTPH2PS/VCVTPS2PH), SHA/GFNI/ADX, or AVX-512
+  (ZMM/opmask state), whichever a workload demands first. Integer per-op
+  performance stays frozen.
 
 ## 7. Consequences and risks
 
