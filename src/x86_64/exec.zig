@@ -1362,7 +1362,7 @@ fn cpuid(s: St) Error!Exit {
             c = 0;
             d = 0;
             if (sub == 0) {
-                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 19) | (1 << 29);
+                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 19) | (1 << 28) | (1 << 29) | (1 << 31);
                 c = (1 << 8);
             }
         },
@@ -4649,6 +4649,52 @@ fn evex2GatherScatter(s: St, ins: *const Insn, scatter: bool) Error!Exit {
     return .next;
 }
 
+fn evex2Conflict(s: St, ins: *const Insn) Error!Exit {
+    const elem: u8 = if (ins.form != 0) 8 else 4;
+    const n = evexLanes(ins, elem);
+    const src = try evexReadOperand(s, ins, elem, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const old = zmmGet(s.r, dst);
+    var out = old;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+            if (ins.evex_zero) lanePut(&out, i, elem, 0);
+            continue;
+        }
+        const v = laneGet(src, i, elem);
+        var maskv: u64 = 0;
+        var j: u32 = 0;
+        while (j < i) : (j += 1) {
+            if (laneGet(src, j, elem) == v) maskv |= @as(u64, 1) << @intCast(j);
+        }
+        lanePut(&out, i, elem, maskv);
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
+fn evex2Lzcnt(s: St, ins: *const Insn) Error!Exit {
+    const elem: u8 = if (ins.form != 0) 8 else 4;
+    const n = evexLanes(ins, elem);
+    const src = try evexReadOperand(s, ins, elem, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const old = zmmGet(s.r, dst);
+    var out = old;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+            if (ins.evex_zero) lanePut(&out, i, elem, 0);
+            continue;
+        }
+        const v = laneGet(src, i, elem);
+        const c: u64 = if (elem == 8) @clz(v) else @clz(@as(u32, @truncate(v)));
+        lanePut(&out, i, elem, c);
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
 fn evex2Op(s: St, ins: *const Insn) Error!Exit {
     const sub: decode.Evex2 = @enumFromInt(ins.aux);
     return switch (sub) {
@@ -4674,6 +4720,8 @@ fn evex2Op(s: St, ins: *const Insn) Error!Exit {
         .pshufd => evex2PshufD(s, ins),
         .gather => evex2GatherScatter(s, ins, false),
         .scatter => evex2GatherScatter(s, ins, true),
+        .conflict => evex2Conflict(s, ins),
+        .lzcnt => evex2Lzcnt(s, ins),
     };
 }
 

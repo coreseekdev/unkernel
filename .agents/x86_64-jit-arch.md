@@ -975,6 +975,13 @@ AVX-512 leaf-7 bits remain clear. The JIT still interprets all EVEX
 instructions. `test/x86-64-ssebench-gather.c`, `-scalar-cvt.c` and
 `-xsave512.c` pass native == interpreter == JIT.
 
+### Stage 4ab: AVX-512 CD and VL advertisement (2026-12-01)
+
+No performance claims. Added VPCONFLICTD/Q and VPLZCNTD/Q and
+advertised AVX512CD and AVX512VL. BW/DQ/IFMA/VBMI remain clear. EVEX
+continues to be interpreted; `test/x86-64-ssebench-cd.c` passes native
+== interpreter == JIT.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
