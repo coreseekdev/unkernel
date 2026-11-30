@@ -344,6 +344,60 @@ float remains inline f32x4 (stage 4d) and scalar float remains
 interpreted by default. The decoded tier's packed-float
 hardware-exactness caveat is unchanged.
 
+### Stage 4f: narrow exact scalar-float helper (2026-11-30)
+
+**ABI.** The harness also exports `kw_x86_f32op(x, op, a, b) -> i64`,
+called through the same `env.table` (call_indirect type 0). `x` is
+`&Regs`; `op` selects ADD/SUB/MUL/DIV/SQRT/MIN/MAX, CVTSI2SS,
+CVTTSS2SI/CVTSS2SI (32/64), CVTSS2SD, CVTSD2SS; `a`/`b` are operand bit
+patterns (lane 0 for f32, the full i64 for integer/`f64` operands); the
+low bits carry the result. The helper calls `src/cpu/fpu.zig` directly,
+reads MXCSR.RC from `Regs`, and ORs the sticky IE/ZE/OE/UE/PE flags back
+into `Regs.mxcsr`. It does not decode, does not call `exec.one`, and
+does not spill GPR/XMM state: compiled code extracts/inserts only lane 0
+and passes the operands. CVT-to-int replicates the tier's roundEven and
+flag ordering; MINSS/MAXSS use the tier's NaN/equal-zero source rule.
+ADDSS/SUBSS/MULSS/DIVSS/SQRTSS/MINSS/MAXSS and
+CVTSI2SS/CVTTSS2SI/CVTSS2SI/CVTSS2SD/CVTSD2SS route through it;
+ANDPS/ANDNPS/ORPS/XORPS stay inline.
+
+**Exactness.** The scalar fixture covers 18 special values (both zeros,
++-1, +-inf, qNaN/sNaN, two denormals, min normal, max finite, +-2,
++-0.5, 3), every binary pair for ADD/SUB/MUL/DIV/MIN/MAX under all four
+RC modes, SQRTSS, sticky-flag accumulation (OE/IE/ZE/UE/PE), upper-lane
+preservation (ADDSS/MULSS/SQRTSS/MINSS/CVTSI2SS, CVTSS2SD, CVTSD2SS),
+and CVT edges (INT_MIN/MAX, 2^24+1, NaN/inf/out-of-range to int,
+f64->f32 under every RC). Stdout and exit status are identical to the
+interpreter. A hand-written `ssescalarstraddle` test puts
+`addss xmm,[page_end-1]` across a 4 KiB page boundary: the JIT hands
+back before the load and the interpreter completes it (or raises the
+exact fault when the next page is unmapped); status/retired counts match.
+
+**Measured decision.** 615,183,857-instruction scalar workload
+(ROUNDS=60000): interpreter 16.05s (38.3 MIPS); narrow-helper JIT 3.37s
+(182.6 MIPS), 99.99% compiled. Pinned paired scalar-interpreted
+baseline -> narrow helper: median **0.190** (0.186-0.205, spread 9.8%),
+outside noise: **5.3x faster**. `scalar_float_jit` is therefore **on by
+default**; `x86_jit_scalar(0)` disables it and `x86_jit_scalar(1)` is
+still the explicit test enabler.
+
+**Tier semantics (unchanged, documented).** The helper inherits the
+reference `fpu.F32/F64`: canonical NaN results (0x7fc00000), no DE
+(denormal-operand) sticky bit, and CVTSS2SI's non-truncating form rounds
+even rather than following MXCSR.RC. These are pre-existing decoded-tier
+semantics, so the JIT is exact to the tier but not bit-for-bit to
+hardware on those cases. Hardware DE/NaN-payload and CVTSS2SI rounding
+remain decoded-tier projects, like packed flags.
+
+**Finding (pre-existing, not the helper).** The battery exposed an
+integer JIT divergence when the compiler strength-reduced `setrc(rc)` so
+the MXCSR RC field *is* the loop counter (`add ecx,0x2000;
+cmp ecx,0x8000; jne`). It reproduces at HEAD b89f178 with scalar JIT
+off and disappears when `setrc`/`flags` are `noinline`; the fixture
+marks them noinline and records the shape. The integer path is frozen
+and untouched this round; fixing/characterizing this is the next
+correctness item.
+
 ## 3. Decisions
 
 ### D1 - Execution model: single-block modules + one direct edge
@@ -506,14 +560,16 @@ rather than deepen chaining or chase per-op bytes.
   demanded SSE2/SSSE3 subset, and the real workload; paired 0.259.
 - **Stage 4d (done):** packed float inline (`ADDPS/SUBPS/MULPS/DIVPS/
   MINPS/MAXPS/SQRTPS/SHUFPS`); exact to the tier, paired 0.396.
-- **Stage 4e (ABI done, default off):** host-table one-op exact helper,
-  scalar SSE arithmetic/CVT. Exact but 11% slower paired, so
-  `scalar_float_jit` stays false; `x86_jit_scalar(1)` is the test
-  enabler.
-- **Stage 4f:** narrow softfloat helpers (result + MXCSR flags in one
-  call) or wasm softfloat for scalar float speed; hardware-exact packed
-  flags/rounding as a decoded-tier change; more packed ops only with a
-  workload. Integer per-op tuning stays frozen.
+- **Stage 4e (done, superseded):** host-table one-op exact helper,
+  scalar SSE arithmetic/CVT. Exact but 11% slower paired, so it stayed
+  off by default.
+- **Stage 4f (done):** narrow `kw_x86_f32op` softfloat helper (result +
+  MXCSR flags in one call, no decode/spill); scalar float is **on by
+  default**, paired 0.190 (5.3x), exact to the tier.
+- **Stage 4g:** characterize/fix the pre-existing integer loop/MXCSR RC
+  divergence; hardware DE/NaN-payload and CVTSS2SI rounding as
+  decoded-tier projects; hardware-exact packed flags/rounding; more
+  packed ops only with a workload. Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 

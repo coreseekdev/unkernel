@@ -15,6 +15,7 @@ const elfPath = process.argv[3];
 const rest = process.argv.slice(4);
 const nojit = rest.includes("--nojit");
 const eager = rest.includes("--eager");
+const scalar = rest.includes("--scalar");
 const progress = rest.includes("--progress");
 const capArg = rest.find((a) => a.startsWith("--cap="));
 const cap = capArg ? BigInt(capArg.slice(6)) : 0n;
@@ -22,9 +23,9 @@ const thrArg = rest.find((a) => a.startsWith("--thr="));
 const thr = thrArg ? Number(thrArg.slice(6)) : 0;
 const physArg = rest.find((a) => a.startsWith("--phys="));
 const phys = physArg ? BigInt(physArg.slice(7)) : 0n; // GiB
-const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--progress" && !a.startsWith("--cap=") && !a.startsWith("--phys=") && !a.startsWith("--thr="));
+const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--scalar" && a !== "--progress" && !a.startsWith("--cap=") && !a.startsWith("--phys=") && !a.startsWith("--thr="));
 if (!elfPath) {
-  console.error("usage: node test/x86-64-7z-jit.mjs <prefix> <elf> [--nojit] [--eager] -- [args...]");
+  console.error("usage: node test/x86-64-7z-jit.mjs <prefix> <elf> [--nojit] [--eager] [--scalar] -- [args...]");
   process.exit(2);
 }
 const wasmPath = join(prefix, "x86_64", "kwemu-harness-jit.wasm");
@@ -68,6 +69,7 @@ new Uint8Array(mem.buffer, p + image.length, argv.length).set(argv, 0);
 if (cap !== 0n && ex.kwh_cap) ex.kwh_cap(cap);
 if (phys !== 0n && ex.kwh_phys) ex.kwh_phys(phys << 30n);
 if (thr !== 0 && ex.x86_jit_threshold) ex.x86_jit_threshold(thr);
+if (scalar && ex.x86_jit_scalar) ex.x86_jit_scalar(1);
 const t0 = performance.now();
 const status = ex.kwh_run(BigInt(image.length), BigInt(argv.length), progress ? 3 : 1);
 const ms = performance.now() - t0;

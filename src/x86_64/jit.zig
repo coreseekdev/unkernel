@@ -42,6 +42,7 @@ const jc = @import("../emu/jitcore.zig");
 const decode = @import("decode.zig");
 const exec = @import("exec.zig");
 const common = @import("common.zig");
+const fpu = @import("../cpu/fpu.zig");
 const state = @import("state.zig");
 const Cpu = kwemu.Cpu;
 const Regs = state.Regs;
@@ -66,6 +67,110 @@ pub export fn kw_x86_jit_sse(x: u64, cpu: u64, pc: u64, aux: u64) callconv(.c) u
     regs.rip = pc +% @as(u64, ins.len);
     const ex = exec.one(st, &ins) catch return 1;
     return if (ex == .trap) 1 else 0;
+}
+
+/// Narrow scalar-float op selectors for `kw_x86_f32op`.
+const NF = struct {
+    const add = 0;
+    const sub = 1;
+    const mul = 2;
+    const div = 3;
+    const sqrt = 4;
+    const min = 5;
+    const max = 6;
+    const si2ss = 7;
+    const ss2si_t32 = 8;
+    const ss2si_t64 = 9;
+    const ss2si_r32 = 10;
+    const ss2si_r64 = 11;
+    const ss2sd = 12;
+    const sd2ss = 13;
+};
+
+fn f32Rm(r: *const Regs) u32 {
+    return switch ((r.mxcsr >> 13) & 3) {
+        0 => fpu.RNE,
+        1 => fpu.RDN,
+        2 => fpu.RUP,
+        else => fpu.RTZ,
+    };
+}
+
+fn f32MinNarrow(a: f32, b: f32) f32 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return b;
+    if (a == 0 and b == 0) return b;
+    return if (a < b) a else b;
+}
+
+fn f32MaxNarrow(a: f32, b: f32) f32 {
+    if (std.math.isNan(a) or std.math.isNan(b)) return b;
+    if (a == 0 and b == 0) return b;
+    return if (a > b) a else b;
+}
+
+fn roundEvenN(x: f64) f64 {
+    const fl = @floor(x);
+    const d = x - fl;
+    if (d < 0.5) return fl;
+    if (d > 0.5) return fl + 1;
+    return if (@mod(fl, 2) == 0) fl else fl + 1;
+}
+
+/// Narrow exact scalar-float helper, called through env.table: one softfloat
+/// operation per call with the operand bits passed directly. MXCSR rounding
+/// is read from `Regs` and the sticky exception flags are folded back into
+/// it in place, so compiled code neither spills nor reloads XMM/GPR state.
+/// The low 32 bits hold an f32 result (or an f64 result for `ss2sd`), the
+/// full i64 holds a converted integer. Retries are not needed: these ops do
+/// not fault.
+pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
+    const r: *Regs = @ptrFromInt(x);
+    const rm = f32Rm(r);
+    var fl: u32 = 0;
+    const av: u32 = @truncate(a);
+    const bv: u32 = @truncate(b);
+    var out: u64 = 0;
+    switch (op) {
+        NF.add => out = @as(u64, @as(u32, @bitCast(fpu.F32.add(@bitCast(av), @bitCast(bv), rm, &fl)))),
+        NF.sub => out = @as(u64, @as(u32, @bitCast(fpu.F32.sub(@bitCast(av), @bitCast(bv), rm, &fl)))),
+        NF.mul => out = @as(u64, @as(u32, @bitCast(fpu.F32.mul(@bitCast(av), @bitCast(bv), rm, &fl)))),
+        NF.div => out = @as(u64, @as(u32, @bitCast(fpu.F32.div(@bitCast(av), @bitCast(bv), rm, &fl)))),
+        NF.sqrt => out = @as(u64, @as(u32, @bitCast(fpu.F32.sqrt(@bitCast(av), rm, &fl)))),
+        NF.min => out = @as(u64, @as(u32, @bitCast(f32MinNarrow(@bitCast(av), @bitCast(bv))))),
+        NF.max => out = @as(u64, @as(u32, @bitCast(f32MaxNarrow(@bitCast(av), @bitCast(bv))))),
+        NF.si2ss => {
+            const sv = a;
+            out = @as(u64, @as(u32, @bitCast(fpu.F32.fromInt(sv >> 63 != 0, if (sv >> 63 != 0) 0 -% sv else sv, rm, &fl))));
+        },
+        NF.ss2si_t32, NF.ss2si_t64, NF.ss2si_r32, NF.ss2si_r64 => {
+            const trunc = op == NF.ss2si_t32 or op == NF.ss2si_t64;
+            const wide = op == NF.ss2si_t64 or op == NF.ss2si_r64;
+            const f: f64 = @as(f32, @bitCast(av));
+            var iv: i64 = undefined;
+            if (std.math.isNan(f)) {
+                iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);
+                r.mxcsr |= 0x01;
+            } else {
+                const rv = if (trunc) @trunc(f) else roundEvenN(f);
+                const limit: f64 = if (wide) 9.2233720368547758e18 else 2147483648.0;
+                if (rv >= limit or rv < -limit) {
+                    iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);
+                    r.mxcsr |= 0x01;
+                } else iv = @intFromFloat(rv);
+                if (rv != f) r.mxcsr |= 0x20;
+            }
+            out = @bitCast(iv);
+        },
+        NF.ss2sd => out = @bitCast(fpu.F64.fromOther(u32, av, rm, &fl)),
+        NF.sd2ss => out = @as(u64, @as(u32, @bitCast(fpu.F32.fromOther(u64, a, rm, &fl)))),
+        else => return 0,
+    }
+    if (fl & fpu.NV != 0) r.mxcsr |= 0x01;
+    if (fl & fpu.DZ != 0) r.mxcsr |= 0x04;
+    if (fl & fpu.OF != 0) r.mxcsr |= 0x08;
+    if (fl & fpu.UF != 0) r.mxcsr |= 0x10;
+    if (fl & fpu.NX != 0) r.mxcsr |= 0x20;
+    return out;
 }
 
 pub const kind_done: u64 = 0;
@@ -447,10 +552,10 @@ var available: bool = false;
 var simd_ok: bool = false;
 /// Host offers env.table; the exact scalar-float helper is called through it.
 var table_ok: bool = false;
-/// Scalar float via the exact one-op helper. Exact but slower than the
-/// interpreter on scalar-heavy code (paired 1.110), so off by default;
-/// x86_jit_scalar(1) enables it for tests.
-var scalar_float_jit: bool = false;
+/// Scalar float via the narrow exact helper (on by default): paired
+/// scalar-interpreted -> helper median 0.190 (5.3x). x86_jit_scalar(0)
+/// disables it; x86_jit_scalar(1) is the explicit test enabler.
+var scalar_float_jit: bool = true;
 var threshold: u16 = 16;
 /// Set by x86_jit_threshold before kwh_run; init() re-applies it.
 var threshold_override: u16 = 0;
@@ -2244,6 +2349,139 @@ fn emitHelperCall(e: *Emit, ins: *const Insn, pc: u64) void {
     e.close();
 }
 
+/// Push lane 0 of XMM `i` as an i64 zero-extended bit pattern.
+fn sseLane0(e: *Emit, i: u4) void {
+    e.get(xmmLocal(i));
+    e.op(0xfd);
+    e.uleb(0x1b); // i32x4.extract_lane
+    e.op(0);
+    e.op(W.i64_ext_u);
+}
+
+/// Push lane 0 of XMM `i` as an i64 (the low f64 for scalar doubles).
+fn sseLane0_64(e: *Emit, i: u4) void {
+    e.get(xmmLocal(i));
+    e.op(0xfd);
+    e.uleb(0x1d); // i64x2.extract_lane
+    e.op(0);
+}
+
+/// Replace lane 0 of XMM `i` with the low 32 bits of local `v`, keeping the
+/// other lanes (the interpreter leaves them untouched for scalar ops).
+fn ssePutLane0(e: *Emit, i: u4, v: u32) void {
+    e.get(xmmLocal(i));
+    e.get(v);
+    e.op(W.i32_wrap);
+    e.op(0xfd);
+    e.uleb(0x1c); // i32x4.replace_lane
+    e.op(0);
+    e.set(xmmLocal(i));
+}
+
+fn ssePutLane0_64(e: *Emit, i: u4, v: u32) void {
+    e.get(xmmLocal(i));
+    e.get(v);
+    e.op(0xfd);
+    e.uleb(0x1e); // i64x2.replace_lane
+    e.op(0);
+    e.set(xmmLocal(i));
+}
+
+/// Call kw_x86_f32op(x, op, a, b) and leave the result in l_t0.
+fn sseCallF32(e: *Emit, op: u64, a: u32, b: u32) void {
+    e.get(l_x);
+    e.k64(op);
+    e.get(a);
+    e.get(b);
+    e.callTable(@intFromPtr(&kw_x86_f32op));
+    e.set(l_t0);
+}
+
+/// Scalar ADDSS/SUBSS/MULSS/DIVSS/MINSS/MAXSS: one narrow helper call with
+/// the destination lane and the source operand; MXCSR is updated in Regs.
+fn emitSseScalarBin(e: *Emit, ins: *const Insn, pc: u64, next: u64, op: u64) void {
+    sseLane0(e, ins.reg);
+    e.set(l_a);
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 4);
+        memLoad(e, 4);
+    } else sseLane0(e, ins.rm);
+    e.set(l_b);
+    sseCallF32(e, op, l_a, l_b);
+    ssePutLane0(e, ins.reg, l_t0);
+}
+
+fn emitSseScalarSqrt(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 4);
+        memLoad(e, 4);
+    } else sseLane0(e, ins.rm);
+    e.set(l_a);
+    sseCallF32(e, NF.sqrt, l_a, 0);
+    ssePutLane0(e, ins.reg, l_t0);
+}
+
+fn emitSseCvtSi2ss(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz = ins.opsz;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, sz);
+        memLoad(e, sz);
+        if (sz == 4) signExtend(e, 32);
+    } else {
+        getReg(e, ins.rm, sz, ins.pfx.rex != 0);
+        if (sz == 4) signExtend(e, 32);
+    }
+    e.set(l_a);
+    sseCallF32(e, NF.si2ss, l_a, 0);
+    ssePutLane0(e, ins.reg, l_t0);
+}
+
+fn emitSseCvtSs2si(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz: u8 = if (ins.pfx.w()) 8 else 4;
+    const trunc = ins.sse == .cvttss2si;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 4);
+        memLoad(e, 4);
+    } else sseLane0(e, ins.rm);
+    e.set(l_a);
+    const op: u64 = if (trunc) (if (sz == 8) NF.ss2si_t64 else NF.ss2si_t32) else (if (sz == 8) NF.ss2si_r64 else NF.ss2si_r32);
+    sseCallF32(e, op, l_a, 0);
+    e.get(l_t0);
+    setReg(e, ins.reg, sz, ins.pfx.rex != 0);
+}
+
+fn emitSseCvtSs2sd(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 4);
+        memLoad(e, 4);
+    } else sseLane0(e, ins.rm);
+    e.set(l_a);
+    sseCallF32(e, NF.ss2sd, l_a, 0);
+    ssePutLane0_64(e, ins.reg, l_t0);
+}
+
+fn emitSseCvtSd2ss(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 8);
+        memLoad(e, 8);
+    } else sseLane0_64(e, ins.rm);
+    e.set(l_a);
+    sseCallF32(e, NF.sd2ss, l_a, 0);
+    ssePutLane0(e, ins.reg, l_t0);
+}
+
 fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const dst = ins.reg;
     const src = ins.rm;
@@ -2339,7 +2577,17 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .maxps => emitSseMinMax(e, ins, pc, next, 0xeb),
         .sqrtps => emitSseSqrt(e, ins, pc, next),
         .shufps => emitSseShuffle(e, ins, pc, next, shufpsMask(@truncate(ins.imm))),
-        .addss, .subss, .mulss, .divss, .sqrtss, .minss, .maxss, .cvtsi2ss, .cvttss2si, .cvtss2si, .cvtss2sd, .cvtsd2ss => emitHelperCall(e, ins, pc),
+        .addss => emitSseScalarBin(e, ins, pc, next, NF.add),
+        .subss => emitSseScalarBin(e, ins, pc, next, NF.sub),
+        .mulss => emitSseScalarBin(e, ins, pc, next, NF.mul),
+        .divss => emitSseScalarBin(e, ins, pc, next, NF.div),
+        .minss => emitSseScalarBin(e, ins, pc, next, NF.min),
+        .maxss => emitSseScalarBin(e, ins, pc, next, NF.max),
+        .sqrtss => emitSseScalarSqrt(e, ins, pc, next),
+        .cvtsi2ss => emitSseCvtSi2ss(e, ins, pc, next),
+        .cvttss2si, .cvtss2si => emitSseCvtSs2si(e, ins, pc, next),
+        .cvtss2sd => emitSseCvtSs2sd(e, ins, pc, next),
+        .cvtsd2ss => emitSseCvtSd2ss(e, ins, pc, next),
         .andps => emitSseBinary(e, ins, pc, next, 0x4e),
         .andnps => emitSseBinary(e, ins, pc, next, 0x4f),
         .orps => emitSseBinary(e, ins, pc, next, 0x50),
@@ -3511,13 +3759,19 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     xmm_w |= @as(u16, 1) << x;
                 },
-                .pshufd, .pshuflw, .pshufhw, .sqrtps, .sqrtss => {
-                    if (ins.sse == .sqrtss) uses_helper = true;
+                .pshufd, .pshuflw, .pshufhw, .sqrtps => {
+                    if (!ins.mem) xmm_r |= @as(u16, 1) << y;
+                    xmm_w |= @as(u16, 1) << x;
+                },
+                .sqrtss => {
+                    uses_helper = true;
+                    xmm_r |= @as(u16, 1) << x; // lane0 is preserved
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     xmm_w |= @as(u16, 1) << x;
                 },
                 .cvtsi2ss => {
                     uses_helper = true;
+                    xmm_r |= @as(u16, 1) << x; // upper lanes preserved
                     xmm_w |= @as(u16, 1) << x;
                     if (!ins.mem) markGpr(&gprs, ins, y, true);
                 },
@@ -3529,6 +3783,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 },
                 .cvtss2sd, .cvtsd2ss => {
                     uses_helper = true;
+                    xmm_r |= @as(u16, 1) << x; // upper lanes preserved
                     xmm_w |= @as(u16, 1) << x;
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                 },

@@ -1184,7 +1184,7 @@ async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const path = join(prefix, "x86_64", `jitloop-${name}.elf`);
   await writeFile(path, elfFromCode(code, opts.elf));
   const interp = await runWasm(path, { jit: false, flags: 1 });
-  const jitted = await runWasm(path, { jit: true, flags: 1, eager: opts.eager ?? true });
+  const jitted = await runWasm(path, { jit: true, flags: 1, eager: opts.eager ?? true, scalar: opts.scalar });
   const stat = (s, key) => {
     const m = s.match(new RegExp(`${key}=([0-9]+)`));
     return m ? Number(m[1]) : 0;
@@ -1284,6 +1284,32 @@ if (sp === null) {
   failed++;
 }
 
+// Scalar op with a memory operand that crosses a 4 KiB page boundary: the
+// JIT must hand back before the load, so the interpreter completes it (or
+// raises the exact fault if the next page is unmapped) without committing
+// the destination XMM or MXCSR in compiled code.
+function sseScalarStraddleCode() {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(8, 0);
+  movabs(11, 0x410fffn);
+  movabs(0, 0x3f800000n); // 1.0f
+  u8(0x49); u8(0x89); u8(0x43); u8(0xf8); // mov [r11-8],rax
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x10); u8(0x43); u8(0xf8); // movss xmm0,[r11-8]
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x59); u8(0xc1); // mulss xmm0,xmm1 (upper state)
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x58); u8(0x03); // addss xmm0,[r11] -> straddle
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x11); u8(0x43); u8(0xf8); // movss [r11-8],xmm0
+  u8(0x49); u8(0x8b); u8(0x43); u8(0xf8); // mov rax,[r11-8]
+  u8(0x48); u8(0x89); u8(0xc7); // mov rdi,rax
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+await measure("ssescalarstraddle", sseScalarStraddleCode(), null, null, {
+  elf: { data: new Uint8Array(0x2000) },
+  scalar: true,
+  printStats: true,
+});
+
 // Real SSE2 workload (test/x86-64-ssebench.c), compiled here so the e2e
 // exercises the full JIT path with exact retired counts and status.
 async function measureElf(name, elfPath, opts = {}) {
@@ -1300,7 +1326,8 @@ async function measureElf(name, elfPath, opts = {}) {
     : "?";
   console.log(`${name}: interpreter status=${interp.status} insns=${ii.toLocaleString()} (${(ii / interp.ms / 1000).toFixed(1)} MIPS)`);
   console.log(`  jit: status=${jitted.status} insns=${ji.toLocaleString()} (${(ji / jitted.ms / 1000).toFixed(1)} MIPS), ${share}% compiled`);
-  const ok = jitted.status === interp.status && ji === ii && jitted.jit.errors.length === 0 && jitted.jit.compiles > 0;
+  const ok = jitted.status === interp.status && ji === ii && jitted.jit.errors.length === 0 && jitted.jit.compiles > 0 &&
+    (!opts.compareOut || jitted.out === interp.out);
   if (ok) console.log(`x86_64-jit ${name}: ok`);
   else {
     console.error(`x86_64-jit ${name}: FAILED (interp status=${interp.status}, jit status=${jitted.status}, interp insns=${ii}, jit insns=${ji}, errors=${jitted.jit.errors.join("; ")})`);
@@ -1322,6 +1349,6 @@ async function buildAndMeasure(name, file, extra, opts = {}) {
 }
 await buildAndMeasure("ssebench", "x86-64-ssebench.c", ["-msse4.1"]);
 await buildAndMeasure("ssebench-f32", "x86-64-ssebench-f32.c", ["-msse2"]);
-await buildAndMeasure("ssebench-scalar", "x86-64-ssebench-scalar.c", ["-msse2", "-fno-math-errno"], { scalar: true });
+await buildAndMeasure("ssebench-scalar", "x86-64-ssebench-scalar.c", ["-msse2", "-fno-math-errno"], { scalar: true, compareOut: true });
 
 process.exit(failed === 0 ? 0 : 1);
