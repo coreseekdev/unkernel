@@ -642,6 +642,7 @@ pub const W = struct {
     pub const void_t = 0x40;
     pub const i64_t = 0x7e;
     pub const i32_t = 0x7f;
+    pub const v128_t = 0x7b;
     pub const f64_t = 0x7c;
     pub const @"return" = 0x0f;
     pub const call = 0x10;
