@@ -701,6 +701,33 @@ are round-to-nearest-even), f80 denormal arithmetic results (flushed to
 zero by the vendored soft-float), best-effort FIP/FDP and the 14-byte
 env format. These are documented in `.agents/x86_64-isa.md`.
 
+### Stage 4p: SSE3/SSSE3/SSE4.1/SSE4.2 completeness (2026-11-30)
+
+Filled the remaining 0F 38/0F 3A encodings so the four extensions are
+complete for their XMM/GPR forms: SSE3 HADDPS/HADDPD/HSUBPS/HSUBPD
+(0F 7C/7D) and the previously missing ADDSUBPS/PD execution; SSE4.1
+ROUNDPS/ROUNDPD, PEXTRB/W/D/Q, EXTRACTPS, PINSRB, INSERTPS, PINSRD/Q,
+DPPS, DPPD and MPSADBW. Extract/insert use the correct operand mapping
+(ModRM.reg is the XMM source for extracts), exact m8/m16/m32/m64
+memory sizes, zero-extension into GPR destinations and upper-lane
+preservation/zeroing; MPSADBW implements the SRC/DEST offset and eight
+SAD words; INSERTPS implements Count_S/Count_D/ZMASK.
+
+CPUID now advertises SSE3 (ECX bit 0), SSSE3 (9), SSE4.1 (19), SSE4.2
+(20), POPCNT (23) and CMPXCHG16B (13). Deviations are documented in
+`.agents/x86_64-isa.md`: the SSSE3 MMX-register encodings remain
+rejected (MMX is not advertised), and packed ROUNDPS/ROUNDPD/DPPS/DPPD
+use the tier-consistent f32/f64 round-to-nearest helpers (packed
+MXCSR.RC, packed exception/NaN-payload exactness and packed-memory
+alignment are not modelled, matching the existing SSE packed tier).
+
+`test/x86-64-ssebench-sse4.c` now covers the new instructions natively
+(HADD/HSUB, all ROUND modes, PEXTR/PINSR/INSERTPS/EXTRACTPS, DPPS/DPPD,
+MPSADBW on controlled normal floats and integer vectors); native ==
+interpreter == JIT. A per-extension decode/execute regression in
+`tests.zig` covers one encoding per instruction (and no valid encoding
+returns #UD).
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -913,11 +940,13 @@ rather than deepen chaining or chase per-op bytes.
   conversions/rounding, comparisons, stack/tag, env/BCD, FPREM/FPREM1,
   FXTRACT and the transcendental instructions execute; native-oracle
   fixture. FPU stays clear for the documented bit-exactness gaps.
-- **Stage 4p:** x87 bit-exactness (transcendental hardware polynomials,
-  FCW.RC arithmetic, denormal results) or the SSE4.1 0F 3A extract/
-  insert/packed-float ops, whichever a workload demands first; then a
-  VEX/EVEX front end (AVX/AVX2/BMI). Packed-float flags/NaN payloads
-  remain decoded-tier projects.
+- **Stage 4p (done):** SSE3/SSSE3/SSE4.1/SSE4.2 complete for the XMM/GPR
+  forms and advertised; remaining 0F 38/0F 3A encodings implemented.
+- **Stage 4q:** x87 bit-exactness (transcendental hardware polynomials,
+  FCW.RC arithmetic, denormal results) or hardware-exact packed-float
+  flags/RC/NaN/alignment, whichever a workload demands first; then a
+  VEX/EVEX front end (AVX/AVX2/BMI). Integer per-op performance stays
+  frozen.
 
 ## 7. Consequences and risks
 

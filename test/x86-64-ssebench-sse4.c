@@ -115,6 +115,35 @@ static void edge(void) {
   foldv(_mm_blend_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b), 0x1));
   foldv(_mm_blend_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b), 0x2));
   foldv(_mm_blend_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b), 0x3));
+
+  // SSE3 horizontal add/sub and SSE4.1 packed rounding/dot product on
+  // controlled normal floats (the tier's packed float path is exact RNE for
+  // these; NaN/denormal packed exactness is a documented deviation).
+  {
+    volatile float pfa[4] = { 1.5f, -2.25f, 3.75f, 0.5f };
+    volatile float pfb[4] = { -1.25f, 4.5f, 2.0f, -0.75f };
+    __m128 fa = _mm_loadu_ps((const float *)(const void *)pfa);
+    __m128 fb = _mm_loadu_ps((const float *)(const void *)pfb);
+    foldv(_mm_castps_si128(_mm_hadd_ps(fa, fb)));
+    foldv(_mm_castps_si128(_mm_hsub_ps(fa, fb)));
+    foldv(_mm_castps_si128(_mm_round_ps(fa, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    foldv(_mm_castps_si128(_mm_round_ps(fa, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC)));
+    foldv(_mm_castps_si128(_mm_round_ps(fa, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC)));
+    foldv(_mm_castps_si128(_mm_round_ps(fa, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC)));
+    foldv(_mm_castps_si128(_mm_dp_ps(fa, fb, 0xff)));
+    foldv(_mm_castps_si128(_mm_dp_ps(fa, fb, 0x7f)));
+    foldv(_mm_castps_si128(_mm_dp_ps(fa, fb, 0x2a)));
+    volatile double pda[2] = { 1.5, -2.25 };
+    volatile double pdb[2] = { -1.25, 4.5 };
+    __m128d da = _mm_loadu_pd((const double *)(const void *)pda);
+    __m128d db = _mm_loadu_pd((const double *)(const void *)pdb);
+    foldv(_mm_castpd_si128(_mm_hadd_pd(da, db)));
+    foldv(_mm_castpd_si128(_mm_hsub_pd(da, db)));
+    foldv(_mm_castpd_si128(_mm_round_pd(da, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    foldv(_mm_castpd_si128(_mm_round_pd(da, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC)));
+    foldv(_mm_castpd_si128(_mm_dp_pd(da, db, 0x33)));
+    foldv(_mm_castpd_si128(_mm_dp_pd(da, db, 0xff)));
+  }
 }
 
 static void setmx(uint32_t rc, uint32_t extra) {
@@ -192,6 +221,21 @@ int main(void) {
       foldv(_mm_alignr_epi8(va, vb, 19));
       foldv(_mm_blendv_epi8(va, vb, vm));
       foldv(_mm_blend_epi16(va, vb, 0x5a));
+      foldi(_mm_extract_epi8(va, 0));
+      foldi(_mm_extract_epi8(va, 15));
+      foldi(_mm_extract_epi16(va, 3));
+      foldi(_mm_extract_epi32(va, 2));
+      fold((uint64_t)_mm_extract_epi64(va, 1));
+      foldi(_mm_extract_ps(_mm_castsi128_ps(va), 1));
+      foldv(_mm_insert_epi8(va, 0x5a, 0));
+      foldv(_mm_insert_epi8(va, 0x5a, 15));
+      foldv(_mm_insert_epi32(va, 0x12345678, 2));
+      foldv(_mm_insert_epi64(va, 0x0123456789abcdefLL, 1));
+      foldv(_mm_castps_si128(_mm_insert_ps(_mm_castsi128_ps(va), _mm_castsi128_ps(vb), 0x20)));
+      foldv(_mm_castps_si128(_mm_insert_ps(_mm_castsi128_ps(va), _mm_castsi128_ps(vb), 0x51)));
+      foldv(_mm_mpsadbw_epu8(va, vb, 0x00));
+      foldv(_mm_mpsadbw_epu8(va, vb, 0x05));
+      foldv(_mm_mpsadbw_epu8(va, vb, 0x1f));
       foldv(_mm_mulhrs_epi16(va, vb));
       foldv(_mm_min_epi8(va, vb));
       foldv(_mm_max_epi8(va, vb));

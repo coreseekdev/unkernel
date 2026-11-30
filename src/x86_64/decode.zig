@@ -346,6 +346,24 @@ pub const Sse = enum(u8) {
     phminposuw,
     blendps,
     blendpd,
+    // SSE3 horizontal add/sub (F2/66 0F 7C/7D)
+    haddps,
+    haddpd,
+    hsubps,
+    hsubpd,
+    // SSE4.1 0F 3A remainder and 0F 38 gaps
+    roundps,
+    roundpd,
+    pextrb,
+    pextrw4,
+    pextrd,
+    extractps,
+    pinsrb,
+    insertps,
+    pinsrd,
+    dpps,
+    dppd,
+    mpsadbw,
     // SSE4.2 string compare (0F 3A 60-63; PCMPESTRx explicit lengths,
     // PCMPISTRx implicit/NUL-terminated lengths)
     pcmpestrm,
@@ -1168,7 +1186,7 @@ fn twoByte(d: *Dec) common.DecodeError!void {
         },
         0x38 => try sseOp38(d),
         0x3a => try sseOp3a(d),
-        0x10...0x17, 0x28...0x2f, 0x50...0x76, 0x7e, 0x7f, 0xc2, 0xc4...0xc6, 0xd0...0xff => try sseOp(d, op),
+        0x10...0x17, 0x28...0x2f, 0x50...0x76, 0x7c...0x7f, 0xc2, 0xc4...0xc6, 0xd0...0xff => try sseOp(d, op),
         else => {},
     }
 }
@@ -1321,6 +1339,56 @@ fn sseOp3a(d: *Dec) common.DecodeError!void {
             ins.sse = .pcmpistri;
             ins.imm = try d.immN(1);
         },
+        0x08 => {
+            ins.sse = .roundps;
+            ins.imm = try d.immN(1);
+        },
+        0x09 => {
+            ins.sse = .roundpd;
+            ins.imm = try d.immN(1);
+        },
+        0x14 => {
+            ins.sse = .pextrb;
+            ins.imm = try d.immN(1);
+        },
+        0x15 => {
+            ins.sse = .pextrw4;
+            ins.imm = try d.immN(1);
+        },
+        0x16 => {
+            ins.sse = .pextrd;
+            ins.opsz = if (ins.pfx.w()) 8 else 4;
+            ins.imm = try d.immN(1);
+        },
+        0x17 => {
+            ins.sse = .extractps;
+            ins.imm = try d.immN(1);
+        },
+        0x20 => {
+            ins.sse = .pinsrb;
+            ins.imm = try d.immN(1);
+        },
+        0x21 => {
+            ins.sse = .insertps;
+            ins.imm = try d.immN(1);
+        },
+        0x22 => {
+            ins.sse = .pinsrd;
+            ins.opsz = if (ins.pfx.w()) 8 else 4;
+            ins.imm = try d.immN(1);
+        },
+        0x40 => {
+            ins.sse = .dpps;
+            ins.imm = try d.immN(1);
+        },
+        0x41 => {
+            ins.sse = .dppd;
+            ins.imm = try d.immN(1);
+        },
+        0x42 => {
+            ins.sse = .mpsadbw;
+            ins.imm = try d.immN(1);
+        },
         0x0e => {
             ins.sse = .pblendw;
             ins.imm = try d.immN(1);
@@ -1441,6 +1509,20 @@ fn sseOp(d: *Dec, op: u8) common.DecodeError!void {
                 ins.sse = .movdqu;
             } else return common.invalid(d.s, d.raw);
             ins.aux = 1;
+        },
+        0x7c => {
+            if (rep == 0xf2) {
+                ins.sse = .haddps;
+            } else if (p66) {
+                ins.sse = .haddpd;
+            } else return common.invalid(d.s, d.raw);
+        },
+        0x7d => {
+            if (rep == 0xf2) {
+                ins.sse = .hsubps;
+            } else if (p66) {
+                ins.sse = .hsubpd;
+            } else return common.invalid(d.s, d.raw);
         },
         0x70 => {
             if (p66) {
