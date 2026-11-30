@@ -957,6 +957,15 @@ instructions; no state or codegen changes. `test/x86-64-ssebench-evex3.c`
 passes native == interpreter == JIT. Conversions (VCVT*), IFMA and
 VBMI2 shifts remain future work and stay `#UD`.
 
+### Stage 4z: AVX-512 Stage 2b/3 (unadvertised, 2026-12-01)
+
+No performance claims. Added packed conversions, permutes/shuffles,
+insert/extract/align, VPERMI2/T2, expand/compress, broadcasts and
+512-bit VPSHUFB/VPSHUFD. JIT still interprets every EVEX instruction.
+`test/x86-64-ssebench-evex4.c`/`-evex5.c` pass native == interpreter ==
+JIT. VDBPSADBW, gather/scatter, scalar EVEX conversions, IFMA and
+VBMI2 remain.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -1191,8 +1200,10 @@ rather than deepen chaining or chase per-op bytes.
   mask compares); still unadvertised and fully interpreted.
 - **Stage 4y (done):** AVX-512 Stage 2 (remaining compares, blends,
   VPMOV narrowing/widening/mask conversions, shifts/rotates, ternary,
-  abs, saturating, madd and sqrt); conversions/IFMA/VBMI2 remain.
-  Integer per-op performance stays frozen.
+  abs, saturating, madd and sqrt).
+- **Stage 4z (done):** AVX-512 Stage 2b/3 conversions, permutes,
+  expand/compress, broadcasts and 512-bit shuffles. Integer per-op
+  performance stays frozen.
 
 ## 7. Consequences and risks
 
