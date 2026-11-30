@@ -2482,6 +2482,8 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     // prologue load nor an epilogue store; this is most of the per-entry
     // cost at ~18 guest instructions per entry.
     var gprs: u16 = 0;
+    var flags_read = false;
+    var flags_write = false;
     var need_fs = false;
     var need_gs = false;
     for (0..ctx.n) |k| {
@@ -2502,7 +2504,19 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
         }
         if (ins.op == .leave) gprs |= 1 << 5; // rbp
         if (ins.op == .cmpxchg) gprs |= 1 << 0; // rax
+        // Accumulator-immediate ALU (form 0x10/0x11) and TEST AL/AX/EAX/
+        // RAX, imm (form 0xa8) have no ModRM; RAX is implicit.
+        if (ins.form == 0x10 or ins.form == 0x11 or (ins.op == .test_ and ins.form == 0xa8)) gprs |= 1 << 0;
         if ((ins.op == .shl or ins.op == .shr or ins.op == .sar or ins.op == .rol or ins.op == .ror) and ins.form == 1) gprs |= 1 << 1; // cl
+        switch (ins.op) {
+            .adc, .sbb, .inc, .dec, .imul, .cmpxchg, .bsf, .bsr, .tzcnt, .lzcnt, .popcnt, .neg => {
+                flags_read = true;
+                flags_write = true;
+            },
+            .jcc, .cmovcc, .setcc => flags_read = true,
+            .add, .sub, .and_, .or_, .xor_, .cmp, .test_, .shl, .shr, .sar, .rol, .ror => flags_write = true,
+            else => {},
+        }
         if (ins.pfx.seg == 0x64) need_fs = true;
         if (ins.pfx.seg == 0x65) need_gs = true;
     }
@@ -2531,17 +2545,19 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
     e.op(W.@"return");
     e.close();
 
-    // prologue: load every GPR. A masked-load variant crashed md20 in a
-    // guest malloc path, so one implicit read is still unaccounted for;
-    // the store side is the conservative touched mask and is safe.
+    // prologue: touched GPRs (the accumulator-immediate forms above were
+    // the missing implicit read in the first masked-load attempt).
     for (0..16) |i| {
+        if (gprs & (@as(u16, 1) << @intCast(i)) == 0) continue;
         e.get(l_x);
         e.mem(W.i64_load, 3, gprOff(@intCast(i)));
         e.set(gprLocal(@intCast(i)));
     }
-    e.get(l_x);
-    e.mem(W.i64_load32_u, 2, reg_eflags);
-    e.set(l_flags);
+    if (flags_read or flags_write) {
+        e.get(l_x);
+        e.mem(W.i64_load32_u, 2, reg_eflags);
+        e.set(l_flags);
+    }
     e.get(l_x);
     e.mem(W.i64_load, 3, @offsetOf(Regs, "fs_base"));
     e.set(l_fs);
@@ -2615,10 +2631,12 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
         e.get(gprLocal(@intCast(i)));
         e.mem(W.i64_store, 3, gprOff(@intCast(i)));
     }
-    e.get(l_x);
-    e.get(l_flags);
-    e.op(W.i32_wrap);
-    e.mem(W.i32_store, 2, reg_eflags);
+    if (flags_write) {
+        e.get(l_x);
+        e.get(l_flags);
+        e.op(W.i32_wrap);
+        e.mem(W.i32_store, 2, reg_eflags);
+    }
     e.get(l_x);
     e.get(l_npc);
     e.mem(W.i64_store, 3, reg_rip);
