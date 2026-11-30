@@ -426,6 +426,8 @@ pub const Evex2 = enum(u8) {
     scatter,
     conflict,
     lzcnt,
+    fpclass,
+    range,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -2025,6 +2027,28 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 need_imm = true;
                 matched = true;
             },
+            0x50, 0x51, 0x66, 0x67 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const scalar = op == 0x51 or op == 0x67;
+                const cls = op == 0x66 or op == 0x67;
+                form = (if (w) @as(u8, 1) else 0) + (if (scalar) @as(u8, 2) else 0);
+                evex2 = if (cls) .fpclass else .range;
+                need_imm = true;
+                if (cls) {
+                    is_cmpk = true;
+                    if (!scalar) {
+                        allow_bcast = true;
+                        bcast_elem = if (w) 8 else 4;
+                    }
+                } else {
+                    allow_sae = true;
+                    if (!scalar) {
+                        allow_bcast = true;
+                        bcast_elem = if (w) 8 else 4;
+                    }
+                }
+                matched = true;
+            },
             0x25 => {
                 if (pp != 1) return common.invalid(d.s, d.raw);
                 form = @as(u8, @intFromBool(w));
@@ -2072,6 +2096,7 @@ fn evexOp(d: *Dec) common.DecodeError!void {
             return common.invalid(d.s, d.raw);
         if (e == .perm and (form == 4 or form == 5 or (form >= 18 and form <= 21)) and ins.evex_v != 0)
             return common.invalid(d.s, d.raw);
+        if (e == .fpclass and ins.evex_v != 0) return common.invalid(d.s, d.raw);
         if ((e == .gather or e == .scatter) and (z or !ins.mem))
             return common.invalid(d.s, d.raw);
     }

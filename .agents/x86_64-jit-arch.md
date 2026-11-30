@@ -982,6 +982,13 @@ advertised AVX512CD and AVX512VL. BW/DQ/IFMA/VBMI remain clear. EVEX
 continues to be interpreted; `test/x86-64-ssebench-cd.c` passes native
 == interpreter == JIT.
 
+### Stage 4ac: AVX-512 DQ advertisement (2026-12-01)
+
+No performance claims. Added VFPCLASSPS/PD and VRANGEPS/PD and
+advertised AVX512DQ. `test/x86-64-ssebench-dq.c` passes native ==
+interpreter == JIT. BW/IFMA/VBMI remain clear; EVEX is still
+interpreted.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*

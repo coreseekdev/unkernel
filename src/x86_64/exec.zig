@@ -1435,7 +1435,7 @@ fn cpuid(s: St) Error!Exit {
             c = 0;
             d = 0;
             if (sub == 0) {
-                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 19) | (1 << 28) | (1 << 29) | (1 << 31);
+                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 28) | (1 << 29) | (1 << 31);
                 c = (1 << 8);
             }
         },
@@ -4768,6 +4768,182 @@ fn evex2Lzcnt(s: St, ins: *const Insn) Error!Exit {
     return .next;
 }
 
+fn evex2FpClass(s: St, ins: *const Insn) Error!Exit {
+    const form = ins.form;
+    const scalar = form >= 2;
+    const elem: u8 = if (form & 1 != 0) 8 else 4;
+    const n: u32 = if (scalar) 1 else evexLanes(ins, elem);
+    const src = try evexReadOperand(s, ins, elem, n);
+    var res: u64 = 0;
+    const imm = ins.imm;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) continue;
+        const v = laneGet(src, i, elem);
+        var hit = false;
+        if (elem == 4) {
+            const b: u32 = @truncate(v);
+            const neg = b >> 31 != 0;
+            const exp = (b >> 23) & 0xff;
+            const mant = b & 0x7f_ffff;
+            const exp0 = exp == 0;
+            const exp1 = exp == 0xff;
+            const mant0 = mant == 0 or (exp0 and (s.r.mxcsr & 0x40 != 0));
+            const zero = exp0 and mant0;
+            const snan = exp1 and !mant0 and (mant & 0x40_0000) == 0;
+            const qnan = exp1 and !mant0 and (mant & 0x40_0000) != 0;
+            const pz = !neg and zero;
+            const nz = neg and zero;
+            const pinf = !neg and exp1 and mant0;
+            const ninf = neg and exp1 and mant0;
+            const den = exp0 and !mant0;
+            const fneg = neg and !exp1 and !zero;
+            hit = ((imm & 0x01) != 0 and qnan) or ((imm & 0x02) != 0 and pz) or
+                ((imm & 0x04) != 0 and nz) or ((imm & 0x08) != 0 and pinf) or
+                ((imm & 0x10) != 0 and ninf) or ((imm & 0x20) != 0 and den) or
+                ((imm & 0x40) != 0 and fneg) or ((imm & 0x80) != 0 and snan);
+        } else {
+            const b: u64 = v;
+            const neg = b >> 63 != 0;
+            const exp = (b >> 52) & 0x7ff;
+            const mant = b & 0xf_ffff_ffff_ffff;
+            const exp0 = exp == 0;
+            const exp1 = exp == 0x7ff;
+            const mant0 = mant == 0 or (exp0 and (s.r.mxcsr & 0x40 != 0));
+            const zero = exp0 and mant0;
+            const snan = exp1 and !mant0 and (mant & 0x8_0000_0000_0000) == 0;
+            const qnan = exp1 and !mant0 and (mant & 0x8_0000_0000_0000) != 0;
+            const pz = !neg and zero;
+            const nz = neg and zero;
+            const pinf = !neg and exp1 and mant0;
+            const ninf = neg and exp1 and mant0;
+            const den = exp0 and !mant0;
+            const fneg = neg and !exp1 and !zero;
+            hit = ((imm & 0x01) != 0 and qnan) or ((imm & 0x02) != 0 and pz) or
+                ((imm & 0x04) != 0 and nz) or ((imm & 0x08) != 0 and pinf) or
+                ((imm & 0x10) != 0 and ninf) or ((imm & 0x20) != 0 and den) or
+                ((imm & 0x40) != 0 and fneg) or ((imm & 0x80) != 0 and snan);
+        }
+        if (hit) res |= @as(u64, 1) << @intCast(i);
+    }
+    s.r.k[ins.evex_reg & 7] = res;
+    return .next;
+}
+
+fn rangeLane(s: St, a: u64, b: u64, elem: u8, imm: u8, sae: bool) u64 {
+    const signbit: u64 = if (elem == 4) 0x8000_0000 else 0x8000_0000_0000_0000;
+    const absmask: u64 = signbit - 1;
+    const cmp = imm & 3;
+    const signctl = (imm >> 2) & 3;
+    var tmp: u64 = undefined;
+    if (elem == 4) {
+        const aa: u32 = @truncate(a);
+        const bb: u32 = @truncate(b);
+        const sa = snanF32(aa);
+        const sb = snanF32(bb);
+        if (sa or sb) {
+            if (!sae) s.r.mxcsr |= 0x01;
+            const q = if (sa) aa | 0x0040_0000 else bb | 0x0040_0000;
+            return @as(u32, q);
+        }
+        const na = nanF32(aa);
+        const nb = nanF32(bb);
+        if (na or nb) {
+            tmp = if (nb) aa else bb;
+        } else {
+            if (!(s.r.mxcsr & 0x40 != 0) and !sae) {
+                if (denormF32(aa) and !nanF32(bb)) s.r.mxcsr |= 0x02;
+                if (denormF32(bb) and !nanF32(aa)) s.r.mxcsr |= 0x02;
+            }
+            const a0 = dazF32(aa, s.r);
+            const b0 = dazF32(bb, s.r);
+            const aabs = a0 & 0x7fff_ffff;
+            const babs = b0 & 0x7fff_ffff;
+            const zero_pair = aabs == 0 and babs == 0 and (a0 ^ b0) & 0x8000_0000 != 0;
+            const eqmag = aabs == babs and (a0 ^ b0) & 0x8000_0000 != 0;
+            if (zero_pair) {
+                tmp = if (cmp & 1 != 0) a0 else b0;
+            } else if (eqmag and cmp >= 2) {
+                tmp = if (cmp == 2) b0 else a0;
+            } else {
+                const a_f: f32 = @bitCast(a0);
+                const b_f: f32 = @bitCast(b0);
+                tmp = switch (cmp) {
+                    0 => if (a_f <= b_f) @as(u64, a0) else b0,
+                    1 => if (a_f <= b_f) @as(u64, b0) else a0,
+                    2 => if ((a0 & 0x7fff_ffff) <= (b0 & 0x7fff_ffff)) @as(u64, a0) else b0,
+                    else => if ((a0 & 0x7fff_ffff) <= (b0 & 0x7fff_ffff)) @as(u64, b0) else a0,
+                };
+            }
+        }
+    } else {
+        const sa = snanF64(a);
+        const sb = snanF64(b);
+        if (sa or sb) {
+            if (!sae) s.r.mxcsr |= 0x01;
+            return if (sa) a | 0x0008_0000_0000_0000 else b | 0x0008_0000_0000_0000;
+        }
+        const na = nanF64(a);
+        const nb = nanF64(b);
+        if (na or nb) {
+            tmp = if (nb) a else b;
+        } else {
+            if (!(s.r.mxcsr & 0x40 != 0) and !sae) {
+                if (denormF64(a) and !nanF64(b)) s.r.mxcsr |= 0x02;
+                if (denormF64(b) and !nanF64(a)) s.r.mxcsr |= 0x02;
+            }
+            const a0 = dazF64(a, s.r);
+            const b0 = dazF64(b, s.r);
+            const aabs = a0 & 0x7fff_ffff_ffff_ffff;
+            const babs = b0 & 0x7fff_ffff_ffff_ffff;
+            const zero_pair = aabs == 0 and babs == 0 and (a0 ^ b0) & 0x8000_0000_0000_0000 != 0;
+            const eqmag = aabs == babs and (a0 ^ b0) & 0x8000_0000_0000_0000 != 0;
+            if (zero_pair) {
+                tmp = if (cmp & 1 != 0) a0 else b0;
+            } else if (eqmag and cmp >= 2) {
+                tmp = if (cmp == 2) b0 else a0;
+            } else {
+                const a_f: f64 = @bitCast(a0);
+                const b_f: f64 = @bitCast(b0);
+                tmp = switch (cmp) {
+                    0 => if (a_f <= b_f) a0 else b0,
+                    1 => if (a_f <= b_f) b0 else a0,
+                    2 => if (aabs <= babs) a0 else b0,
+                    else => if (aabs <= babs) b0 else a0,
+                };
+            }
+        }
+    }
+    return switch (signctl) {
+        0 => (a & signbit) | (tmp & absmask),
+        1 => tmp,
+        2 => tmp & absmask,
+        else => tmp | signbit,
+    };
+}
+
+fn evex2Range(s: St, ins: *const Insn) Error!Exit {
+    const scalar = ins.form >= 2;
+    const elem: u8 = if (ins.form & 1 != 0) 8 else 4;
+    const n: u32 = if (scalar) 1 else evexLanes(ins, elem);
+    const a = zmmGet(s.r, @intCast(ins.evex_v));
+    const b = try evexReadOperand(s, ins, elem, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const old = zmmGet(s.r, dst);
+    var out = old;
+    const sae = ins.evex_b and !ins.mem;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+            if (ins.evex_zero) lanePut(&out, i, elem, 0);
+            continue;
+        }
+        lanePut(&out, i, elem, rangeLane(s, laneGet(a, i, elem), laneGet(b, i, elem), elem, @truncate(ins.imm), sae));
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
 fn evex2Op(s: St, ins: *const Insn) Error!Exit {
     const sub: decode.Evex2 = @enumFromInt(ins.aux);
     return switch (sub) {
@@ -4795,6 +4971,8 @@ fn evex2Op(s: St, ins: *const Insn) Error!Exit {
         .scatter => evex2GatherScatter(s, ins, true),
         .conflict => evex2Conflict(s, ins),
         .lzcnt => evex2Lzcnt(s, ins),
+        .fpclass => evex2FpClass(s, ins),
+        .range => evex2Range(s, ins),
     };
 }
 
