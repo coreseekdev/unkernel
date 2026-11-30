@@ -562,6 +562,116 @@ function carryCode(n) {
   return b;
 }
 
+// ADC/SBB with memory source and memory destination: the incoming CF is
+// materialised only after the read/write probes, so the result and the
+// flag consumers must still be exact.
+function carryMemCode(n) {
+  const { b, u8, u32, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(15, n);
+  movabs(11, 0x1122334455667788);
+  u8(0x4c); u8(0x89); u8(0x5c); u8(0x24); u8(0xf8); // mov [rsp-8], r11
+  u8(0x4c); u8(0x89); u8(0x5c); u8(0x24); u8(0xf0); // mov [rsp-16], r11
+  u8(0x31); u8(0xdb); // xor ebx,ebx
+  u8(0x31); u8(0xc0); // xor eax,eax
+  const loopAt = b.length;
+  u8(0x3d); u32(1); // cmp eax,1 -> CF=1
+  u8(0x48); u8(0x13); u8(0x5c); u8(0x24); u8(0xf8); // adc rbx,[rsp-8]
+  u8(0x0f); u8(0x92); u8(0xc2); // setc dl
+  u8(0x44); u8(0x0f); u8(0xb6); u8(0xca); // movzx r9d,dl
+  u8(0x4d); u8(0x01); u8(0xc8); // add r8,r9
+  u8(0x49); u8(0x01); u8(0xd8); // add r8,rbx
+  u8(0x3d); u32(1);
+  u8(0x48); u8(0x11); u8(0x5c); u8(0x24); u8(0xf0); // adc [rsp-16],rbx
+  u8(0x0f); u8(0x92); u8(0xc2);
+  u8(0x44); u8(0x0f); u8(0xb6); u8(0xca);
+  u8(0x4d); u8(0x01); u8(0xc8);
+  u8(0x48); u8(0x8b); u8(0x44); u8(0x24); u8(0xf0); // mov rax,[rsp-16]
+  u8(0x49); u8(0x01); u8(0xc0); // add r8,rax
+  u8(0x3d); u32(1);
+  u8(0x48); u8(0x1b); u8(0x5c); u8(0x24); u8(0xf8); // sbb rbx,[rsp-8]
+  u8(0x0f); u8(0x92); u8(0xc2);
+  u8(0x44); u8(0x0f); u8(0xb6); u8(0xca);
+  u8(0x4d); u8(0x01); u8(0xc8);
+  u8(0x49); u8(0x01); u8(0xd8);
+  u8(0x3d); u32(1);
+  u8(0x48); u8(0x19); u8(0x5c); u8(0x24); u8(0xf0); // sbb [rsp-16],rbx
+  u8(0x0f); u8(0x92); u8(0xc2);
+  u8(0x44); u8(0x0f); u8(0xb6); u8(0xca);
+  u8(0x4d); u8(0x01); u8(0xc8);
+  u8(0x48); u8(0x8b); u8(0x44); u8(0x24); u8(0xf0);
+  u8(0x49); u8(0x01); u8(0xc0);
+  u8(0x49); u8(0x83); u8(0xef); u8(1); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0); // cmp r15,0
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loopAt - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// Predicate-only flag cases: SETcc/CMOVcc followed by a full flag writer,
+// and a forward JZ whose both successors begin with full flag writers.
+function flagSafeCode(n) {
+  const { b, u8, u32, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(15, n);
+  u8(0x31); u8(0xc0); // xor eax,eax
+  const loopAt = b.length;
+  u8(0x83); u8(0xf8); u8(0x00); // cmp eax,0
+  u8(0x0f); u8(0x94); u8(0xc2); // setz dl
+  u8(0x49); u8(0x01); u8(0xd0); // add r8,rdx
+  u8(0x83); u8(0xf8); u8(0x00); // cmp eax,0
+  u8(0x48); u8(0x0f); u8(0x44); u8(0xd9); // cmovz rbx,rcx
+  u8(0x49); u8(0x01); u8(0xd8); // add r8,rbx
+  // forward JZ; both successors start with ADDs
+  u8(0x83); u8(0xf8); u8(0x00); // cmp eax,0
+  u8(0x74); const jp = b.length; u8(0); // jz target
+  u8(0x49); u8(0x83); u8(0xc0); u8(1); // add r8,1
+  u8(0xeb); const jp2 = b.length; u8(0); // jmp join
+  const target = b.length;
+  b[jp] = (target - (jp + 1)) & 0xff;
+  u8(0x49); u8(0x83); u8(0xc0); u8(3); // add r8,3
+  const joinAt = b.length;
+  b[jp2] = (joinAt - (jp2 + 1)) & 0xff;
+  u8(0x49); u8(0x83); u8(0xef); u8(1); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0); // cmp r15,0
+  u8(0x0f); u8(0x85); const bp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const bd = loopAt - (bp + 4);
+  for (let i = 0; i < 4; i++) b[bp + i] = (bd >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// PUSHF after a CMP: the unsupported instruction hands back; the flags the
+// interpreter pushes must be the materialised CMP flags.
+function pushfCode(n) {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(15, n);
+  const loopAt = b.length;
+  u8(0x31); u8(0xc0); // xor eax,eax
+  u8(0x83); u8(0xf8); u8(0x00); // cmp eax,0
+  u8(0x9c); // pushf
+  u8(0x5a); // pop rdx
+  u8(0x83); u8(0xe2); u8(0x40); // and edx,0x40
+  u8(0xc1); u8(0xea); u8(0x06); // shr edx,6
+  u8(0x49); u8(0x01); u8(0xd0); // add r8,rdx
+  u8(0x49); u8(0x83); u8(0xef); u8(1);
+  u8(0x49); u8(0x83); u8(0xff); u8(0);
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loopAt - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
 // A direct jmp whose target block is hot: the jmp falls through into the
 // checked linked successor, so the two-block loop runs in one module.
 function jmpChainCode(n) {
@@ -716,6 +826,9 @@ await measure("bits", bitsCode(), null, null, { printStats: true });
 await measure("rot", rotCode(200_000), null, 7 + rotBody * 200_000, { printStats: true });
 await measure("shiftzero", shiftZeroCode(1_000_001), null, null, { printStats: true });
 await measure("carry", carryCode(1_000_001), null, null, { printStats: true });
+await measure("carrymem", carryMemCode(200_001), null, null, { printStats: true });
+await measure("flagsafe", flagSafeCode(1_000_001), null, null, { printStats: true });
+await measure("pushf", pushfCode(1_000_001), null, null, { printStats: true });
 await measure("callind", callIndCode(5_000_001), 5_000_001 & 0xff, 6 + 9 * 5_000_001, { printStats: true });
 await measure("smallshift", smallShiftCode(500_000), null, 6 + smallBody * 500_000, { printStats: true });
 await measure("shiftflags", shiftFlagsCode(1_000_001), null, null, { printStats: true });
