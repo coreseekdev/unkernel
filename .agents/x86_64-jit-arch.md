@@ -807,6 +807,40 @@ zero vs legacy preserve, page-straddling 256-bit store precise fault,
 PMOVSX/VPBROADCAST exact sizes, masked-load fault suppression, NT
 alignment faults, VMASKMOVDQU order).
 
+### Stage 4t: AVX scalar/packed FP, conversions, FMA, variable shifts, gather (2026-12-01)
+
+Completed Stage AVX-3 (no ABI change; still version 6, still
+unadvertised). Scalar and the remaining packed FP: VADD/SUB/MUL/DIV/
+MIN/MAX/SQRT SS/SD/PS/PD, VRCP/RSQRT SS/PS, VROUND SS/SD/PS/PD,
+VCOMPARE with all 32 AVX predicates, VMOVSS/SD (both register forms,
+load/store), VMOVHLPS/LHPS, VMOVLPS/LPD/HPS/HPD, VMOVUPD/VMOVAPD,
+VUNPCK, VINSERTPS/VEXTRACTPS, VDPPS/DPPD, and the full scalar/packed
+VCVT family. Scalar ops preserve SRC1's upper elements, zero the upper
+YMM, and use the existing MXCSR.RC/DAZ/FTZ/exception machinery.
+
+AVX2 variable shifts (VPSLLVD/Q, VPSRLVD/Q, VPSRAVD) use per-lane
+counts. FMA3 (all four kinds, 132/213/231, PS/PD/SS/SD) uses the
+vendored softfloat's exact fused `fma`. AVX2 gather implements all
+eight forms plus the 128-bit QPS/QD two-element forms, with sequential
+mask clearing, destination retention and fault suppression; VSIB is
+decoded through new `Insn.sib`/`sib_index` fields.
+
+`test/x86-64-ssebench-avx3.c` (file-scope asm, baseline C) covers every
+group with register/memory forms, all compare predicates, RC/rounding,
+conversions, variable shifts, FMA and gather; native == interpreter ==
+JIT (14,680 output bytes). `tests.zig` adds a 132-encoding no-#UD
+corpus plus semantic tests for moves/lane rules, compare
+predicates/MXCSR.IE, NaN/DAZ/FTZ/RC, conversions, variable shifts, FMA
+exactness/order and gather mask/fault behaviour.
+
+Known tier deviations preserved: RCP/RSQRT are correctly rounded (not
+the hardware approximation); invalid scalar results use the softfloat
+NaN sign; packed conversions keep RNE/truncation independent of
+MXCSR.RC. Remaining instruction gaps before advertisement: VADDSUB,
+VHADD/HSUB, VMOVSLDUP/SHDUP/DDUP, VMOVMSK, VCOMISS/SD, VTESTPS/PD,
+VPHMINPOSUW, VLDMXCSR/VSTMXCSR (all `#UD`), plus OSXSAVE/XSAVE and the
+YMM save area.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -1029,10 +1063,10 @@ rather than deepen chaining or chase per-op bytes.
   fixture.
 - **Stage 4s (done):** the 128/256-bit AVX/AVX2 integer set (Stage
   AVX-2) with native-oracle coverage and precise-fault/edge tests.
-- **Stage 4t:** Stage AVX-3 per `.agents/x86_64-isa.md` (scalar/remaining
-  packed FP, FMA, gather, variable shifts, VTESTPS/PD), then advertise
-  AVX/AVX2 with OSXSAVE/XSAVE (Stage AVX-4). Integer per-op performance
-  stays frozen.
+- **Stage 4u:** close the remaining AVX instruction gaps (VADDSUB,
+  VHADD/HSUB, VMOVSHDUP etc., VMOVMSK, VCOMISS, VTESTPS/PD,
+  VPHMINPOSUW, VLDMXCSR/VSTMXCSR), then advertise AVX/AVX2/FMA with
+  OSXSAVE/XSAVE (Stage AVX-4). Integer per-op performance stays frozen.
 
 ## 7. Consequences and risks
 
