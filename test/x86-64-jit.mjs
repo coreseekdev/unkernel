@@ -1306,15 +1306,20 @@ async function measureElf(name, elfPath) {
     failed++;
   }
 }
-const benchSrc = join(import.meta.dirname, "x86-64-ssebench.c");
-const benchOut = join(prefix, "x86_64", "ssebench");
-const cc = spawnSync("zig-0.16", ["cc", "-target", "x86_64-linux-musl", "-static", "-O2", "-msse4.1",
-  "-fno-tree-vectorize", "-fno-slp-vectorize", "-DROUNDS=500", benchSrc, "-o", benchOut], { encoding: "utf8" });
-if (cc.status !== 0) {
-  console.error(`x86_64-jit ssebench: build FAILED\n${cc.stderr ?? ""}`);
-  failed++;
-} else {
-  await measureElf("ssebench", benchOut);
+async function buildAndMeasure(name, file, extra) {
+  const src = join(import.meta.dirname, file);
+  const out = join(prefix, "x86_64", name);
+  const args = ["cc", "-target", "x86_64-linux-musl", "-static", "-O2", ...extra,
+    "-fno-tree-vectorize", "-fno-slp-vectorize", "-DROUNDS=500", src, "-o", out];
+  const cc = spawnSync("zig-0.16", args, { encoding: "utf8" });
+  if (cc.status !== 0) {
+    console.error(`x86_64-jit ${name}: build FAILED\n${cc.stderr ?? ""}`);
+    failed++;
+  } else {
+    await measureElf(name, out);
+  }
 }
+await buildAndMeasure("ssebench", "x86-64-ssebench.c", ["-msse4.1"]);
+await buildAndMeasure("ssebench-f32", "x86-64-ssebench-f32.c", ["-msse2"]);
 
 process.exit(failed === 0 ? 0 : 1);
