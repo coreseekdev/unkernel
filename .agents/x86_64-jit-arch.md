@@ -996,6 +996,26 @@ narrowing, VDBPSADBW, VPALIGNR, VPSHUFHW/LW and VPERMW, and advertised
 AVX512BW. `test/x86-64-ssebench-bw.c` passes native == interpreter ==
 JIT. IFMA/VBMI remain clear.
 
+### Stage 4ae: AVX2 hot-subset translation (2026-12-01)
+
+No ISA or semantic changes. Added `ymm_hi` v128 locals beside the XMM
+locals and translated the lane-wise hot VEX group: moves (128/256 with
+alignment faults), integer/float bitwise, `VPADD/PSUB` B/W/D/Q,
+`VPCMPEQD`, `VPSHUFB`, `VPSHUFD`, `VPERM2I128`, `VINSERT/EXTRACTF128`,
+`VBROADCASTSS`, `VPBROADCASTB`, `VZEROUPPER/VZEROALL`. VEX.128 upper
+zeroing is exact; 256-bit ops are two v128 lane ops; memory forms use
+the existing TLB/fault hand-back path. EVEX is still interpreted.
+
+Measurements: new `test/x86-64-ssebench-avx2loop.c` (20.87M insns)
+interpreter 25.3 MIPS vs JIT 85.4 MIPS, 100.00% compiled; Callgrind
+marginal Ir/guest 259.91 -> 16.58 (0.064, 15.7x); paired CPU median
+B/A 0.159 (0.156-0.172, 6.3x). The broad `ssebench-avx2` fixture is
+only 6.31% compiled (11.98M AVX interpreted) because it exercises ops
+outside the group; JIT is 7% slower there (Callgrind 1.043), which
+bounds the benefit of an incomplete VEX subset. 7-Zip md18 4G: 626.8
+MIPS, 100.00% compiled, 74,452 interpreted (no regression vs the
+615-655 MIPS baseline).
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
