@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifndef WORK
+#define WORK 1
+#endif
+
 __asm__(
 ".text\n"
 ".globl run_avx\n"
@@ -997,7 +1001,8 @@ int main(void) {
     s ^= s << 13; s ^= s >> 17; s ^= s << 5; B[i] = s;
   }
   for (int i = 0; i < 128; i++) scratch[i] = (uint8_t)(i * 37 + 11);
-  size_t n = run_avx(out, A, B, scratch);
+  size_t n = 0;
+  for (int r = 0; r < WORK; r++) n = run_avx(out, A, B, scratch);
   for (size_t i = 0; i < n; i++) h = mix(h ^ out[i]);
   printf("avx2-h=%016llx n=%zu\n", (unsigned long long)h, n);
   return (int)(h & 0xff);

@@ -16,10 +16,13 @@
 //! Supported subset: mov/add/sub/and/or/xor/cmp/test/inc/dec/neg/not/lea,
 //! movzx/movsx/movsxd, shifts by an immediate, cmovcc/setcc, push/pop,
 //! direct call/ret/leave, and direct jmp/jcc, with 8/16/32/64-bit
-//! register and memory operands where the encoding allows them. Everything
-//! else ends the compiled prefix and is handed back to the interpreter
-//! before it, so the tier is always exact. No SSE, x87 or system
-//! instructions, no multiply/divide and no indirect branches.
+//! register and memory operands where the encoding allows them, plus a
+//! narrow SSE and VEX/AVX2 group (lane-wise moves, bitwise, B/W/D/Q
+//! add/sub, compares, shuffles, 128-bit lane insert/extract, broadcasts,
+//! VZEROUPPER/VZEROALL) behind `simd_ok`. Everything else ends the
+//! compiled prefix and is handed back to the interpreter before it, so
+//! the tier is always exact. No x87 or system instructions, no
+//! multiply/divide and no indirect branches.
 //!
 //! Generated function: f(x, cpu, irqp, jl) -> i64, x = &struct kw_regs,
 //! irqp = *irq_pending (or a zero word), jl = the remaining budget in
@@ -649,9 +652,13 @@ const l_pcf = 19;
 /// (0..36) is unchanged. The memory image is Regs.xmm[16][2] (16 bytes).
 const l_xmm0 = 37;
 const n_xmm = 16;
+/// YMM upper 128 bits of XMM0..15, appended after the XMM locals.
+const l_ymm0 = l_xmm0 + n_xmm;
 /// Scratch v128 used by shuffle-self emitters (not guest state).
-const l_vtmp = l_xmm0 + n_xmm;
+const l_vtmp = l_ymm0 + n_xmm;
 const l_vtmp2 = l_vtmp + 1;
+const l_vtmp3 = l_vtmp2 + 1;
+const l_vtmp4 = l_vtmp3 + 1;
 const l_idx = 36; // i32
 const n_i64_locals = 32; // locals 4..35
 
@@ -1080,6 +1087,39 @@ fn setXmm(e: *Emit, i: u4) void {
     e.uleb(xmmOff(i));
 }
 
+inline fn ymmLocal(i: u4) u32 {
+    return @as(u32, l_ymm0) + @as(u32, i);
+}
+
+inline fn ymmOff(i: u4) u64 {
+    return @offsetOf(Regs, "ymm_hi") + @as(u64, i) * 16;
+}
+
+fn getYmm(e: *Emit, i: u4) void {
+    e.get(l_x);
+    e.op(0xfd);
+    e.uleb(0x00);
+    e.uleb(0);
+    e.uleb(ymmOff(i));
+    e.set(ymmLocal(i));
+}
+
+fn setYmm(e: *Emit, i: u4) void {
+    e.get(l_x);
+    e.get(ymmLocal(i));
+    e.op(0xfd);
+    e.uleb(0x0b);
+    e.uleb(0);
+    e.uleb(ymmOff(i));
+}
+
+fn zeroV128Local(e: *Emit, local: u32) void {
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.set(local);
+}
+
 /// Pop the value on the stack into register `r` with x86 write semantics
 /// (8/16-bit partial writes keep the rest, 32-bit writes zero-extend).
 fn setReg(e: *Emit, r: u4, sz: u8, rex: bool) void {
@@ -1217,6 +1257,52 @@ pub fn supported(ins: *const Insn) bool {
                 .addss, .subss, .mulss, .divss, .sqrtss, .minss, .maxss, .roundss, .cvtsi2ss, .cvttss2si, .cvtss2si, .cvtss2sd, .cvtsd2ss => table_ok and scalar_float_jit,
                 .andps, .andnps, .orps, .xorps => true,
                 .lddqu => ins.mem,
+                else => false,
+            };
+        },
+        .avx => blk: {
+            if (!simd_ok) break :blk false;
+            const sub: decode.Avx = @enumFromInt(ins.aux);
+            break :blk switch (sub) {
+                .vzeroupper,
+                .vzeroall,
+                .vmovups_load,
+                .vmovups_store,
+                .vmovupd_load,
+                .vmovupd_store,
+                .vmovaps_load,
+                .vmovaps_store,
+                .vmovapd_load,
+                .vmovapd_store,
+                .vmovdqu_load,
+                .vmovdqu_store,
+                .vmovdqa_load,
+                .vmovdqa_store,
+                .vpxor,
+                .vpand,
+                .vpor,
+                .vandps,
+                .vorps,
+                .vxorps,
+                .vpaddb,
+                .vpaddw,
+                .vpaddd,
+                .vpaddq,
+                .vpsubb,
+                .vpsubw,
+                .vpsubd,
+                .vpsubq,
+                .vpcmpeqd,
+                .vpshufb,
+                .vpshufd,
+                .vperm2i128,
+                .vinsertf128,
+                .vinserti128,
+                .vextractf128,
+                .vextracti128,
+                .vbroadcastss,
+                .vpbroadcastb,
+                => true,
                 else => false,
             };
         },
@@ -1935,17 +2021,23 @@ fn memLoad128(e: *Emit) void {
     e.uleb(0);
 }
 
-/// 16-byte fast-path store of XMM `src` to l_va (after tlbWriteCheck).
-fn memStore128(e: *Emit, src: u4) void {
+/// 16-byte fast-path store of the v128 local `src` to l_va (after
+/// tlbWriteCheck).
+fn memStore128L(e: *Emit, src: u32) void {
     e.get(l_e);
     e.mem(W.i64_load, 3, tlb_w_off + 8);
     e.get(l_va);
     e.op(W.i64_add);
-    e.get(xmmLocal(src));
+    e.get(src);
     e.op(0xfd);
     e.uleb(0x0b);
     e.uleb(0);
     e.uleb(0);
+}
+
+/// 16-byte fast-path store of XMM `src` to l_va (after tlbWriteCheck).
+fn memStore128(e: *Emit, src: u4) void {
+    memStore128L(e, xmmLocal(src));
 }
 
 /// Store l_val to l_va (after tlbWriteCheck).
@@ -2944,6 +3036,363 @@ fn emitSseRoundSs(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.set(l_b);
     sseCallF32(e, NF.roundss, l_a, l_b);
     ssePutLane0(e, ins.reg, l_t0);
+}
+
+// ---- AVX / AVX2 (VEX) ------------------------------------------------------------
+//
+// A YMM register is XMM low (v128 local) + ymm_hi (v128 local). VEX.128
+// writes the low half and zeroes the upper; VEX.256 writes both. The
+// translated subset is lane-wise, so 256-bit ops are two v128 ops.
+
+fn avxAlignCheck(e: *Emit, pc: u64, is_store: bool, mask: u64) void {
+    e.get(l_va);
+    e.k64(mask);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.open(W.@"if", W.void_t);
+    handBack(e, pc, if (is_store) kind_hb_write else kind_hb_read);
+    e.close();
+}
+
+/// Load the r/m operand (16 or 32 bytes) into the given v128 locals. Memory
+/// straddles and TLB misses hand back before any state change.
+fn avxRmLocals(e: *Emit, ins: *const Insn, pc: u64, next: u64, hi: bool, lo: u32, hi_loc: u32, aligned: bool) void {
+    if (!ins.mem) {
+        e.get(xmmLocal(ins.rm));
+        e.set(lo);
+        if (hi) {
+            e.get(ymmLocal(ins.rm));
+            e.set(hi_loc);
+        }
+        return;
+    }
+    emitEa(e, ins, next, true);
+    e.set(l_va);
+    const bytes: u8 = if (hi) 32 else 16;
+    if (aligned) avxAlignCheck(e, pc, false, bytes - 1);
+    tlbRead(e, pc, bytes);
+    memLoad128(e);
+    e.set(lo);
+    if (hi) {
+        e.get(l_va);
+        e.k64(16);
+        e.op(W.i64_add);
+        e.set(l_va);
+        memLoad128(e);
+        e.set(hi_loc);
+    }
+}
+
+/// Store the given v128 locals to the r/m operand.
+fn avxStoreRm(e: *Emit, ins: *const Insn, pc: u64, next: u64, hi: bool, lo: u32, hi_loc: u32, aligned: bool) void {
+    if (!ins.mem) {
+        e.get(lo);
+        e.set(xmmLocal(ins.rm));
+        if (hi) {
+            e.get(hi_loc);
+            e.set(ymmLocal(ins.rm));
+        } else zeroV128Local(e, ymmLocal(ins.rm));
+        return;
+    }
+    emitEa(e, ins, next, true);
+    e.set(l_va);
+    const bytes: u8 = if (hi) 32 else 16;
+    if (aligned) avxAlignCheck(e, pc, true, bytes - 1);
+    tlbWriteCheck(e, pc, bytes);
+    memStore128L(e, lo);
+    if (hi) {
+        e.get(l_va);
+        e.k64(16);
+        e.op(W.i64_add);
+        e.set(l_va);
+        memStore128L(e, hi_loc);
+    }
+}
+
+/// Lane-wise binary op: dst = vvvv OP r/m, with an exact upper-zero for
+/// VEX.128. `op` is the wasm SIMD subopcode.
+fn emitAvxLaneBin(e: *Emit, ins: *const Insn, pc: u64, next: u64, op: u32) void {
+    const hi = ins.vex_l;
+    const dst = ins.reg;
+    var b_lo: u32 = xmmLocal(ins.rm);
+    var b_hi: u32 = ymmLocal(ins.rm);
+    if (ins.mem) {
+        avxRmLocals(e, ins, pc, next, hi, l_vtmp, l_vtmp2, false);
+        b_lo = l_vtmp;
+        b_hi = l_vtmp2;
+    }
+    e.get(xmmLocal(ins.vvvv));
+    e.get(b_lo);
+    e.op(0xfd);
+    e.uleb(op);
+    e.set(xmmLocal(dst));
+    if (hi) {
+        e.get(ymmLocal(ins.vvvv));
+        e.get(b_hi);
+        e.op(0xfd);
+        e.uleb(op);
+        e.set(ymmLocal(dst));
+    } else zeroV128Local(e, ymmLocal(dst));
+}
+
+fn avxSwizzle(e: *Emit) void {
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&mask8f);
+    e.op(0xfd);
+    e.uleb(0x4e); // v128.and
+    e.op(0xfd);
+    e.uleb(0x0e); // i8x16.swizzle
+}
+
+/// VPShufB: dst = vvvv shuffled by the r/m byte indices, per 128-bit lane.
+fn emitAvxPshufb(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const hi = ins.vex_l;
+    const dst = ins.reg;
+    var b_lo: u32 = xmmLocal(ins.rm);
+    var b_hi: u32 = ymmLocal(ins.rm);
+    if (ins.mem) {
+        avxRmLocals(e, ins, pc, next, hi, l_vtmp, l_vtmp2, false);
+        b_lo = l_vtmp;
+        b_hi = l_vtmp2;
+    }
+    e.get(xmmLocal(ins.vvvv));
+    e.get(b_lo);
+    avxSwizzle(e);
+    e.set(xmmLocal(dst));
+    if (hi) {
+        e.get(ymmLocal(ins.vvvv));
+        e.get(b_hi);
+        avxSwizzle(e);
+        e.set(ymmLocal(dst));
+    } else zeroV128Local(e, ymmLocal(dst));
+}
+
+/// Lane-wise single-source shuffle (VPSHUFD): dst = shuffle(r/m, imm).
+fn emitAvxShuf(e: *Emit, ins: *const Insn, pc: u64, next: u64, mask: [16]u8) void {
+    const hi = ins.vex_l;
+    const dst = ins.reg;
+    var b_lo: u32 = xmmLocal(ins.rm);
+    var b_hi: u32 = ymmLocal(ins.rm);
+    if (ins.mem) {
+        avxRmLocals(e, ins, pc, next, hi, l_vtmp, l_vtmp2, false);
+        b_lo = l_vtmp;
+        b_hi = l_vtmp2;
+    }
+    e.get(b_lo);
+    e.get(b_lo);
+    e.op(0xfd);
+    e.uleb(0x0d); // i8x16.shuffle
+    e.ops(&mask);
+    e.set(xmmLocal(dst));
+    if (hi) {
+        e.get(b_hi);
+        e.get(b_hi);
+        e.op(0xfd);
+        e.uleb(0x0d);
+        e.ops(&mask);
+        e.set(ymmLocal(dst));
+    } else zeroV128Local(e, ymmLocal(dst));
+}
+
+fn avxCopyPick(e: *Emit, sel: u8, a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u32, out: u32) void {
+    e.get(switch (sel) {
+        0 => a_lo,
+        1 => a_hi,
+        2 => b_lo,
+        else => b_hi,
+    });
+    e.set(out);
+}
+
+/// VPERM2I128: cross-lane select of a/b halves, zeroing per imm3/imm7.
+fn emitAvxPerm2(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const dst = ins.reg;
+    const a_lo = xmmLocal(ins.vvvv);
+    const a_hi = ymmLocal(ins.vvvv);
+    var b_lo: u32 = xmmLocal(ins.rm);
+    var b_hi: u32 = ymmLocal(ins.rm);
+    if (ins.mem) {
+        avxRmLocals(e, ins, pc, next, true, l_vtmp, l_vtmp2, false);
+        b_lo = l_vtmp;
+        b_hi = l_vtmp2;
+    }
+    const imm: u8 = @truncate(ins.imm);
+    if (imm & 0x08 != 0) zeroV128Local(e, l_vtmp3) else avxCopyPick(e, imm & 3, a_lo, a_hi, b_lo, b_hi, l_vtmp3);
+    if (imm & 0x80 != 0) zeroV128Local(e, l_vtmp4) else avxCopyPick(e, (imm >> 4) & 3, a_lo, a_hi, b_lo, b_hi, l_vtmp4);
+    e.get(l_vtmp3);
+    e.set(xmmLocal(dst));
+    e.get(l_vtmp4);
+    e.set(ymmLocal(dst));
+}
+
+/// VINSERTF128/VINSERTI128: insert a 128-bit lane from r/m into vvvv.
+fn emitAvxInsert(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const dst = ins.reg;
+    const a_lo = xmmLocal(ins.vvvv);
+    const a_hi = ymmLocal(ins.vvvv);
+    var b: u32 = xmmLocal(ins.rm);
+    if (ins.mem) {
+        avxRmLocals(e, ins, pc, next, false, l_vtmp, l_vtmp2, false);
+        b = l_vtmp;
+    }
+    if (ins.imm & 1 == 0) {
+        e.get(b);
+        e.set(l_vtmp3);
+        e.get(a_hi);
+        e.set(l_vtmp4);
+    } else {
+        e.get(a_lo);
+        e.set(l_vtmp3);
+        e.get(b);
+        e.set(l_vtmp4);
+    }
+    e.get(l_vtmp3);
+    e.set(xmmLocal(dst));
+    e.get(l_vtmp4);
+    e.set(ymmLocal(dst));
+}
+
+/// VEXTRACTF128/VEXTRACTI128: write one 128-bit lane to r/m (upper zeroed
+/// for a register destination).
+fn emitAvxExtract(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const src = ins.reg;
+    const lane: u32 = if (ins.imm & 1 == 0) xmmLocal(src) else ymmLocal(src);
+    e.get(lane);
+    e.set(l_vtmp3);
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbWriteCheck(e, pc, 16);
+        memStore128L(e, l_vtmp3);
+    } else {
+        e.get(l_vtmp3);
+        e.set(xmmLocal(ins.rm));
+        zeroV128Local(e, ymmLocal(ins.rm));
+    }
+}
+
+fn avxSplatBcast(e: *Emit, ins: *const Insn, hi: bool) void {
+    const dst = ins.reg;
+    e.op(0xfd);
+    e.uleb(0x11); // i32x4.splat
+    e.set(l_vtmp3);
+    e.get(l_vtmp3);
+    e.set(xmmLocal(dst));
+    if (hi) {
+        e.get(l_vtmp3);
+        e.set(ymmLocal(dst));
+    } else zeroV128Local(e, ymmLocal(dst));
+}
+
+/// VBROADCASTSS: broadcast the low 32 bits of r/m to all dword lanes.
+fn emitAvxBcast32(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 4);
+        memLoad(e, 4);
+        e.op(W.i32_wrap);
+    } else {
+        e.get(xmmLocal(ins.rm));
+        e.op(0xfd);
+        e.uleb(0x1b); // i32x4.extract_lane
+        e.uleb(0);
+    }
+    avxSplatBcast(e, ins, ins.vex_l);
+}
+
+/// VBROADCASTB: broadcast the low byte of r/m to all byte lanes.
+fn emitAvxBcast8(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 1);
+        memLoad(e, 1);
+        e.op(W.i32_wrap);
+    } else {
+        e.get(xmmLocal(ins.rm));
+        e.op(0xfd);
+        e.uleb(0x16); // i8x16.extract_lane_u
+        e.uleb(0);
+    }
+    e.k32(0x01010101);
+    e.op(0x6c); // i32.mul
+    avxSplatBcast(e, ins, ins.vex_l);
+}
+
+fn emitAvxZero(e: *Emit, all: bool) void {
+    var i: u4 = 0;
+    while (true) {
+        if (all) zeroV128Local(e, xmmLocal(i));
+        zeroV128Local(e, ymmLocal(i));
+        if (i == 15) break;
+        i += 1;
+    }
+    const bases = [_]u64{ @offsetOf(Regs, "zmm_hi256"), @offsetOf(Regs, "zmm_hi384") };
+    for (bases) |base| {
+        i = 0;
+        while (true) {
+            e.get(l_x);
+            e.k64(base + @as(u64, i) * 16);
+            e.op(W.i64_add);
+            e.op(0xfd);
+            e.uleb(0x0c);
+            e.ops(&zero16);
+            e.op(0xfd);
+            e.uleb(0x0b);
+            e.uleb(0);
+            e.uleb(0);
+            if (i == 15) break;
+            i += 1;
+        }
+    }
+}
+
+fn emitAvx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sub: decode.Avx = @enumFromInt(ins.aux);
+    const hi = ins.vex_l;
+    const dst = ins.reg;
+    const aligned = sub == .vmovaps_load or sub == .vmovaps_store or
+        sub == .vmovapd_load or sub == .vmovapd_store or
+        sub == .vmovdqa_load or sub == .vmovdqa_store;
+    switch (sub) {
+        .vzeroupper => emitAvxZero(e, false),
+        .vzeroall => emitAvxZero(e, true),
+        .vmovups_load, .vmovupd_load, .vmovdqu_load, .vmovaps_load, .vmovapd_load, .vmovdqa_load => {
+            avxRmLocals(e, ins, pc, next, hi, l_vtmp3, l_vtmp4, aligned);
+            e.get(l_vtmp3);
+            e.set(xmmLocal(dst));
+            if (hi) {
+                e.get(l_vtmp4);
+                e.set(ymmLocal(dst));
+            } else zeroV128Local(e, ymmLocal(dst));
+        },
+        .vmovups_store, .vmovupd_store, .vmovdqu_store, .vmovaps_store, .vmovapd_store, .vmovdqa_store => {
+            avxStoreRm(e, ins, pc, next, hi, xmmLocal(dst), ymmLocal(dst), aligned);
+        },
+        .vpxor, .vxorps => emitAvxLaneBin(e, ins, pc, next, 0x51),
+        .vpand, .vandps => emitAvxLaneBin(e, ins, pc, next, 0x4e),
+        .vpor, .vorps => emitAvxLaneBin(e, ins, pc, next, 0x50),
+        .vpaddb => emitAvxLaneBin(e, ins, pc, next, 0x6e),
+        .vpaddw => emitAvxLaneBin(e, ins, pc, next, 0x8e),
+        .vpaddd => emitAvxLaneBin(e, ins, pc, next, 0xae),
+        .vpaddq => emitAvxLaneBin(e, ins, pc, next, 0xce),
+        .vpsubb => emitAvxLaneBin(e, ins, pc, next, 0x71),
+        .vpsubw => emitAvxLaneBin(e, ins, pc, next, 0x91),
+        .vpsubd => emitAvxLaneBin(e, ins, pc, next, 0xb1),
+        .vpsubq => emitAvxLaneBin(e, ins, pc, next, 0xd1),
+        .vpcmpeqd => emitAvxLaneBin(e, ins, pc, next, 0x37),
+        .vpshufb => emitAvxPshufb(e, ins, pc, next),
+        .vpshufd => emitAvxShuf(e, ins, pc, next, pshufdMask(@truncate(ins.imm))),
+        .vperm2i128 => emitAvxPerm2(e, ins, pc, next),
+        .vinsertf128, .vinserti128 => emitAvxInsert(e, ins, pc, next),
+        .vextractf128, .vextracti128 => emitAvxExtract(e, ins, pc, next),
+        .vbroadcastss => emitAvxBcast32(e, ins, pc, next),
+        .vpbroadcastb => emitAvxBcast8(e, ins, pc, next),
+        else => unreachable,
+    }
 }
 
 fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -4043,6 +4492,7 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
         .setcc => emitSetcc(e, ins, pc, next),
         .bswap => emitBswap(e, ins),
         .sse => emitSse(e, ins, pc, next),
+        .avx => emitAvx(e, ins, pc, next),
         .crc32 => emitCrc32(e, ins, pc, next),
         .push => emitPush(e, ins, pc),
         .pop => emitPop(e, ins, pc),
@@ -4171,6 +4621,8 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     var gprs_w: u16 = 0;
     var xmm_r: u16 = 0;
     var xmm_w: u16 = 0;
+    var ymm_r: u16 = 0;
+    var ymm_w: u16 = 0;
     var uses_helper = false;
     var flags_read = false;
     var flags_write = false;
@@ -4359,6 +4811,29 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 if (ins.has_base) gprs |= @as(u16, 1) << ins.base;
                 if (ins.has_index) gprs |= @as(u16, 1) << ins.index;
             }
+        } else if (ins.op == .avx) {
+            const sub: decode.Avx = @enumFromInt(ins.aux);
+            if (sub == .vzeroupper or sub == .vzeroall) {
+                xmm_r |= 0xffff;
+                xmm_w |= 0xffff;
+                ymm_r |= 0xffff;
+                ymm_w |= 0xffff;
+            } else {
+                var rbits: u16 = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
+                var wbits: u16 = @as(u16, 1) << ins.reg;
+                if (!ins.mem) {
+                    rbits |= @as(u16, 1) << ins.rm;
+                    wbits |= @as(u16, 1) << ins.rm;
+                }
+                xmm_r |= rbits;
+                xmm_w |= wbits;
+                ymm_r |= rbits;
+                ymm_w |= wbits;
+            }
+            if (ins.mem) {
+                if (ins.has_base) gprs |= @as(u16, 1) << ins.base;
+                if (ins.has_index) gprs |= @as(u16, 1) << ins.index;
+            }
         } else if (ins.has_modrm) {
             markGpr(&gprs, ins, ins.reg, false);
             if (ins.mem) {
@@ -4433,7 +4908,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     // locals: 32 i64 (4..35), 1 i32 (36), and the 16 reserved v128
     // (37..52) only when this module actually touches an XMM register.
     if (simd_ok and (xmm_r | xmm_w) != 0) {
-        e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm + 2, W.v128_t });
+        e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm * 2 + 4, W.v128_t });
     } else {
         e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });
     }
@@ -4464,6 +4939,12 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
         var xi: usize = 0;
         while (xi < 16) : (xi += 1) {
             if ((xmm_r | xmm_w) & (@as(u16, 1) << @intCast(xi)) != 0) getXmm(&e, @intCast(xi));
+        }
+    }
+    if (simd_ok and (ymm_r | ymm_w) != 0) {
+        var yi: usize = 0;
+        while (yi < 16) : (yi += 1) {
+            if ((ymm_r | ymm_w) & (@as(u16, 1) << @intCast(yi)) != 0) getYmm(&e, @intCast(yi));
         }
     }
     if (need_fs) {
@@ -4551,6 +5032,12 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
         var xi: usize = 0;
         while (xi < 16) : (xi += 1) {
             if (xmm_w & (@as(u16, 1) << @intCast(xi)) != 0) setXmm(&e, @intCast(xi));
+        }
+    }
+    if (simd_ok and (ymm_r | ymm_w) != 0) {
+        var yi: usize = 0;
+        while (yi < 16) : (yi += 1) {
+            if (ymm_w & (@as(u16, 1) << @intCast(yi)) != 0) setYmm(&e, @intCast(yi));
         }
     }
     if (flags_write) {
