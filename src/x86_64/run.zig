@@ -681,7 +681,7 @@ pub fn stopEvent(cpu: *Cpu, kind: core.Kind, tier: StopTier, block_pc: u64) u32 
 
 pub fn cpuInit(cpu: *Cpu) void {
     kwemu.cpuInit(cpu);
-    cpu.priv.x86_64.xcr0 = 7; // x87 | SSE | AVX, as the OS would enable
+    cpu.priv.x86_64.xcr0 = 0xe7; // x87|SSE|AVX|opmask|ZMM_Hi256|Hi16_ZMM
     if (comptime jit.enabled) {
         jit.releaseAll();
         jit.init();

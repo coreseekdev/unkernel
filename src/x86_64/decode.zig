@@ -422,6 +422,8 @@ pub const Evex2 = enum(u8) {
     bcast,
     pshufb,
     pshufd,
+    gather,
+    scatter,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -1412,12 +1414,14 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 bcast_elem = if (pd) 8 else 4;
                 matched = true;
             },
-            0x5a, 0x5b, 0xe6, 0x79, 0x7a, 0x7b => {
+            0x5a, 0x5b, 0xe6, 0x78, 0x79, 0x7a, 0x7b => {
                 var src_e: u8 = 4;
                 var dst_e: u8 = 4;
                 var f: u8 = 0;
                 var round = true;
                 var sae = false;
+                var no_mask = false;
+                var scalar_tuple: u8 = 0;
                 var found = true;
                 switch (op) {
                     0x5a => {
@@ -1472,6 +1476,25 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                             f = 14; // pd2udq
                             src_e = 8;
                             dst_e = 4;
+                        } else if (pp == 2 or pp == 3) {
+                            const ss = pp == 2;
+                            f = if (ss) (if (w) 20 else 19) else (if (w) 22 else 21);
+                            src_e = if (ss) 4 else 8;
+                            dst_e = if (w) 8 else 4;
+                            round = false;
+                            no_mask = true;
+                            scalar_tuple = src_e;
+                        } else found = false;
+                    },
+                    0x78 => {
+                        if (pp == 2 or pp == 3) {
+                            const ss = pp == 2;
+                            f = if (ss) (if (w) 24 else 23) else (if (w) 26 else 25);
+                            src_e = if (ss) 4 else 8;
+                            dst_e = if (w) 8 else 4;
+                            round = false;
+                            no_mask = true;
+                            scalar_tuple = src_e;
                         } else found = false;
                     },
                     0x7a => {
@@ -1492,6 +1515,14 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                             f = 10; // pd2qq
                             src_e = 8;
                             dst_e = 8;
+                        } else if (pp == 2 or pp == 3) {
+                            const ss = pp == 2;
+                            f = if (ss) (if (w) 17 else 15) else (if (w) 18 else 16);
+                            src_e = if (w) 8 else 4;
+                            dst_e = if (ss) 4 else 8;
+                            round = false;
+                            no_mask = true;
+                            scalar_tuple = src_e;
                         } else found = false;
                     },
                     else => found = false,
@@ -1503,8 +1534,12 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 tuple_bytes = @intCast(((@as(u16, 16) << @as(u4, @intCast(ll0))) / mx) * src_e);
                 allow_round = round;
                 allow_sae = sae;
-                allow_bcast = true;
+                allow_bcast = !no_mask;
                 bcast_elem = src_e;
+                if (no_mask) {
+                    mask_forbidden = true;
+                    tuple_bytes = scalar_tuple;
+                }
                 matched = true;
             },
             0x51 => {
@@ -1892,6 +1927,20 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 tuple_bytes = if (form == 1 or form == 3) 8 else 4;
                 matched = true;
             },
+            0x90, 0x91, 0x92, 0x93, 0xa0, 0xa1, 0xa2, 0xa3 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                if (!ins.mem or !ins.sib or !ins.has_index) return common.invalid(d.s, d.raw);
+                if (ins.evex_v != 0) return common.invalid(d.s, d.raw);
+                const sc = op >= 0xa0;
+                const idx8 = op == 0x93 or op == 0x91 or op == 0xa3 or op == 0xa1;
+                form = (@as(u8, @intFromBool(sc)) << 3) |
+                    (@as(u8, @intFromBool(w)) << 1) |
+                    @as(u8, @intFromBool(idx8));
+                if (ins.evex_reg == ins.sib_index) return common.invalid(d.s, d.raw);
+                evex2 = if (sc) .scatter else .gather;
+                tuple_bytes = if (w) 8 else 4;
+                matched = true;
+            },
             0x04 => {
                 if (pp != 1 or w) return common.invalid(d.s, d.raw);
                 form = 1;
@@ -2012,6 +2061,8 @@ fn evexOp(d: *Dec) common.DecodeError!void {
         if ((e == .expand or e == .compress or e == .bcast or e == .pshufd) and ins.evex_v != 0)
             return common.invalid(d.s, d.raw);
         if (e == .perm and (form == 4 or form == 5 or (form >= 18 and form <= 21)) and ins.evex_v != 0)
+            return common.invalid(d.s, d.raw);
+        if ((e == .gather or e == .scatter) and (z or !ins.mem))
             return common.invalid(d.s, d.raw);
     }
     if (mask_forbidden) {

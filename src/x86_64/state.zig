@@ -89,7 +89,7 @@ pub const Priv = extern struct {
     stop_block: u64 = 0,
     /// XCR0 (XGETBV/XSETBV): x87 | SSE | AVX by default, so AVX user code
     /// runs after the CPUID advertisement. Emulator-private.
-    xcr0: u64 = 7,
+    xcr0: u64 = 0xe7,
 };
 
 /// Epoch of the decoded-block cache in src/x86_64/run.zig. That cache is a
