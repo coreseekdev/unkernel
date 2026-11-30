@@ -49,7 +49,15 @@ comptime {
     std.debug.assert(@offsetOf(Regs, "fip") == 616);
     std.debug.assert(@offsetOf(Regs, "fdp") == 624);
     std.debug.assert(@offsetOf(Regs, "ymm_hi") == 640);
-    std.debug.assert(@sizeOf(Regs) == 896);
+    for (.{ "ymm_hi", "zmm_hi256", "zmm_hi384", "zmm16_lo", "zmm16_hi", "k" }) |f| {
+        std.debug.assert(@offsetOf(Regs, f) == @offsetOf(H, f));
+    }
+    std.debug.assert(@offsetOf(Regs, "zmm_hi256") == 896);
+    std.debug.assert(@offsetOf(Regs, "zmm_hi384") == 1408);
+    std.debug.assert(@offsetOf(Regs, "zmm16_lo") == 1920);
+    std.debug.assert(@offsetOf(Regs, "zmm16_hi") == 2176);
+    std.debug.assert(@offsetOf(Regs, "k") == 2432);
+    std.debug.assert(@sizeOf(Regs) == 2496);
     std.debug.assert(kw_h.KW_ABI_VERSION == kwemu.abi_version);
 }
 
