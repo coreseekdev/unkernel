@@ -132,6 +132,7 @@ pub const Op = enum(u8) {
     xsavec,
     xsaves,
     xrstors,
+    evex2,
 };
 
 /// BMI1/BMI2 sub-ops (VEX-encoded; see vexOp).
@@ -397,6 +398,22 @@ pub const Avx = enum(u8) {
     evex_int,
     evex_cmpk,
     kmask,
+};
+
+/// AVX-512 Stage 2 sub-ops (EVEX; unadvertised).
+pub const Evex2 = enum(u8) {
+    blendm,
+    pmovn,
+    pmovext,
+    pmovm,
+    shifti,
+    shiftr,
+    shiftv,
+    ternlog,
+    abs_,
+    sat,
+    madd,
+    sqrt,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -1287,10 +1304,11 @@ pub fn one(s: common.St, out: *Insn) common.DecodeError!void {
     d.finish();
 }
 
-/// EVEX front end (AVX-512 Stage 1; unadvertised). Decodes the prefix,
-/// full-vector disp8*N, masking/zeroing, broadcast and embedded rounding for
-/// a deliberately small subset: moves, packed FP/integer arithmetic,
-/// mask-destination compares and the opmask instructions (VEX).
+/// EVEX front end (AVX-512 Stage 2; unadvertised). Decodes the prefix,
+/// tuple scaling, masking, broadcast and embedded rounding/SAE for moves,
+/// packed FP/integer arithmetic, compares (vector and mask destinations),
+/// blends, narrowing/widening moves, shifts/rotates, ternary logic and the
+/// opmask instructions (VEX).
 fn evexOp(d: *Dec) common.DecodeError!void {
     const ins = d.ins;
     if (ins.pfx.opsz16 or ins.pfx.rep != 0 or ins.pfx.rex != 0 or ins.pfx.lock)
@@ -1325,12 +1343,17 @@ fn evexOp(d: *Dec) common.DecodeError!void {
     ins.evex_rm = if (ins.md == 3) @as(u8, ins.rm) | (@as(u8, @intFromBool(x)) << 4) else ins.rm;
 
     var avx: Avx = undefined;
+    var evex2: ?Evex2 = null;
     var form: u8 = 0;
     var is_mov = false;
     var allow_round = false;
+    var allow_sae = false;
     var allow_bcast = false;
     var is_cmpk = false;
+    var mask_forbidden = false;
+    var need_imm = false;
     var bcast_elem: u8 = 0;
+    var tuple_bytes: u16 = 0;
     var matched = false;
 
     if (map == 1) {
@@ -1351,9 +1374,9 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 const aligned = op == 0x28 or op == 0x29;
                 const base: u8 = if (aligned) 4 else 2;
                 if (pp == 0 and !w) {
-                    form = base; // PS
+                    form = base;
                 } else if (pp == 1 and w) {
-                    form = base + 1; // PD
+                    form = base + 1;
                 } else return common.invalid(d.s, d.raw);
                 avx = if (op == 0x28 or op == 0x10) .evex_mov_load else .evex_mov_store;
                 is_mov = true;
@@ -1381,28 +1404,55 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 bcast_elem = if (pd) 8 else 4;
                 matched = true;
             },
+            0x51 => {
+                if (pp == 0 and !w) {
+                    form = 0;
+                } else if (pp == 1 and w) {
+                    form = 1;
+                } else return common.invalid(d.s, d.raw);
+                evex2 = .sqrt;
+                allow_round = true;
+                allow_bcast = true;
+                bcast_elem = if (w) 8 else 4;
+                matched = true;
+            },
+            0xc2 => {
+                if (pp == 0 and !w) {
+                    form = 4;
+                    bcast_elem = 4;
+                } else if (pp == 1 and w) {
+                    form = 5;
+                    bcast_elem = 8;
+                } else return common.invalid(d.s, d.raw);
+                avx = .evex_cmpk;
+                is_cmpk = true;
+                allow_sae = true;
+                allow_bcast = true;
+                need_imm = true;
+                matched = true;
+            },
             0xfe, 0xd4, 0xfa, 0xfb, 0xdb, 0xeb, 0xef => {
                 if (pp != 1) return common.invalid(d.s, d.raw);
                 form = switch (op) {
                     0xfe => blk: {
                         if (w) return common.invalid(d.s, d.raw);
-                        break :blk 0; // paddd
+                        break :blk 0;
                     },
                     0xd4 => blk: {
                         if (!w) return common.invalid(d.s, d.raw);
-                        break :blk 1; // paddq
+                        break :blk 1;
                     },
                     0xfa => blk: {
                         if (w) return common.invalid(d.s, d.raw);
-                        break :blk 2; // psubd
+                        break :blk 2;
                     },
                     0xfb => blk: {
                         if (!w) return common.invalid(d.s, d.raw);
-                        break :blk 3; // psubq
+                        break :blk 3;
                     },
-                    0xdb => 4 + @as(u8, @intFromBool(w)), // pandd/q
-                    0xeb => 6 + @as(u8, @intFromBool(w)), // pord/q
-                    else => 8 + @as(u8, @intFromBool(w)), // pxord/q
+                    0xdb => 4 + @as(u8, @intFromBool(w)),
+                    0xeb => 6 + @as(u8, @intFromBool(w)),
+                    else => 8 + @as(u8, @intFromBool(w)),
                 };
                 avx = .evex_int;
                 allow_bcast = true;
@@ -1425,31 +1475,268 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 bcast_elem = 4;
                 matched = true;
             },
+            0x71, 0x72, 0x73 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const opx = ins.opx;
+                if (op == 0x72 and (opx == 0 or opx == 1)) {
+                    const o: u8 = if (opx == 1) 3 else 4;
+                    const wid: u8 = 2 + @as(u8, @intFromBool(w));
+                    form = o | (wid << 4);
+                    allow_bcast = true;
+                    bcast_elem = if (w) 8 else 4;
+                } else {
+                    const wid: u8 = switch (op) {
+                        0x71 => blk: {
+                            if (w) return common.invalid(d.s, d.raw);
+                            break :blk 1;
+                        },
+                        0x72 => blk: {
+                            if (w) return common.invalid(d.s, d.raw);
+                            break :blk 2;
+                        },
+                        else => blk: {
+                            if (!w) return common.invalid(d.s, d.raw);
+                            break :blk 3;
+                        },
+                    };
+                    const o: u8 = switch (opx) {
+                        6 => 0,
+                        2 => 1,
+                        4 => if (op == 0x73 and !w) return common.invalid(d.s, d.raw) else 2,
+                        else => return common.invalid(d.s, d.raw),
+                    };
+                    form = o | (wid << 4);
+                    allow_bcast = true;
+                    bcast_elem = @as(u8, 1) << @as(u3, @intCast(wid));
+                }
+                evex2 = .shifti;
+                need_imm = true;
+                matched = true;
+            },
+            0xf1, 0xf2, 0xf3, 0xd1, 0xd2, 0xd3, 0xe1, 0xe2 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const wid: u8 = switch (op) {
+                    0xf1, 0xd1, 0xe1 => 1,
+                    0xf2, 0xd2 => 2,
+                    0xe2 => if (w) 3 else 2,
+                    else => 3,
+                };
+                if (w != (wid == 3)) return common.invalid(d.s, d.raw);
+                const o: u8 = switch (op) {
+                    0xf1, 0xf2, 0xf3 => 0,
+                    0xd1, 0xd2, 0xd3 => 1,
+                    else => 2,
+                };
+                form = o | (wid << 4);
+                evex2 = .shiftr;
+                matched = true;
+            },
+            0xec, 0xed, 0xdc, 0xdd, 0xe8, 0xe9, 0xd8, 0xd9 => {
+                if (pp != 1 or w) return common.invalid(d.s, d.raw);
+                form = switch (op) {
+                    0xec => 0, // addsb
+                    0xed => 1, // addsw
+                    0xdc => 2, // addusb
+                    0xdd => 3, // addusw
+                    0xe8 => 4, // subsb
+                    0xe9 => 5, // subsw
+                    0xd8 => 6, // subusb
+                    else => 7, // subusw
+                };
+                evex2 = .sat;
+                matched = true;
+            },
+            0xf5 => {
+                if (pp != 1 or w) return common.invalid(d.s, d.raw);
+                form = 0;
+                evex2 = .madd;
+                matched = true;
+            },
             else => {},
         }
     } else if (map == 2) {
         switch (op) {
-            0x40, 0x39, 0x3b, 0x3d, 0x3f => {
+            0x27, 0x26 => {
+                if (pp != 1 and pp != 2) return common.invalid(d.s, d.raw);
+                const nm = pp == 2;
+                if (op == 0x27) {
+                    form = if (w) (if (nm) 19 else 15) else (if (nm) 18 else 14);
+                    bcast_elem = if (w) 8 else 4;
+                    allow_bcast = true;
+                } else {
+                    form = if (w) (if (nm) 21 else 17) else (if (nm) 20 else 16);
+                    bcast_elem = if (w) 2 else 1;
+                }
+                avx = .evex_cmpk;
+                is_cmpk = true;
+                matched = true;
+            },
+            0x65, 0x64, 0x66 => {
                 if (pp != 1) return common.invalid(d.s, d.raw);
                 const base: u8 = switch (op) {
-                    0x40 => 10, // pmull
-                    0x39 => 12, // pmins
-                    0x3b => 14, // pminu
-                    0x3d => 16, // pmaxs
-                    else => 18, // pmaxu
+                    0x65 => 0, // float blend
+                    0x64 => 2, // d/q blend
+                    else => 4, // b/w blend
+                };
+                form = base + @as(u8, @intFromBool(w));
+                evex2 = .blendm;
+                if (op != 0x66) {
+                    allow_bcast = true;
+                    bcast_elem = if (w) 8 else 4;
+                }
+                matched = true;
+            },
+            0x20, 0x21, 0x22, 0x23, 0x24, 0x25 => {
+                if (pp != 1 or w) return common.invalid(d.s, d.raw);
+                form = op - 0x20;
+                const ratio: u16 = switch (form) {
+                    0 => 2, // BW
+                    1 => 4, // BD
+                    2 => 8, // BQ
+                    3 => 2, // WD
+                    4 => 4, // WQ
+                    else => 2, // DQ
+                };
+                tuple_bytes = @intCast((@as(u16, 16) << @as(u4, @intCast(ll0))) / ratio);
+                evex2 = .pmovext;
+                matched = true;
+            },
+            0x30, 0x31, 0x32, 0x33, 0x34, 0x35 => {
+                if (pp == 2 and !w) {
+                    form = op - 0x30;
+                    const ratio: u16 = switch (form) {
+                        0 => 2, // WB
+                        1 => 4, // DB
+                        2 => 8, // QB
+                        3 => 2, // DW
+                        4 => 4, // QW
+                        else => 2, // QD
+                    };
+                    tuple_bytes = @intCast((@as(u16, 16) << @as(u4, @intCast(ll0))) / ratio);
+                    evex2 = .pmovn;
+                    matched = true;
+                } else if (pp == 1 and !w) {
+                    const base: u8 = if (op >= 0x30) 6 else 0;
+                    form = base + (op & 7);
+                    const ratio: u16 = switch (form % 6) {
+                        0 => 2,
+                        1 => 4,
+                        2 => 8,
+                        3 => 2,
+                        4 => 4,
+                        else => 2,
+                    };
+                    tuple_bytes = @intCast((@as(u16, 16) << @as(u4, @intCast(ll0))) / ratio);
+                    evex2 = .pmovext;
+                    matched = true;
+                }
+            },
+            0x28, 0x38 => {
+                if (pp != 2) return common.invalid(d.s, d.raw);
+                if (op == 0x28) {
+                    form = if (w) 1 else 0; // B/W
+                } else {
+                    form = if (w) 3 else 2; // D/Q
+                }
+                evex2 = .pmovm;
+                mask_forbidden = true;
+                matched = true;
+            },
+            0x29, 0x39 => {
+                if (pp == 2) {
+                    if (op == 0x29) {
+                        form = if (w) 23 else 22;
+                    } else {
+                        form = if (w) 25 else 24;
+                    }
+                    avx = .evex_cmpk;
+                    is_cmpk = true;
+                    mask_forbidden = true;
+                    matched = true;
+                } else if (pp == 1 and w and op == 0x29) {
+                    avx = .evex_cmpk;
+                    form = 1;
+                    is_cmpk = true;
+                    allow_bcast = true;
+                    bcast_elem = 8;
+                    matched = true;
+                } else if (pp == 1 and op == 0x39) {
+                    avx = .evex_int;
+                    form = 12 + @as(u8, @intFromBool(w));
+                    allow_bcast = true;
+                    bcast_elem = if (w) 8 else 4;
+                    matched = true;
+                }
+            },
+            0x12, 0x47, 0x10, 0x45, 0x11, 0x46 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const o: u8 = switch (op) {
+                    0x12, 0x47 => 0,
+                    0x10, 0x45 => 1,
+                    else => 2,
+                };
+                var wid: u8 = undefined;
+                if (op == 0x12 or op == 0x10 or op == 0x11) {
+                    if (!w) return common.invalid(d.s, d.raw);
+                    wid = 1;
+                } else {
+                    wid = if (w) 3 else 2;
+                }
+                form = o | (wid << 4);
+                evex2 = .shiftv;
+                if (wid >= 2) {
+                    allow_bcast = true;
+                    bcast_elem = if (wid == 3) 8 else 4;
+                }
+                matched = true;
+            },
+            0x15, 0x14 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const o: u8 = if (op == 0x15) 3 else 4;
+                const wid: u8 = 2 + @as(u8, @intFromBool(w));
+                form = o | (wid << 4);
+                evex2 = .shiftv;
+                allow_bcast = true;
+                bcast_elem = if (w) 8 else 4;
+                matched = true;
+            },
+            0x1c, 0x1d, 0x1e, 0x1f => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const wid: u8 = switch (op) {
+                    0x1c => 0,
+                    0x1d => 1,
+                    0x1e => 2,
+                    else => blk: {
+                        if (!w) return common.invalid(d.s, d.raw);
+                        break :blk 3;
+                    },
+                };
+                form = wid;
+                evex2 = .abs_;
+                if (wid >= 2) {
+                    allow_bcast = true;
+                    bcast_elem = if (wid == 3) 8 else 4;
+                }
+                matched = true;
+            },
+            0x04 => {
+                if (pp != 1 or w) return common.invalid(d.s, d.raw);
+                form = 1;
+                evex2 = .madd;
+                matched = true;
+            },
+            0x40, 0x3b, 0x3d, 0x3f => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const base: u8 = switch (op) {
+                    0x40 => 10,
+                    0x3b => 14,
+                    0x3d => 16,
+                    else => 18,
                 };
                 form = base + @as(u8, @intFromBool(w));
                 avx = .evex_int;
                 allow_bcast = true;
                 bcast_elem = if (w) 8 else 4;
-                matched = true;
-            },
-            0x29 => if (pp == 1 and w) {
-                avx = .evex_cmpk;
-                form = 1;
-                is_cmpk = true;
-                allow_bcast = true;
-                bcast_elem = 8;
                 matched = true;
             },
             0x37 => if (pp == 1 and w) {
@@ -1462,43 +1749,92 @@ fn evexOp(d: *Dec) common.DecodeError!void {
             },
             else => {},
         }
+    } else if (map == 3) {
+        switch (op) {
+            0x1f, 0x1e, 0x3f, 0x3e => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                if (op == 0x1f or op == 0x1e) {
+                    const base: u8 = if (op == 0x1f) 10 else 12;
+                    form = base + @as(u8, @intFromBool(w));
+                    bcast_elem = if (w) 8 else 4;
+                    allow_bcast = true;
+                } else {
+                    const base: u8 = if (op == 0x3f) 6 else 8;
+                    form = base + @as(u8, @intFromBool(w));
+                    bcast_elem = if (w) 2 else 1;
+                }
+                avx = .evex_cmpk;
+                is_cmpk = true;
+                need_imm = true;
+                matched = true;
+            },
+            0x25 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                form = @as(u8, @intFromBool(w));
+                evex2 = .ternlog;
+                allow_bcast = true;
+                bcast_elem = if (w) 8 else 4;
+                need_imm = true;
+                matched = true;
+            },
+            else => {},
+        }
     } else return common.invalid(d.s, d.raw);
     if (!matched) return common.invalid(d.s, d.raw);
 
-    // EVEX.b: embedded rounding/SAE for register-source FP add/sub/mul/div,
-    // broadcast for a memory source. Other register-source uses are #UD.
-    if (bb and allow_round and !ins.mem) {
-        ins.cc = ll0; // rounding control
-        ins.evex_ll = 2; // embedded rounding implies 512-bit vectors
+    // EVEX.b: embedded rounding for register-source FP arithmetic/sqrt,
+    // SAE for compares, broadcast for a memory source.
+    if (bb and !ins.mem and allow_round) {
+        ins.cc = ll0;
+        ins.evex_ll = 2;
     } else {
         if (ll0 == 3) return common.invalid(d.s, d.raw);
         ins.evex_ll = ll0;
+        if (bb and !ins.mem and !allow_sae) return common.invalid(d.s, d.raw);
     }
     ins.vex_l = ins.evex_ll != 0;
-    if (bb) {
-        if (is_mov) return common.invalid(d.s, d.raw);
-        if (!ins.mem and !(allow_round and !ins.mem)) return common.invalid(d.s, d.raw);
-        if (!allow_bcast) return common.invalid(d.s, d.raw);
-    }
+    if (bb and ins.mem and !allow_bcast) return common.invalid(d.s, d.raw);
     if (is_mov and ins.evex_v != 0) return common.invalid(d.s, d.raw);
+    if (is_cmpk and form >= 22 and ins.evex_v != 0) return common.invalid(d.s, d.raw);
+    if (evex2) |e| {
+        switch (e) {
+            .pmovn, .pmovext, .pmovm, .abs_, .sqrt => {
+                if (ins.evex_v != 0) return common.invalid(d.s, d.raw);
+            },
+            else => {},
+        }
+        if (e == .pmovm and ins.evex_rm >= 8) return common.invalid(d.s, d.raw);
+    }
     if (is_mov and avx == .evex_mov_store and ins.mem and z)
-        return common.invalid(d.s, d.raw); // {z} needs a register destination
-    if (is_cmpk) {
+        return common.invalid(d.s, d.raw);
+    if (mask_forbidden) {
+        if (aaa != 0 or z) return common.invalid(d.s, d.raw);
+    } else if (is_cmpk) {
+        if (z) return common.invalid(d.s, d.raw);
         if (ins.evex_reg >= 8) return common.invalid(d.s, d.raw);
-        if (z) return common.invalid(d.s, d.raw); // k-destination masking zeroes
     } else if (z and aaa == 0) {
         return common.invalid(d.s, d.raw);
     }
-    // EVEX disp8*N: full vector, or the broadcast element size.
     if (ins.mem and ins.md == 1) {
-        const n: i64 = if (bb) bcast_elem else (@as(i64, 16) << @intCast(ins.evex_ll));
+        const n: i64 = if (bb)
+            bcast_elem
+        else if (tuple_bytes != 0)
+            tuple_bytes
+        else
+            @as(i64, 16) << @intCast(ins.evex_ll);
         ins.disp *= n;
     }
+    if (need_imm) ins.imm = try d.immN(1);
     ins.evex_mask = aaa;
     ins.evex_zero = z;
     ins.evex_b = bb;
-    ins.op = .avx;
-    ins.aux = @intFromEnum(avx);
+    if (evex2) |e| {
+        ins.op = .evex2;
+        ins.aux = @intFromEnum(e);
+    } else {
+        ins.op = .avx;
+        ins.aux = @intFromEnum(avx);
+    }
     ins.form = form;
 }
 
@@ -1604,11 +1940,11 @@ fn kmaskDecode(d: *Dec, map: u8, op: u8, pp: u2, w: bool, vvvv: u4) common.Decod
             0x4b => {
                 var wid: u2 = undefined;
                 if (pp == 1 and !w) {
-                    wid = 0; // KUNPCKBW
+                    wid = 0;
                 } else if (pp == 0 and !w) {
-                    wid = 1; // KUNPCKWD
+                    wid = 1;
                 } else if (pp == 0 and w) {
-                    wid = 2; // KUNPCKDQ
+                    wid = 2;
                 } else return false;
                 if (ins.md != 3 or ins.reg >= 8 or ins.rm >= 8 or vvvv >= 8)
                     return common.invalid(d.s, d.raw);

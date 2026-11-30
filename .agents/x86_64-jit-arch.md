@@ -947,6 +947,16 @@ including MXCSR flags/rounding and masked-lane exception suppression.
 encoding and CPUID-clear coverage. AVX-512 CPUID bits and XCR0 remain
 clear; the next stages are in `.agents/x86_64-isa.md`.
 
+### Stage 4y: AVX-512 Stage 2 (unadvertised, 2026-12-01)
+
+No performance claims. Added the remaining Stage 2 compares/blends,
+VPMOV narrowing/widening and mask conversions, shifts/rotates
+(immediate/register/variable), VPTERNLOG, VPABS, saturating add/sub,
+VPMADDWD/VPMADDUBSW and VSQRTPS/PD. The JIT still interprets all EVEX
+instructions; no state or codegen changes. `test/x86-64-ssebench-evex3.c`
+passes native == interpreter == JIT. Conversions (VCVT*), IFMA and
+VBMI2 shifts remain future work and stay `#UD`.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -1178,8 +1188,11 @@ rather than deepen chaining or chase per-op bytes.
   state and the first unadvertised EVEX subset.
 - **Stage 4x (done):** AVX-512 Stage 1 (masking, opmask instructions,
   broadcast/SAE/rounding, masked moves, d/q integer arithmetic and
-  mask compares); still unadvertised and fully interpreted. Integer
-  per-op performance stays frozen.
+  mask compares); still unadvertised and fully interpreted.
+- **Stage 4y (done):** AVX-512 Stage 2 (remaining compares, blends,
+  VPMOV narrowing/widening/mask conversions, shifts/rotates, ternary,
+  abs, saturating, madd and sqrt); conversions/IFMA/VBMI2 remain.
+  Integer per-op performance stays frozen.
 
 ## 7. Consequences and risks
 
