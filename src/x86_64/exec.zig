@@ -1384,11 +1384,14 @@ fn cpuid(s: St) Error!Exit {
             a = 0x0006_06a3; // family 6, model 6, stepping 3
             b = 0;
             c = 0; // baseline only: no SSE3+/SSSE3/SSE4/POPCNT/CX16
-            d = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 11) |
-                (1 << 13) | (1 << 15) | (1 << 19) | (1 << 23) | (1 << 24) |
-                (1 << 25) | (1 << 26);
-            // FPU, TSC, MSR, PAE, CX8, SEP, PGE, CMOV, CLFSH, MMX, FXSR,
-            // SSE, SSE2.
+            // Advertise only what is implemented completely for user mode:
+            // TSC, PAE, CX8, PGE, CMOV, CLFSH, FXSR, SSE and SSE2.
+            // FPU (x87) is implemented only for the core arithmetic subset
+            // (the transcendental/environment remainder is not complete),
+            // MSR/SEP have no RDMSR/WRMSR or SYSENTER/SYSEXIT, and the MMX
+            // register forms are not implemented, so their bits stay clear.
+            d = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 13) | (1 << 15) |
+                (1 << 19) | (1 << 24) | (1 << 25) | (1 << 26);
         },
         7 => {
             a = 0;
@@ -1691,6 +1694,282 @@ fn roundssOp(r: *Regs, bits: u32, imm8: u8) u32 {
         if (imm & 8 == 0 and rr != @as(f64, f)) r.mxcsr |= 0x20;
     }
     return out;
+}
+
+// ---- PCMPESTRI/PCMPESTRM/PCMPISTRI/PCMPISTRM (SSE4.2 string compare) --------
+//
+// The first operand (ModRM.reg, xmm1) is the needle/set; the second
+// (ModRM.rm, xmm2/m128) is the haystack. IntRes2 is bit-indexed by the
+// haystack element. Explicit forms take their lengths from the absolute
+// value of EAX/EDX (RAX/RDX with REX.W), saturating at 16 (8); implicit
+// forms stop at the first NUL element. The aggregation, validity override,
+// polarity, flag, index and mask rules mirror the Intel SDM (Section 4.1)
+// and are differential-tested against the host.
+
+fn pcmpElem(v: Vec, i: u32, word: bool) u16 {
+    return if (word) u16s(v)[i] else u8s(v)[i];
+}
+
+fn pcmpEq(a: Vec, i: u32, b: Vec, j: u32, word: bool) bool {
+    return pcmpElem(a, i, word) == pcmpElem(b, j, word);
+}
+
+/// A range bound comparison: even needle elements are lower bounds
+/// (`a[i] <= b[j]`), odd elements are upper bounds (`a[i] >= b[j]`).
+fn pcmpRange(a: Vec, i: u32, b: Vec, j: u32, word: bool, signed: bool, lower: bool) bool {
+    if (word) {
+        const av = pcmpElem(a, i, true);
+        const bv = pcmpElem(b, j, true);
+        if (signed) {
+            const as: i16 = @bitCast(av);
+            const bs: i16 = @bitCast(bv);
+            return if (lower) as <= bs else as >= bs;
+        }
+        return if (lower) av <= bv else av >= bv;
+    }
+    const av: u8 = @truncate(pcmpElem(a, i, false));
+    const bv: u8 = @truncate(pcmpElem(b, j, false));
+    if (signed) {
+        const as: i8 = @bitCast(av);
+        const bs: i8 = @bitCast(bv);
+        return if (lower) as <= bs else as >= bs;
+    }
+    return if (lower) av <= bv else av >= bv;
+}
+
+/// Explicit length: |value| saturated to 16 (byte mode) or 8 (word mode).
+fn pcmpFindEosExplicit(r: i64, word: bool) u32 {
+    const limit: i64 = if (word) 8 else 16;
+    if (r > limit or r < -limit) return @intCast(limit);
+    return @intCast(if (r < 0) -r else r);
+}
+
+/// Implicit length: index of the first NUL element, or the element count.
+fn pcmpFindEosImplicit(v: Vec, word: bool) u32 {
+    const n: u32 = if (word) 8 else 16;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (pcmpElem(v, i, word) == 0) return i;
+    }
+    return n;
+}
+
+/// Out-of-range elements: equal any/ranges require both valid; equal each
+/// treats two invalid elements as equal; equal ordered succeeds once the
+/// needle is exhausted and fails on an invalid haystack element.
+fn pcmpOverride(val: bool, i_valid: bool, j_valid: bool, agg: u2) bool {
+    return switch (agg) {
+        0, 1 => if (!i_valid or !j_valid) false else val,
+        2 => if (!i_valid) !j_valid else if (!j_valid) false else val,
+        3 => if (!i_valid) true else if (!j_valid) false else val,
+    };
+}
+
+fn pcmpstrOp(s: St, ins: *const Insn) Error!Exit {
+    const a = s.r.xmm[ins.reg];
+    const b = try sseSrc(s, ins);
+    const imm = @as(u8, @truncate(ins.imm));
+    const word = imm & 1 != 0;
+    const is_signed = imm & 2 != 0;
+    const agg: u2 = @intCast((imm >> 2) & 3);
+    const pol: u2 = @intCast((imm >> 4) & 3);
+    const n: u32 = if (word) 8 else 16;
+    const explicit = ins.sse == .pcmpestrm or ins.sse == .pcmpestri;
+
+    const len1: u32 = if (explicit) blk: {
+        const r: i64 = if (ins.pfx.w()) @as(i64, @bitCast(s.r.rax)) else @as(i64, @as(i32, @bitCast(@as(u32, @truncate(s.r.rax)))));
+        break :blk pcmpFindEosExplicit(r, word);
+    } else pcmpFindEosImplicit(a, word);
+    const len2: u32 = if (explicit) blk: {
+        const r: i64 = if (ins.pfx.w()) @as(i64, @bitCast(s.r.rdx)) else @as(i64, @as(i32, @bitCast(@as(u32, @truncate(s.r.rdx)))));
+        break :blk pcmpFindEosExplicit(r, word);
+    } else pcmpFindEosImplicit(b, word);
+
+    var result: u32 = 0;
+    switch (agg) {
+        0 => { // equal any
+            var j: u32 = 0;
+            while (j < n) : (j += 1) {
+                var i: u32 = 0;
+                while (i < n) : (i += 1) {
+                    if (pcmpOverride(pcmpEq(a, i, b, j, word), i < len1, j < len2, agg)) {
+                        result |= @as(u32, 1) << @intCast(j);
+                        break;
+                    }
+                }
+            }
+        },
+        1 => { // ranges (needle pairs: even = lower bound, odd = upper)
+            var j: u32 = 0;
+            while (j < n) : (j += 1) {
+                var i: u32 = 0;
+                while (i < n) : (i += 2) {
+                    const lo = pcmpRange(a, i, b, j, word, is_signed, true);
+                    const hi = pcmpRange(a, i + 1, b, j, word, is_signed, false);
+                    if (pcmpOverride(lo, i < len1, j < len2, agg) and
+                        pcmpOverride(hi, i + 1 < len1, j < len2, agg))
+                    {
+                        result |= @as(u32, 1) << @intCast(j);
+                        break;
+                    }
+                }
+            }
+        },
+        2 => { // equal each
+            var j: u32 = 0;
+            while (j < n) : (j += 1) {
+                if (pcmpOverride(pcmpEq(a, j, b, j, word), j < len1, j < len2, agg)) {
+                    result |= @as(u32, 1) << @intCast(j);
+                }
+            }
+        },
+        else => { // equal ordered (needle a at each haystack position)
+            var j: u32 = 0;
+            while (j < n) : (j += 1) {
+                var res = true;
+                var i: u32 = 0;
+                while (i < n - j) : (i += 1) {
+                    const k = j + i;
+                    if (!pcmpOverride(pcmpEq(a, i, b, k, word), i < len1, k < len2, agg)) {
+                        res = false;
+                        break;
+                    }
+                }
+                if (res) result |= @as(u32, 1) << @intCast(j);
+            }
+        },
+    }
+
+    // Polarity: 0/2 leave the result; 1 complements every element; 3
+    // flips only the valid haystack elements.
+    switch (pol) {
+        0, 2 => {},
+        1 => result ^= if (word) 0xff else 0xffff,
+        else => {
+            var j: u32 = 0;
+            while (j < n) : (j += 1) {
+                if (j < len2) result ^= @as(u32, 1) << @intCast(j);
+            }
+        },
+    }
+
+    // Flags: CF = any match, SF = operand 1 shorter, ZF = operand 2
+    // shorter, OF = IntRes2[0]; AF and PF are cleared.
+    s.r.eflags &= ~(state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF);
+    if (result != 0) s.r.eflags |= state.CF;
+    if (len1 < n) s.r.eflags |= state.SF;
+    if (len2 < n) s.r.eflags |= state.ZF;
+    if (result & 1 != 0) s.r.eflags |= state.OF;
+
+    if (ins.sse == .pcmpestri or ins.sse == .pcmpistri) {
+        var idx: u32 = n;
+        if (imm & 0x40 != 0) {
+            var j: i32 = @as(i32, @intCast(n)) - 1;
+            while (j >= 0) : (j -= 1) {
+                if (result & (@as(u32, 1) << @intCast(j)) != 0) {
+                    idx = @intCast(j);
+                    break;
+                }
+            }
+        } else {
+            var j: u32 = 0;
+            while (j < n) : (j += 1) {
+                if (result & (@as(u32, 1) << @intCast(j)) != 0) {
+                    idx = j;
+                    break;
+                }
+            }
+        }
+        s.r.rcx = idx;
+    } else if (imm & 0x40 != 0) {
+        // Unit mask: one all-ones element per set bit.
+        if (word) {
+            var r: [8]u16 = undefined;
+            for (0..8) |i| r[i] = if (result & (@as(u32, 1) << @intCast(i)) != 0) 0xffff else 0;
+            s.r.xmm[0] = fromU16s(r);
+        } else {
+            var r: [16]u8 = undefined;
+            for (0..16) |i| r[i] = if (result & (@as(u32, 1) << @intCast(i)) != 0) 0xff else 0;
+            s.r.xmm[0] = fromU8s(r);
+        }
+    } else {
+        // Bit mask: the low element bits, zero-extended to 128.
+        s.r.xmm[0] = .{ result, 0 };
+    }
+    return .next;
+}
+
+/// ROUNDSD: the f64 sibling of ROUNDSS (same imm8 control bits, NaN
+/// quieting, DAZ and PE rules).
+fn roundsdOp(r: *Regs, bits: u64, imm8: u8) u64 {
+    const daz = r.mxcsr & 0x40 != 0;
+    const src = if (daz and denormF64(bits)) bits & 0x8000_0000_0000_0000 else bits;
+    const imm: u8 = imm8 & 0x0f;
+    const mode: u32 = if (imm & 4 != 0) mxcsrRm(r) else switch (imm & 3) {
+        0 => fpu.RNE,
+        1 => fpu.RDN,
+        2 => fpu.RUP,
+        else => fpu.RTZ,
+    };
+    const f: f64 = @bitCast(src);
+    var out: u64 = src;
+    if (std.math.isNan(f)) {
+        if (snanF64(src)) {
+            out = src | 0x0008_0000_0000_0000;
+            r.mxcsr |= 0x01;
+        }
+    } else if (!std.math.isInf(f) and f != 0) {
+        const rr = roundRm(f, mode);
+        out = @bitCast(rr);
+        if (imm & 8 == 0 and rr != f) r.mxcsr |= 0x20;
+    }
+    return out;
+}
+
+fn packMinMax(op: Sse, a: Vec, b: Vec) Vec {
+    switch (op) {
+        .pminsb, .pmaxsb => {
+            const x: [16]i8 = @bitCast(a);
+            const y: [16]i8 = @bitCast(b);
+            var r: [16]u8 = undefined;
+            inline for (0..16) |i| r[i] = @bitCast(if (op == .pminsb) @min(x[i], y[i]) else @max(x[i], y[i]));
+            return fromU8s(r);
+        },
+        .pminuw, .pmaxuw => {
+            const x = u16s(a);
+            const y = u16s(b);
+            var r: [8]u16 = undefined;
+            inline for (0..8) |i| r[i] = if (op == .pminuw) @min(x[i], y[i]) else @max(x[i], y[i]);
+            return fromU16s(r);
+        },
+        .pminsd, .pmaxsd => {
+            const x: [4]i32 = @bitCast(a);
+            const y: [4]i32 = @bitCast(b);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = @bitCast(if (op == .pminsd) @min(x[i], y[i]) else @max(x[i], y[i]));
+            return fromU32s(r);
+        },
+        else => {
+            const x = u32s(a);
+            const y = u32s(b);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = if (op == .pminud) @min(x[i], y[i]) else @max(x[i], y[i]);
+            return fromU32s(r);
+        },
+    }
+}
+
+/// PMULHRSW: signed 16-bit multiply with rounding and a 15-bit shift.
+fn packMulhrs(a: Vec, b: Vec) Vec {
+    const x: [8]i16 = @bitCast(a);
+    const y: [8]i16 = @bitCast(b);
+    var r: [8]u16 = undefined;
+    inline for (0..8) |i| {
+        const p: i32 = @as(i32, x[i]) * @as(i32, y[i]);
+        const s = (p + 0x4000) >> 15;
+        r[i] = @bitCast(@as(i16, @truncate(s)));
+    }
+    return fromU16s(r);
 }
 
 fn sseOp(s: St, ins: *const Insn) Error!Exit {
@@ -2210,6 +2489,63 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
             r[0] = @bitCast(roundssOp(s.r, @truncate(b[0]), @truncate(ins.imm)));
             dst.* = fromF32s(r);
         },
+        .roundsd => {
+            const b = try sseSrc(s, ins);
+            dst.* = .{ roundsdOp(s.r, b[0], @truncate(ins.imm)), dst[1] };
+        },
+        .blendvps => {
+            const b = u32s(try sseSrc(s, ins));
+            const x = u32s(dst.*);
+            const m = u32s(s.r.xmm[0]);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = if (m[i] & 0x8000_0000 != 0) b[i] else x[i];
+            dst.* = fromU32s(r);
+        },
+        .blendvpd => {
+            const b = try sseSrc(s, ins);
+            const x = dst.*;
+            const m = s.r.xmm[0];
+            dst.* = .{
+                if (m[0] & 0x8000_0000_0000_0000 != 0) b[0] else x[0],
+                if (m[1] & 0x8000_0000_0000_0000 != 0) b[1] else x[1],
+            };
+        },
+        .blendps => {
+            const b = u32s(try sseSrc(s, ins));
+            const x = u32s(dst.*);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) b[i] else x[i];
+            dst.* = fromU32s(r);
+        },
+        .blendpd => {
+            const b = try sseSrc(s, ins);
+            const x = dst.*;
+            dst.* = .{
+                if (imm & 1 != 0) b[0] else x[0],
+                if (imm & 2 != 0) b[1] else x[1],
+            };
+        },
+        .pminsb, .pminsd, .pminuw, .pminud, .pmaxsb, .pmaxsd, .pmaxuw, .pmaxud => {
+            dst.* = packMinMax(ins.sse, dst.*, try sseSrc(s, ins));
+        },
+        .pmulhrsw => dst.* = packMulhrs(dst.*, try sseSrc(s, ins)),
+        .phminposuw => {
+            const a = u16s(try sseSrc(s, ins));
+            var minv: u16 = 0xffff;
+            var idx: u64 = 0;
+            inline for (0..8) |i| {
+                if (a[i] < minv) {
+                    minv = a[i];
+                    idx = i;
+                }
+            }
+            dst.* = .{ @as(u64, minv) | (idx << 16), 0 };
+        },
+        .movntdqa => {
+            if (eaOf(s, ins) & 15 != 0) return common.misaligned(s, eaOf(s, ins));
+            dst.* = try sseSrc(s, ins);
+        },
+        .pcmpestrm, .pcmpestri, .pcmpistrm, .pcmpistri => return pcmpstrOp(s, ins),
         .pmovsxbw,
         .pmovsxbd,
         .pmovsxbq,

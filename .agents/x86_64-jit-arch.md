@@ -642,10 +642,39 @@ uses the scalar helper emitter. The native-oracle fixture covers all
 imm modes/RC/DAZ, inf/zero/denormal, q/sNaN, high immediate bits and
 upper lanes. ROUNDPS/packed remains deferred.
 
-**PCMPESTRI/PCMPISTRI/PCMPESTRM/PCMPISTRM** are scoped and skipped: no
-real workload demand and complex implicit-length/flag/index semantics;
-the decoder still rejects 0F 3A 60-63. NaN payloads, packed-float
-exactness and integer per-op remain untouched.
+**PCMPESTRI/PCMPISTRI/PCMPESTRM/PCMPISTRM** were originally scoped out;
+the correctness round below landed them.
+
+### Stage 4n: completeness round (2026-11-30)
+
+Direction change: this is a general x86-64 VM, so correctness and ISA
+completeness come before further performance work. This round does not
+change the JIT architecture or add performance claims.
+
+**PCMPxSTRx.** `66 0F 3A 60-63` now implement PCMPESTRM/PCMPESTRI/
+PCMPISTRM/PCMPISTRI exactly (see `exec.zig:pcmpstrOp`): explicit lengths
+from |EAX|/|EDX| (or RAX/RDX with REX.W) saturating at 16/8, implicit
+NUL-terminated lengths, unsigned/signed byte/word data, equal any /
+ranges / equal each / equal ordered aggregation, the SDM's out-of-range
+validity overrides, positive/masked-positive/negative/masked-negative
+polarity, least/most-significant index or bit/unit mask output, and the
+non-standard CF/ZF/SF/OF/AF/PF rules. The JIT does not translate them yet
+(prefix hand-back), so `native == interpreter == JIT`.
+`test/x86-64-ssebench-pcmp.c` differential-tests 10 data pairs x 13x13
+length settings x all 256 imm8 values x all four instructions, plus
+REX.W lengths and an unaligned memory operand, against the host.
+
+**ISA audit.** `.agents/x86_64-isa.md` records the matrix. CPUID now
+advertises only complete user-mode features: the FPU, MSR, SEP and MMX
+bits are cleared (x87 remainder, no RDMSR/WRMSR, no SYSENTER/SYSEXIT,
+no MMX register file); SSE/SSE2 remain advertised. This round also filled
+low-risk instruction gaps: PMULHRSW; SSE4.1 PMINSB/SD/UW/UD, PMAXSB/SD/
+UW/UD, PHMINPOSUW, MOVNTDQA, BLENDVPS/BLENDVPD, BLENDPS/BLENDPD and
+ROUNDSD. `src/x86_64/tests.zig` adds a decode/execute regression list for
+every implemented group, checks that out-of-map encodings stay `#UD`,
+and asserts the CPUID advertisement. The top remaining gaps are the x87
+remainder, the SSE4.1 0F 3A extract/insert/packed-float ops, and a future
+VEX/EVEX front end (AVX/AVX2/BMI).
 
 ### Hardware-exact decoded-tier gaps (scope)
 
@@ -853,10 +882,13 @@ rather than deepen chaining or chase per-op bytes.
 - **Stage 4l (done):** CRC32 (inline unrolled JIT) and scalar ROUNDSS,
   with native-oracle tests; CRC 4.82x Ir / 2.38x paired; 7-Zip md18
   within noise.
-- **Stage 4m:** PCMPESTRI/PCMPISTRI/PCMPESTRM/PCMPISTRM only if a real
-  workload demands them; then packed-float hardware exactness
-  (flags/RC/DAZ/FTZ), NaN payloads and x87 edge cases as decoded-tier
-  projects. Integer per-op tuning stays frozen.
+- **Stage 4n (done):** PCMPxSTRx, ISA coverage matrix and CPUID
+  alignment; SSE4.1 integer/bitwise gaps. No performance claims.
+- **Stage 4o:** x87 remainder (environment/BCD/transcendentals) or the
+  SSE4.1 0F 3A extract/insert/packed-float ops, whichever a workload
+  demands first; then a VEX/EVEX front end (AVX/AVX2/BMI) as a separate
+  advertised extension. Packed-float flags/NaN payloads remain
+  decoded-tier projects.
 
 ## 7. Consequences and risks
 

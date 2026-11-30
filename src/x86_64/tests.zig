@@ -1293,3 +1293,166 @@ test "x86_64: clflush is a no-op and movnti stores" {
     try t.expectEqual(EV_SYSCALL, m.run(100));
     try t.expectEqual(@as(u64, 0x1234_5678), std.mem.readInt(u64, m.at(0x20000)[0..8], .little));
 }
+
+// ---------------------------------------------------------------------------
+// ISA coverage: PCMPxSTRx and the advertised-feature regression list.
+// ---------------------------------------------------------------------------
+
+test "x86_64: PCMPESTRI/PCMPISTRI equal-any and equal-ordered" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    // xmm1 = "cd" (the set/needle), xmm2 = "abcdefghijklmnop".
+    m.regs.xmm[1] = .{ 0x0000_0000_0000_6463, 0 };
+    m.regs.xmm[2] = .{ 0x6867_6665_6463_6261, 0x706f_6e6d_6c6b_696a };
+    m.regs.rax = 2; // explicit length of xmm1
+    m.regs.rdx = 16; // explicit length of xmm2
+    m.code(0x1000, &[_]u8{
+        0x66, 0x0f, 0x3a, 0x61, 0xca, 0x00, // pcmpestri $0, xmm2, xmm1
+    });
+    _ = m.run(1);
+    try t.expectEqual(@as(u64, 2), m.regs.rcx); // first 'c'
+    try t.expect(flags(&m) & state.CF != 0); // IntRes2 != 0
+    try t.expect(flags(&m) & state.SF != 0); // len1 < 16
+    try t.expect(flags(&m) & state.ZF == 0); // len2 == 16
+
+    var n = try Machine.init(t.allocator);
+    defer n.deinit();
+    // xmm1 = "cde", xmm2 = "abcdefghijklmnop"; equal ordered (imm8 = 0x0c).
+    n.regs.xmm[1] = .{ 0x0000_0000_0065_6463, 0 };
+    n.regs.xmm[2] = .{ 0x6867_6665_6463_6261, 0x706f_6e6d_6c6b_696a };
+    n.regs.rax = 3;
+    n.regs.rdx = 16;
+    n.code(0x1000, &[_]u8{
+        0x66, 0x0f, 0x3a, 0x61, 0xca, 0x0c, // pcmpestri $0x0c
+    });
+    _ = n.run(1);
+    try t.expectEqual(@as(u64, 2), n.regs.rcx);
+
+    var p = try Machine.init(t.allocator);
+    defer p.deinit();
+    // Implicit lengths: same strings NUL-terminated, equal ordered.
+    p.regs.xmm[1] = .{ 0x0000_0000_0065_6463, 0 };
+    p.regs.xmm[2] = .{ 0x6867_6665_6463_6261, 0x706f_6e6d_6c6b_696a };
+    p.code(0x1000, &[_]u8{
+        0x66, 0x0f, 0x3a, 0x63, 0xca, 0x0c, // pcmpistri $0x0c
+    });
+    _ = p.run(1);
+    try t.expectEqual(@as(u64, 2), p.regs.rcx);
+}
+
+test "x86_64: valid encodings of implemented groups decode and execute" {
+    // Every encoding here is a valid x86-64 instruction in a group this
+    // emulator implements (baseline, SSE/SSE2, the implemented SSSE3/SSE4
+    // integer subset, CRC32, ROUNDSS/ROUNDSD and PCMPxSTRx). None may be
+    // reported as illegal: a #UD here would be a decode/execute gap.
+    const valid = [_][]const u8{
+        // SSE (register forms)
+        &.{ 0x0f, 0x10, 0xc1 }, // movups xmm0,xmm1
+        &.{ 0x0f, 0x28, 0xc1 }, // movaps xmm0,xmm1
+        &.{ 0x0f, 0x58, 0xc1 }, // addps xmm0,xmm1
+        &.{ 0x0f, 0x5e, 0xc1 }, // divps xmm0,xmm1
+        &.{ 0x0f, 0x5f, 0xc1 }, // maxps xmm0,xmm1
+        &.{ 0x0f, 0xc2, 0xc1, 0x00 }, // cmpps xmm0,xmm1,0
+        &.{ 0x0f, 0xc6, 0xc1, 0x00 }, // shufps xmm0,xmm1,0
+        &.{ 0x0f, 0x2e, 0xc1 }, // ucomiss xmm0,xmm1
+        &.{ 0x0f, 0x2f, 0xc1 }, // comiss xmm0,xmm1
+        &.{ 0x0f, 0x50, 0xc1 }, // movmskps eax,xmm1
+        &.{ 0xf3, 0x0f, 0x10, 0xc1 }, // movss xmm0,xmm1
+        &.{ 0xf2, 0x0f, 0x10, 0xc1 }, // movsd xmm0,xmm1
+        // SSE2
+        &.{ 0x66, 0x0f, 0x10, 0xc1 }, // movupd xmm0,xmm1
+        &.{ 0x66, 0x0f, 0x28, 0xc1 }, // movapd xmm0,xmm1
+        &.{ 0x66, 0x0f, 0x58, 0xc1 }, // addpd xmm0,xmm1
+        &.{ 0x66, 0x0f, 0x6f, 0xc1 }, // movdqa xmm0,xmm1
+        &.{ 0x66, 0x0f, 0xef, 0xc1 }, // pxor xmm0,xmm1
+        &.{ 0x66, 0x0f, 0xd7, 0xc1 }, // pmovmskb eax,xmm1
+        &.{ 0x66, 0x0f, 0x73, 0xd9, 0x01 }, // psrldq xmm1,1
+        &.{ 0xf3, 0x0f, 0x7e, 0xc1 }, // movq xmm0,xmm1
+        &.{ 0xf2, 0x0f, 0x2a, 0xc1 }, // cvtsi2sd xmm0,ecx
+        &.{ 0xf3, 0x0f, 0x2a, 0xc1 }, // cvtsi2ss xmm0,ecx
+        &.{ 0xf2, 0x0f, 0x2c, 0xc1 }, // cvttsd2si eax,xmm1
+        &.{ 0x66, 0x0f, 0xe6, 0xc1 }, // cvttpd2dq xmm0,xmm1
+        // SSSE3 / SSE4.1 integer subset
+        &.{ 0x66, 0x0f, 0x38, 0x00, 0xc1 }, // pshufb
+        &.{ 0x66, 0x0f, 0x38, 0x01, 0xc1 }, // phaddw
+        &.{ 0x66, 0x0f, 0x38, 0x0b, 0xc1 }, // pmulhrsw
+        &.{ 0x66, 0x0f, 0x38, 0x14, 0xc1 }, // blendvps
+        &.{ 0x66, 0x0f, 0x38, 0x15, 0xc1 }, // blendvpd
+        &.{ 0x66, 0x0f, 0x38, 0x17, 0xc1 }, // ptest
+        &.{ 0x66, 0x0f, 0x38, 0x20, 0xc1 }, // pmovsxbw
+        &.{ 0x66, 0x0f, 0x38, 0x38, 0xc1 }, // pminsb
+        &.{ 0x66, 0x0f, 0x38, 0x39, 0xc1 }, // pminsd
+        &.{ 0x66, 0x0f, 0x38, 0x3a, 0xc1 }, // pminuw
+        &.{ 0x66, 0x0f, 0x38, 0x3b, 0xc1 }, // pminud
+        &.{ 0x66, 0x0f, 0x38, 0x3c, 0xc1 }, // pmaxsb
+        &.{ 0x66, 0x0f, 0x38, 0x3d, 0xc1 }, // pmaxsd
+        &.{ 0x66, 0x0f, 0x38, 0x3e, 0xc1 }, // pmaxuw
+        &.{ 0x66, 0x0f, 0x38, 0x3f, 0xc1 }, // pmaxud
+        &.{ 0x66, 0x0f, 0x38, 0x40, 0xc1 }, // pmulld
+        &.{ 0x66, 0x0f, 0x38, 0x41, 0xc1 }, // phminposuw
+        &.{ 0x66, 0x0f, 0x3a, 0x0a, 0xc1, 0x00 }, // roundss
+        &.{ 0x66, 0x0f, 0x3a, 0x0b, 0xc1, 0x00 }, // roundsd
+        &.{ 0x66, 0x0f, 0x3a, 0x0c, 0xc1, 0x05 }, // blendps
+        &.{ 0x66, 0x0f, 0x3a, 0x0d, 0xc1, 0x02 }, // blendpd
+        &.{ 0x66, 0x0f, 0x3a, 0x0e, 0xc1, 0x00 }, // pblendw
+        &.{ 0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x01 }, // palignr
+        // CRC32 and the string compares
+        &.{ 0xf2, 0x0f, 0x38, 0xf1, 0xc1 }, // crc32 eax,ecx
+        &.{ 0x66, 0x0f, 0x3a, 0x60, 0xca, 0x00 }, // pcmpestrm
+        &.{ 0x66, 0x0f, 0x3a, 0x61, 0xca, 0x00 }, // pcmpestri
+        &.{ 0x66, 0x0f, 0x3a, 0x62, 0xca, 0x00 }, // pcmpistrm
+        &.{ 0x66, 0x0f, 0x3a, 0x63, 0xca, 0x00 }, // pcmpistri
+    };
+    for (valid, 0..) |bytes, vi| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x20000; // for the memory forms above
+        m.regs.rax = 0x20000;
+        m.code(0x1000, bytes);
+        if (m.run(1) == EV_ILLEGAL) {
+            std.debug.print("valid encoding {d} reported illegal\n", .{vi});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // MOVNTDQA is memory-only; an aligned load is valid.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x20000;
+        m.code(0x1000, &.{ 0x66, 0x0f, 0x38, 0x2a, 0x01 });
+        try t.expect(m.run(1) != EV_ILLEGAL);
+    }
+
+    // Encodings outside every implemented map must still be #UD.
+    const invalid = [_][]const u8{
+        &.{ 0x66, 0x0f, 0x38, 0xff, 0xc1 },
+        &.{ 0x66, 0x0f, 0x3a, 0xff, 0xc1, 0x00 },
+        &.{ 0x0f, 0x38, 0xf0, 0xc1 }, // CRC32 without F2
+    };
+    for (invalid) |bytes| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.code(0x1000, bytes);
+        try t.expectEqual(EV_ILLEGAL, m.run(1));
+    }
+}
+
+test "x86_64: cpuid advertises only complete user-mode features" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x1000, &([_]u8{
+        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0x0f, 0xa2, // cpuid
+    } ++ syscall));
+    try t.expectEqual(EV_SYSCALL, m.run(10));
+    const edx = m.regs.rdx;
+    try t.expect(edx & (1 << 25) != 0); // SSE
+    try t.expect(edx & (1 << 26) != 0); // SSE2
+    try t.expect(edx & (1 << 24) != 0); // FXSR
+    try t.expect(edx & (1 << 0) == 0); // FPU: x87 remainder not complete
+    try t.expect(edx & (1 << 23) == 0); // MMX: register forms unimplemented
+    try t.expect(edx & (1 << 11) == 0); // SEP: no SYSENTER/SYSEXIT
+    try t.expect(edx & (1 << 5) == 0); // MSR: no RDMSR/WRMSR
+}
