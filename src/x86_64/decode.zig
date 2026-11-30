@@ -424,6 +424,8 @@ pub const Evex2 = enum(u8) {
     pshufd,
     gather,
     scatter,
+    conflict,
+    lzcnt,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -1939,6 +1941,14 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 if (ins.evex_reg == ins.sib_index) return common.invalid(d.s, d.raw);
                 evex2 = if (sc) .scatter else .gather;
                 tuple_bytes = if (w) 8 else 4;
+                matched = true;
+            },
+            0xc4, 0x44 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                form = @as(u8, @intFromBool(w));
+                evex2 = if (op == 0xc4) .conflict else .lzcnt;
+                allow_bcast = true;
+                bcast_elem = if (w) 8 else 4;
                 matched = true;
             },
             0x04 => {

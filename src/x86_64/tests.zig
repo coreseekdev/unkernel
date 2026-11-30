@@ -1697,7 +1697,9 @@ test "x86_64: cpuid leaf 7 advertises BMI/AVX2/ADX/SHA/GFNI" {
     try t.expect(ebx & (1 << 29) != 0); // SHA
     try t.expect(ecx & (1 << 8) != 0); // GFNI
     try t.expect(ebx & (@as(u64, 1) << 16) != 0); // AVX512F advertised
-    const avx512_clear = [_]u6{ 17, 21, 26, 27, 28, 30, 31 };
+    try t.expect(ebx & (@as(u64, 1) << 28) != 0); // AVX512CD
+    try t.expect(ebx & (@as(u64, 1) << 31) != 0); // AVX512VL
+    const avx512_clear = [_]u6{ 17, 21, 26, 27, 30 };
     for (avx512_clear) |bit| {
         try t.expect(ebx & (@as(u64, 1) << bit) == 0);
     }
@@ -5390,5 +5392,74 @@ test "x86_64: EVEX gather/scatter 256" {
         m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x7d, 0x29, 0x92, 0x14, 0x88 });
         _ = m.run(1);
         try t.expectEqual(@as(u64, 0), m.regs.k[1]);
+    }
+}
+
+test "x86_64: AVX-512 CD and VL forms" {
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var v: [16]u32 = undefined;
+        const vals = [16]u32{ 5, 7, 5, 7, 9, 9, 9, 9, 1, 1, 1, 1, 1, 1, 1, 1 };
+        for (0..16) |i| v[i] = vals[i];
+        testZmmSet32(&m, 1, v);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x7d, 0x48, 0xc4, 0xc1 }); // vpconflictd
+        _ = m.run(1);
+        var o = testZmmGet32(&m, 0);
+        const want = [16]u32{ 0, 0, 1, 2, 0, 0x10, 0x30, 0x70, 0, 0x100, 0x300, 0x700, 0xf00, 0x1f00, 0x3f00, 0x7f00 };
+        for (0..16) |i| try t.expectEqual(want[i], o[i]);
+        testZmmSet32(&m, 1, v);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x7d, 0x48, 0x44, 0xc1 }); // vplzcntd
+        _ = m.run(1);
+        o = testZmmGet32(&m, 0);
+        try t.expectEqual(@as(u32, 29), o[0]);
+        try t.expectEqual(@as(u32, 28), o[4]);
+        try t.expectEqual(@as(u32, 31), o[8]);
+        // qword conflict/lzcnt
+        testZmmSet(&m, 1, .{ 5, 5, 7, 7, 9, 9, 9, 9 });
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0xfd, 0x48, 0xc4, 0xc1 }); // vpconflictq
+        _ = m.run(1);
+        const q = testZmmGet(&m, 0);
+        try t.expectEqual(@as(u64, 1), q[1]);
+        try t.expectEqual(@as(u64, 0), q[0]);
+        testZmmSet(&m, 1, .{ 1, 2, 0x8000_0000_0000_0000, 0, 0, 0, 0, 0 });
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0xfd, 0x48, 0x44, 0xc1 }); // vplzcntq
+        _ = m.run(1);
+        const q2 = testZmmGet(&m, 0);
+        try t.expectEqual(@as(u64, 63), q2[0]);
+        try t.expectEqual(@as(u64, 62), q2[1]);
+        try t.expectEqual(@as(u64, 0), q2[2]);
+        try t.expectEqual(@as(u64, 64), q2[3]);
+    }
+    // 128/256-bit VL forms of representative F instructions.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var a: [8]u32 = undefined;
+        var b: [8]u32 = undefined;
+        for (0..8) |i| {
+            a[i] = @intCast(i + 1);
+            b[i] = @intCast(i + 1);
+        }
+        testZmmSet32(&m, 1, .{ a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        testZmmSet32(&m, 2, .{ b[0], b[1], b[2], b[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x74, 0x08, 0x58, 0xc2 }); // vaddps xmm
+        _ = m.run(1);
+        const v = testZmmGet32(&m, 0);
+        try t.expectEqual(@as(u32, 2), v[0]);
+        try t.expectEqual(@as(u32, 8), v[3]);
+        for (4..16) |i| try t.expectEqual(@as(u32, 0), v[i]);
+        // vpcmpgtd ymm (unsigned? signed) with equal lanes -> zero
+        testZmmSet32(&m, 1, @splat(1));
+        testZmmSet32(&m, 2, @splat(1));
+        m.regs.k[1] = 0xffff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x28, 0x66, 0xca }); // vpcmpgtd ymm->k1
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.k[1]);
+        // masked byte move 128
+        m.regs.k[1] = 0x00aa;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7f, 0xc9, 0x6f, 0xca }); // vmovdqu8 xmm1{k1}{z},xmm2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), testZmmGet(&m, 1)[1]);
     }
 }
