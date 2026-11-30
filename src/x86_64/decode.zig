@@ -414,6 +414,14 @@ pub const Evex2 = enum(u8) {
     sat,
     madd,
     sqrt,
+    cvt,
+    perm,
+    permi2,
+    expand,
+    compress,
+    bcast,
+    pshufb,
+    pshufd,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -1404,6 +1412,101 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 bcast_elem = if (pd) 8 else 4;
                 matched = true;
             },
+            0x5a, 0x5b, 0xe6, 0x79, 0x7a, 0x7b => {
+                var src_e: u8 = 4;
+                var dst_e: u8 = 4;
+                var f: u8 = 0;
+                var round = true;
+                var sae = false;
+                var found = true;
+                switch (op) {
+                    0x5a => {
+                        if (pp == 0 and !w) {
+                            f = 4; // ps2pd
+                            src_e = 4;
+                            dst_e = 8;
+                            round = false;
+                            sae = true;
+                        } else if (pp == 1 and w) {
+                            f = 3; // pd2ps
+                            src_e = 8;
+                            dst_e = 4;
+                        } else found = false;
+                    },
+                    0x5b => {
+                        if (pp == 0 and !w) {
+                            f = 0; // dq2ps
+                        } else if (pp == 1 and !w) {
+                            f = 1; // ps2dq
+                        } else if (pp == 2 and !w) {
+                            f = 2; // t tps2dq
+                            round = false;
+                            sae = true;
+                        } else if (pp == 0 and w) {
+                            f = 7; // qq2ps
+                            src_e = 8;
+                            dst_e = 4;
+                        } else found = false;
+                    },
+                    0xe6 => {
+                        if (pp == 1 and w) {
+                            f = 6; // ttpd2dq
+                            src_e = 8;
+                            dst_e = 4;
+                            round = false;
+                            sae = true;
+                        } else if (pp == 3 and w) {
+                            f = 5; // pd2dq
+                            src_e = 8;
+                            dst_e = 4;
+                        } else if (pp == 2 and w) {
+                            f = 8; // qq2pd
+                            src_e = 8;
+                            dst_e = 8;
+                        } else found = false;
+                    },
+                    0x79 => {
+                        if (pp == 0 and !w) {
+                            f = 13; // ps2udq
+                        } else if (pp == 0 and w) {
+                            f = 14; // pd2udq
+                            src_e = 8;
+                            dst_e = 4;
+                        } else found = false;
+                    },
+                    0x7a => {
+                        if (pp == 3 and !w) {
+                            f = 11; // udq2ps
+                        } else if (pp == 2 and !w) {
+                            f = 12; // udq2pd
+                            src_e = 4;
+                            dst_e = 8;
+                        } else found = false;
+                    },
+                    0x7b => {
+                        if (pp == 1 and !w) {
+                            f = 9; // ps2qq
+                            src_e = 4;
+                            dst_e = 8;
+                        } else if (pp == 1 and w) {
+                            f = 10; // pd2qq
+                            src_e = 8;
+                            dst_e = 8;
+                        } else found = false;
+                    },
+                    else => found = false,
+                }
+                if (!found) return common.invalid(d.s, d.raw);
+                form = f;
+                evex2 = .cvt;
+                const mx: u16 = if (src_e > dst_e) src_e else dst_e;
+                tuple_bytes = @intCast(((@as(u16, 16) << @as(u4, @intCast(ll0))) / mx) * src_e);
+                allow_round = round;
+                allow_sae = sae;
+                allow_bcast = true;
+                bcast_elem = src_e;
+                matched = true;
+            },
             0x51 => {
                 if (pp == 0 and !w) {
                     form = 0;
@@ -1473,6 +1576,13 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 is_cmpk = true;
                 allow_bcast = true;
                 bcast_elem = 4;
+                matched = true;
+            },
+            0x70 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                form = 0;
+                evex2 = .pshufd;
+                need_imm = true;
                 matched = true;
             },
             0x71, 0x72, 0x73 => {
@@ -1719,6 +1829,69 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 }
                 matched = true;
             },
+            0x00 => {
+                if (pp != 1 or w) return common.invalid(d.s, d.raw);
+                form = 0;
+                evex2 = .pshufb;
+                matched = true;
+            },
+            0x36, 0x16, 0x0c, 0x0d, 0x7a, 0x7b, 0x7c => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                if (op == 0x36) {
+                    form = 0 + @as(u8, @intFromBool(w)); // vpermd/q
+                } else if (op == 0x16) {
+                    form = 2 + @as(u8, @intFromBool(w)); // vpermps/pd
+                } else if (op == 0x0c or op == 0x0d) {
+                    if (w != (op == 0x0d)) return common.invalid(d.s, d.raw);
+                    form = if (op == 0x0d) 7 else 6; // vpermilps/pd var
+                } else if (op == 0x7a) {
+                    if (w) return common.invalid(d.s, d.raw);
+                    form = 0; // vpbroadcastb
+                } else if (op == 0x7b) {
+                    if (w) return common.invalid(d.s, d.raw);
+                    form = 1; // vpbroadcastw
+                } else {
+                    form = 2 + @as(u8, @intFromBool(w)); // vpbroadcastd/q
+                }
+                evex2 = if (op >= 0x7a) .bcast else .perm;
+                if (op == 0x7a) tuple_bytes = 1 else if (op == 0x7b) tuple_bytes = 2 else if (op == 0x7c) tuple_bytes = if (w) 8 else 4;
+                matched = true;
+            },
+            0x75, 0x76, 0x77, 0x7d, 0x7e, 0x7f => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const base: u8 = switch (op) {
+                    0x75 => 0, // i2 b/w
+                    0x76 => 2, // i2 d/q
+                    0x77 => 4, // i2 ps/pd
+                    0x7d => 6, // t2 b/w
+                    0x7e => 8, // t2 d/q
+                    else => 10, // t2 ps/pd
+                };
+                form = base + @as(u8, @intFromBool(w));
+                evex2 = .permi2;
+                matched = true;
+            },
+            0x2a, 0x3a => {
+                if (pp != 2) return common.invalid(d.s, d.raw);
+                if (op == 0x2a) {
+                    if (!w) return common.invalid(d.s, d.raw);
+                    form = 4; // mb2q
+                } else {
+                    if (w) return common.invalid(d.s, d.raw);
+                    form = 5; // mw2d
+                }
+                evex2 = .bcast;
+                mask_forbidden = true;
+                matched = true;
+            },
+            0x88, 0x89, 0x8a, 0x8b => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const base: u8 = if (op == 0x88 or op == 0x8a) 0 else 2;
+                form = base + @as(u8, @intFromBool(w));
+                evex2 = if (op == 0x88 or op == 0x89) .expand else .compress;
+                tuple_bytes = if (form == 1 or form == 3) 8 else 4;
+                matched = true;
+            },
             0x04 => {
                 if (pp != 1 or w) return common.invalid(d.s, d.raw);
                 form = 1;
@@ -1751,6 +1924,31 @@ fn evexOp(d: *Dec) common.DecodeError!void {
         }
     } else if (map == 3) {
         switch (op) {
+            0x03, 0x04, 0x05, 0x18, 0x19, 0x23, 0x38, 0x39, 0x43 => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const pd = w;
+                switch (op) {
+                    0x03 => form = 12 + @as(u8, @intFromBool(pd)), // valign
+                    0x04 => {
+                        if (pd) return common.invalid(d.s, d.raw);
+                        form = 4; // vpermilps imm
+                    },
+                    0x05 => {
+                        if (!pd) return common.invalid(d.s, d.raw);
+                        form = 5; // vpermilpd imm
+                    },
+                    0x18 => form = 14 + @as(u8, @intFromBool(pd)), // insertf
+                    0x19 => form = 18 + @as(u8, @intFromBool(pd)), // extractf
+                    0x23 => form = 8 + @as(u8, @intFromBool(pd)), // shuff
+                    0x38 => form = 16 + @as(u8, @intFromBool(pd)), // inserti
+                    0x39 => form = 20 + @as(u8, @intFromBool(pd)), // extracti
+                    else => form = 10 + @as(u8, @intFromBool(pd)), // shufi
+                }
+                evex2 = .perm;
+                if (form >= 14 and form <= 21) tuple_bytes = 16;
+                need_imm = true;
+                matched = true;
+            },
             0x1f, 0x1e, 0x3f, 0x3e => {
                 if (pp != 1) return common.invalid(d.s, d.raw);
                 if (op == 0x1f or op == 0x1e) {
@@ -1807,6 +2005,15 @@ fn evexOp(d: *Dec) common.DecodeError!void {
     }
     if (is_mov and avx == .evex_mov_store and ins.mem and z)
         return common.invalid(d.s, d.raw);
+    if (evex2) |e| {
+        if (e == .compress and ins.mem and z) return common.invalid(d.s, d.raw);
+        if (e == .perm and form >= 18 and form <= 21 and ins.mem and z)
+            return common.invalid(d.s, d.raw);
+        if ((e == .expand or e == .compress or e == .bcast or e == .pshufd) and ins.evex_v != 0)
+            return common.invalid(d.s, d.raw);
+        if (e == .perm and (form == 4 or form == 5 or (form >= 18 and form <= 21)) and ins.evex_v != 0)
+            return common.invalid(d.s, d.raw);
+    }
     if (mask_forbidden) {
         if (aaa != 0 or z) return common.invalid(d.s, d.raw);
     } else if (is_cmpk) {
