@@ -31,6 +31,7 @@ static void foldv(__m128i v) {
 static void foldi(int v) { fold((uint64_t)(uint32_t)v); }
 
 static uint8_t a[BUF], b[BUF], m[BUF];
+static __m128i adata[4] __attribute__((aligned(16)));
 
 static void edge(void) {
   __m128i a = _mm_set_epi16((short)0x7fff, (short)0x7fff, (short)0x8000,
@@ -85,6 +86,77 @@ static void edge(void) {
   foldi(_mm_testc_si128(_mm_setzero_si128(), _mm_setzero_si128()));
   foldi(_mm_testz_si128(_mm_set1_epi8(-1), _mm_set1_epi8(0)));
   foldi(_mm_testc_si128(_mm_set1_epi8(-1), _mm_set1_epi8(-1)));
+
+  // PMULHRSW rounding edges, integer min/max, PHMINPOSUW, blends.
+  foldv(_mm_mulhrs_epi16(a, b));
+  foldv(_mm_mulhrs_epi16(_mm_set1_epi16((short)0x8000), _mm_set1_epi16((short)0x8000)));
+  foldv(_mm_mulhrs_epi16(_mm_set1_epi16((short)0x7fff), _mm_set1_epi16((short)0x7fff)));
+  foldv(_mm_min_epi8(a, b));
+  foldv(_mm_max_epi8(a, b));
+  foldv(_mm_min_epi32(a, b));
+  foldv(_mm_max_epi32(a, b));
+  foldv(_mm_min_epu16(a, b));
+  foldv(_mm_max_epu16(a, b));
+  foldv(_mm_min_epu32(a, b));
+  foldv(_mm_max_epu32(a, b));
+  foldv(_mm_minpos_epu16(a));
+  foldv(_mm_minpos_epu16(_mm_set_epi16(1, 2, 3, 4, 5, 6, 7, 7)));
+  {
+    __m128i vm = _mm_loadu_si128((const __m128i *)(const void *)m);
+    foldv(_mm_castps_si128(_mm_blendv_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b),
+                                         _mm_castsi128_ps(vm))));
+    foldv(_mm_castpd_si128(_mm_blendv_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b),
+                                         _mm_castsi128_pd(vm))));
+  }
+  foldv(_mm_blend_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), 0x0));
+  foldv(_mm_blend_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), 0x5));
+  foldv(_mm_blend_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), 0xa));
+  foldv(_mm_blend_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), 0xf));
+  foldv(_mm_blend_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b), 0x1));
+  foldv(_mm_blend_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b), 0x2));
+  foldv(_mm_blend_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b), 0x3));
+}
+
+static void setmx(uint32_t rc, uint32_t extra) {
+  uint32_t m = 0x1f80u | extra;
+  _mm_setcsr((m & ~0x6000u) | ((rc & 3u) << 13));
+  _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+static void foldd(double d) { uint64_t u; memcpy(&u, &d, 8); fold(u); }
+
+static void rndd(uint64_t x, unsigned imm) {
+  volatile double v; memcpy((void *)&v, &x, 8);
+  volatile double dest[2] = { 2.0, 3.0 };
+  double out[2];
+#define D(n) case n: asm volatile("movupd %1,%%xmm0\n\troundsd $" #n ", %2, %%xmm0\n\tmovupd %%xmm0,%0" : "=m"(out) : "m"(dest), "m"(v) : "xmm0","memory"); break;
+  switch (imm) {
+    D(0) D(1) D(2) D(3) D(4) D(5) D(6) D(7)
+    D(8) D(9) D(10) D(11) D(12) D(13) D(14) D(15)
+    default: out[0] = v; out[1] = dest[1]; break;
+  }
+#undef D
+  foldd(out[0]); foldd(out[1]); fold(_mm_getcsr() & 0x3f);
+}
+
+static void rndd_all(void) {
+  static const uint64_t vals[] = {
+    0x4004000000000000ULL, 0xc004000000000000ULL, 0x400c000000000000ULL,
+    0xc00c000000000000ULL, 0x3ff8000000000000ULL, 0xbff8000000000000ULL,
+    0x3fe0000000000000ULL, 0xbfe0000000000000ULL, 0x4330000000000001ULL,
+    0x0000000000000000ULL, 0x8000000000000000ULL, 0x7ff0000000000000ULL,
+    0xfff0000000000000ULL, 0x0000000000000001ULL, 0x8000000000000001ULL,
+    0x7ff8000000000001ULL, 0x7ff0000000000001ULL,
+  };
+  for (uint32_t rc = 0; rc < 4; rc++) {
+    for (unsigned imm = 0; imm < 16; imm++) {
+      setmx(rc, 0);
+      for (unsigned vi = 0; vi < sizeof(vals) / sizeof(vals[0]); vi++) rndd(vals[vi], imm);
+    }
+    setmx(rc, 0x40);
+    for (unsigned vi = 0; vi < sizeof(vals) / sizeof(vals[0]); vi++) rndd(vals[vi], 4);
+    setmx(rc, 0x8040);
+    for (unsigned vi = 0; vi < sizeof(vals) / sizeof(vals[0]); vi++) rndd(vals[vi], 12);
+  }
 }
 
 int main(void) {
@@ -93,7 +165,9 @@ int main(void) {
     b[i] = (uint8_t)(i * 53 + 7);
     m[i] = (uint8_t)((i & 3) == 0 ? 0x80 : (i & 3) == 1 ? 0x00 : 0xff);
   }
+  memcpy(adata, a, BUF);
   edge();
+  rndd_all();
   volatile uint32_t rounds = ROUNDS;
   for (uint32_t r = 0; r < rounds; r++) {
     for (int j = 0; j < BUF; j += 16) {
@@ -118,6 +192,24 @@ int main(void) {
       foldv(_mm_alignr_epi8(va, vb, 19));
       foldv(_mm_blendv_epi8(va, vb, vm));
       foldv(_mm_blend_epi16(va, vb, 0x5a));
+      foldv(_mm_mulhrs_epi16(va, vb));
+      foldv(_mm_min_epi8(va, vb));
+      foldv(_mm_max_epi8(va, vb));
+      foldv(_mm_min_epi32(va, vb));
+      foldv(_mm_max_epi32(va, vb));
+      foldv(_mm_min_epu16(va, vb));
+      foldv(_mm_max_epu16(va, vb));
+      foldv(_mm_min_epu32(va, vb));
+      foldv(_mm_max_epu32(va, vb));
+      foldv(_mm_minpos_epu16(va));
+      foldv(_mm_castps_si128(_mm_blendv_ps(_mm_castsi128_ps(va), _mm_castsi128_ps(vb),
+                                           _mm_castsi128_ps(vm))));
+      foldv(_mm_castpd_si128(_mm_blendv_pd(_mm_castsi128_pd(va), _mm_castsi128_pd(vb),
+                                           _mm_castsi128_pd(vm))));
+      foldv(_mm_blend_ps(_mm_castsi128_ps(va), _mm_castsi128_ps(vb), 0x5));
+      foldv(_mm_blend_ps(_mm_castsi128_ps(va), _mm_castsi128_ps(vb), 0xa));
+      foldv(_mm_blend_pd(_mm_castsi128_pd(va), _mm_castsi128_pd(vb), 0x2));
+      if (j == 0) foldv(_mm_stream_load_si128(&adata[j / 16]));
       foldi(_mm_testz_si128(va, vb));
       foldi(_mm_testc_si128(va, vb));
 

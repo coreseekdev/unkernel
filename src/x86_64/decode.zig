@@ -330,6 +330,28 @@ pub const Sse = enum(u8) {
     pcmpeqq,
     pcmpgtq,
     roundss,
+    roundsd,
+    pmulhrsw,
+    blendvps,
+    blendvpd,
+    movntdqa,
+    pminsb,
+    pminsd,
+    pminuw,
+    pminud,
+    pmaxsb,
+    pmaxsd,
+    pmaxuw,
+    pmaxud,
+    phminposuw,
+    blendps,
+    blendpd,
+    // SSE4.2 string compare (0F 3A 60-63; PCMPESTRx explicit lengths,
+    // PCMPISTRx implicit/NUL-terminated lengths)
+    pcmpestrm,
+    pcmpestri,
+    pcmpistrm,
+    pcmpistri,
 };
 
 /// x87 sub-ops (the small set long double needs; the rest is #UD).
@@ -1157,7 +1179,10 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
         0x08 => ins.sse = .psignb,
         0x09 => ins.sse = .psignw,
         0x0a => ins.sse = .psignd,
+        0x0b => ins.sse = .pmulhrsw,
         0x10 => ins.sse = .pblendvb,
+        0x14 => ins.sse = .blendvps,
+        0x15 => ins.sse = .blendvpd,
         0x17 => ins.sse = .ptest,
         0x1c => ins.sse = .pabsb,
         0x1d => ins.sse = .pabsw,
@@ -1188,6 +1213,10 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
         },
         0x28 => ins.sse = .pmuldq,
         0x29 => ins.sse = .pcmpeqq,
+        0x2a => {
+            if (!ins.mem) return common.invalid(d.s, d.raw);
+            ins.sse = .movntdqa;
+        },
         0x2b => ins.sse = .packusdw,
         0x30 => {
             ins.sse = .pmovzxbw;
@@ -1214,7 +1243,16 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
             ins.aux = 8;
         },
         0x37 => ins.sse = .pcmpgtq,
+        0x38 => ins.sse = .pminsb,
+        0x39 => ins.sse = .pminsd,
+        0x3a => ins.sse = .pminuw,
+        0x3b => ins.sse = .pminud,
+        0x3c => ins.sse = .pmaxsb,
+        0x3d => ins.sse = .pmaxsd,
+        0x3e => ins.sse = .pmaxuw,
+        0x3f => ins.sse = .pmaxud,
         0x40 => ins.sse = .pmulld,
+        0x41 => ins.sse = .phminposuw,
         else => return common.invalid(d.s, d.raw),
     }
 }
@@ -1230,6 +1268,34 @@ fn sseOp3a(d: *Dec) common.DecodeError!void {
     switch (op) {
         0x0a => {
             ins.sse = .roundss;
+            ins.imm = try d.immN(1);
+        },
+        0x0b => {
+            ins.sse = .roundsd;
+            ins.imm = try d.immN(1);
+        },
+        0x0c => {
+            ins.sse = .blendps;
+            ins.imm = try d.immN(1);
+        },
+        0x0d => {
+            ins.sse = .blendpd;
+            ins.imm = try d.immN(1);
+        },
+        0x60 => {
+            ins.sse = .pcmpestrm;
+            ins.imm = try d.immN(1);
+        },
+        0x61 => {
+            ins.sse = .pcmpestri;
+            ins.imm = try d.immN(1);
+        },
+        0x62 => {
+            ins.sse = .pcmpistrm;
+            ins.imm = try d.immN(1);
+        },
+        0x63 => {
+            ins.sse = .pcmpistri;
             ins.imm = try d.immN(1);
         },
         0x0e => {
