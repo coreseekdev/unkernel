@@ -68,6 +68,7 @@ const statNames = [
   "sample_blocks", "sample_hits", "sample_exits", "edge2_sample_exits",
   "edge2_ge32", "edge2_half", "edge2_80", "sample_done",
   "sample_pro_bytes", "sample_epi_bytes", "sample_gpr_loads", "sample_gpr_stores",
+  "sample_xmm_loads", "sample_xmm_stores",
   "sample_store_save", "sample_flags_load", "sample_flags_store", "sample_fs", "sample_gs",
 ];
 function readStats(ex, mem) {
@@ -129,26 +130,41 @@ if (compiles === 0) {
 // retired instruction count must match.
 const { writeFile } = await import("node:fs/promises");
 
-function elfFromCode(code) {
-  const file = new Uint8Array(0x1000 + code.length);
+function elfFromCode(code, { base = 0x401000, flags = 5, size = null, data = null } = {}) {
+  const memsz = size ?? code.length;
+  const dataLen = data ? Math.ceil(data.length / 0x1000) * 0x1000 : 0;
+  const dataOff = data ? 0x2000 : 0;
+  const file = new Uint8Array(Math.max(0x1000 + code.length, dataOff + dataLen));
   const dv = new DataView(file.buffer);
   file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
   dv.setUint16(16, 2, true); // ET_EXEC
   dv.setUint16(18, 62, true); // x86-64
   dv.setUint32(20, 1, true);
-  dv.setBigUint64(24, 0x401000n, true); // entry
+  dv.setBigUint64(24, BigInt(base), true); // entry
   dv.setBigUint64(32, 64n, true); // phoff
   dv.setUint16(52, 64, true); // ehsize
   dv.setUint16(54, 56, true); // phentsize
-  dv.setUint16(56, 1, true); // phnum
+  dv.setUint16(56, data ? 2 : 1, true); // phnum
   dv.setUint32(64, 1, true); // PT_LOAD
-  dv.setUint32(68, 5, true); // R+X
+  dv.setUint32(68, flags, true);
   dv.setBigUint64(72, 0x1000n, true);
-  dv.setBigUint64(80, 0x401000n, true);
-  dv.setBigUint64(88, 0x401000n, true);
+  dv.setBigUint64(80, BigInt(base), true);
+  dv.setBigUint64(88, BigInt(base), true);
   dv.setBigUint64(96, BigInt(code.length), true);
-  dv.setBigUint64(104, BigInt(code.length), true);
+  dv.setBigUint64(104, BigInt(memsz), true);
   dv.setBigUint64(112, 0x1000n, true);
+  if (data) {
+    // second PT_LOAD: a fixed RW data window at 0x410000
+    dv.setUint32(120, 1, true);
+    dv.setUint32(124, 6, true); // R+W
+    dv.setBigUint64(128, BigInt(dataOff), true);
+    dv.setBigUint64(136, 0x410000n, true);
+    dv.setBigUint64(144, 0x410000n, true);
+    dv.setBigUint64(152, BigInt(dataLen), true);
+    dv.setBigUint64(160, BigInt(dataLen), true);
+    dv.setBigUint64(168, 0x1000n, true);
+    file.set(data, dataOff);
+  }
   file.set(code, 0x1000);
   return file;
 }
@@ -616,6 +632,110 @@ function carryMemCode(n) {
   return b;
 }
 
+// SSE stage 1: MOVUPS/MOVUPD/MOVDQU/LDDQU/MOVAPS/MOVAPD/MOVDQA and PXOR,
+// register and 16-byte memory forms. The loop is one hot block.
+function sseMemCode(n) {
+  const { b, u8, u32, movabs } = codeBuilder();
+  movabs(8, 0);
+  movabs(15, n);
+  u8(0x48); u8(0x83); u8(0xec); u8(0x80); // sub rsp,128
+  u8(0x48); u8(0x83); u8(0xe4); u8(0xf0); // and rsp,-16
+  movabs(0, 0x1122334455667788n);
+  for (const off of [0, 8, 16, 24, 32, 40, 48, 56]) {
+    u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(off); // mov [rsp+off],rax
+  }
+  const loopAt = b.length;
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x04); u8(0x24); // movdqu xmm0,[rsp]
+  u8(0x0f); u8(0x10); u8(0x4c); u8(0x24); u8(0x08); // movups xmm1,[rsp+8]
+  u8(0x66); u8(0x0f); u8(0xef); u8(0xc1); // pxor xmm0,xmm1
+  u8(0x66); u8(0x0f); u8(0xef); u8(0x44); u8(0x24); u8(0x08); // pxor xmm0,[rsp+8]
+  u8(0x0f); u8(0x11); u8(0x44); u8(0x24); u8(0x08); // movups [rsp+8],xmm0
+  u8(0x0f); u8(0x28); u8(0x14); u8(0x24); // movaps xmm2,[rsp]
+  u8(0x66); u8(0x0f); u8(0x7f); u8(0x14); u8(0x24); // movdqa [rsp],xmm2
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x1c); u8(0x24); // movdqu xmm3,[rsp]
+  u8(0xf3); u8(0x0f); u8(0x7f); u8(0x5c); u8(0x24); u8(0x20); // movdqu [rsp+32],xmm3
+  u8(0xf2); u8(0x0f); u8(0xf0); u8(0x64); u8(0x24); u8(0x08); // lddqu xmm4,[rsp+8]
+  u8(0x66); u8(0x0f); u8(0x10); u8(0x6c); u8(0x24); u8(0x08); // movupd xmm5,[rsp+8]
+  u8(0x66); u8(0x0f); u8(0x28); u8(0x34); u8(0x24); // movapd xmm6,[rsp]
+  u8(0x66); u8(0x0f); u8(0x29); u8(0x34); u8(0x24); // movapd [rsp],xmm6
+  u8(0x66); u8(0x0f); u8(0x6f); u8(0x3c); u8(0x24); // movdqa xmm7,[rsp]
+  u8(0x48); u8(0x8b); u8(0x44); u8(0x24); u8(0x20); // mov rax,[rsp+32]
+  u8(0x49); u8(0x01); u8(0xc0); // add r8,rax
+  u8(0x49); u8(0x83); u8(0xef); u8(1); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0); // cmp r15,0
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loopAt - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// Aligned MOVAPS with a misaligned address: the JIT must hand back before
+// the access, and the interpreter must raise the same fault.
+function sseAlignCode(store) {
+  const { b, u8, movabs } = codeBuilder();
+  u8(0x48); u8(0x83); u8(0xec); u8(0x40); // sub rsp,64
+  u8(0x48); u8(0x83); u8(0xe4); u8(0xf0); // and rsp,-16
+  if (store) {
+    u8(0x0f); u8(0x29); u8(0x44); u8(0x24); u8(0x08); // movaps [rsp+8],xmm0
+  } else {
+    u8(0x0f); u8(0x28); u8(0x44); u8(0x24); u8(0x08); // movaps xmm0,[rsp+8]
+  }
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// 16-byte access crossing the 0x411000 page boundary in a fixed RW window.
+function sseStraddleCode(n) {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(8, 0);
+  movabs(15, n);
+  movabs(11, 0x410ff8n);
+  movabs(0, 0x1122334455667788n);
+  u8(0x49); u8(0x89); u8(0x03); // mov [r11],rax
+  u8(0x49); u8(0x89); u8(0x43); u8(0x08); // mov [r11+8],rax
+  const loopAt = b.length;
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x6f); u8(0x03); // movdqu xmm0,[r11]
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x7f); u8(0x03); // movdqu [r11],xmm0
+  u8(0x49); u8(0x8b); u8(0x03); // mov rax,[r11]
+  u8(0x49); u8(0x01); u8(0xc0); // add r8,rax
+  u8(0x49); u8(0x83); u8(0xef); u8(1);
+  u8(0x49); u8(0x83); u8(0xff); u8(0);
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loopAt - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
+// Store 16 bytes with SSE into a decoded code page (W+X segment), then read
+// the first 8 bytes back with a GPR load. The store must hand back and take
+// the interpreter/SMC path; the read must see the new data.
+function sseCodePageCode() {
+  const { b, u8, u32, movabs } = codeBuilder();
+  movabs(8, 0);
+  movabs(0, 0x1122334455667788n);
+  u8(0x48); u8(0x83); u8(0xec); u8(0x20); // sub rsp,32
+  u8(0x48); u8(0x83); u8(0xe4); u8(0xf0); // and rsp,-16
+  u8(0x48); u8(0x89); u8(0x04); u8(0x24); // mov [rsp],rax
+  u8(0x0f); u8(0x10); u8(0x04); u8(0x24); // movups xmm0,[rsp]
+  movabs(11, 0x410ff0n);
+  u8(0x41); u8(0x0f); u8(0x11); u8(0x03); // movups [r11],xmm0
+  u8(0x49); u8(0x8b); u8(0x03); // mov rax,[r11]
+  movabs(2, 0x1122334455667788n);
+  u8(0x48); u8(0x39); u8(0xd0); // cmp rax,rdx
+  u8(0x0f); u8(0x95); u8(0xc2); // setne dl
+  u8(0x0f); u8(0xb6); u8(0xfa); // movzx edi,dl
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
 // Predicate-only flag cases: SETcc/CMOVcc followed by a full flag writer,
 // and a forward JZ whose both successors begin with full flag writers.
 function flagSafeCode(n) {
@@ -786,7 +906,7 @@ function cmpxchgCode(n) {
 
 async function measure(name, code, expectedStatus, expectedInsns, opts = {}) {
   const path = join(prefix, "x86_64", `jitloop-${name}.elf`);
-  await writeFile(path, elfFromCode(code));
+  await writeFile(path, elfFromCode(code, opts.elf));
   const interp = await runWasm(path, { jit: false, flags: 1 });
   const jitted = await runWasm(path, { jit: true, flags: 1, eager: opts.eager ?? true });
   const stat = (s, key) => {
@@ -839,6 +959,17 @@ await measure("shiftflags", shiftFlagsCode(1_000_001), null, null, { printStats:
 await measure("callbranch", callBranchCode(2_000_001), null, 5 + callBranchPerIter * 2_000_001, { eager: false, printStats: true });
 await measure("jmpchain", jmpChainCode(2_000_001), null, null, { printStats: true });
 await measure("cmpxchg", cmpxchgCode(100_000), null, null, { printStats: true });
+await measure("ssemem", sseMemCode(200_001), null, null, { printStats: true });
+await measure("ssealignload", sseAlignCode(false), null, null, { printStats: true });
+await measure("ssealignstore", sseAlignCode(true), null, null, { printStats: true });
+await measure("ssestraddle", sseStraddleCode(100_001), null, null, {
+  elf: { data: new Uint8Array(0x2000) },
+  printStats: true,
+});
+await measure("ssecodepage", sseCodePageCode(), null, null, {
+  elf: { base: 0x410000, flags: 7, size: 0x1000 },
+  printStats: true,
+});
 
 // Stage 3 readiness: a self-contained v128 module compiled through the same
 // host path. It declares one v128 local and uses v128.const/xor/extract.

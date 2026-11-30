@@ -93,6 +93,8 @@ pub const Stats = extern struct {
     sample_epi_bytes: u64 = 0,
     sample_gpr_loads: u64 = 0,
     sample_gpr_stores: u64 = 0,
+    sample_xmm_loads: u64 = 0,
+    sample_xmm_stores: u64 = 0,
     sample_store_save: u64 = 0,
     sample_flags_load: u64 = 0,
     sample_flags_store: u64 = 0,
@@ -279,6 +281,8 @@ pub fn noteSampleEntry(e: anytype) void {
     stats.sample_epi_bytes += m.epi_bytes;
     stats.sample_gpr_loads += m.gpr_load;
     stats.sample_gpr_stores += m.gpr_store;
+    stats.sample_xmm_loads += m.xmm_load;
+    stats.sample_xmm_stores += m.xmm_store;
     stats.sample_store_save += m.store_save;
     if (m.cost_flags & 1 != 0) stats.sample_flags_load += 1;
     if (m.cost_flags & 2 != 0) stats.sample_flags_store += 1;
@@ -312,14 +316,14 @@ pub fn endRun(executed: u64, compiled: u64) void {
 
 fn statsExport(out: [*]u64) callconv(.c) u32 {
     const fields = [_]*const u64{
-        &stats.modules,            &stats.compile_fails,     &stats.translated_insns,  &stats.entries,
-        &stats.compiled_insns,     &stats.interpreted_insns, &stats.hb_prefix,         &stats.hb_read,
-        &stats.hb_write,           &stats.hb_code,           &stats.stops_irq,         &stats.stops_budget,
-        &stats.links,              &stats.sample_blocks,     &stats.sample_hits,       &stats.sample_exits,
-        &stats.edge2_sample_exits, &stats.edge2_ge32,        &stats.edge2_half,        &stats.edge2_80,
-        &stats.sample_done,        &stats.sample_pro_bytes,  &stats.sample_epi_bytes,  &stats.sample_gpr_loads,
-        &stats.sample_gpr_stores,  &stats.sample_store_save, &stats.sample_flags_load, &stats.sample_flags_store,
-        &stats.sample_fs,          &stats.sample_gs,
+        &stats.modules,            &stats.compile_fails,      &stats.translated_insns,  &stats.entries,
+        &stats.compiled_insns,     &stats.interpreted_insns,  &stats.hb_prefix,         &stats.hb_read,
+        &stats.hb_write,           &stats.hb_code,            &stats.stops_irq,         &stats.stops_budget,
+        &stats.links,              &stats.sample_blocks,      &stats.sample_hits,       &stats.sample_exits,
+        &stats.edge2_sample_exits, &stats.edge2_ge32,         &stats.edge2_half,        &stats.edge2_80,
+        &stats.sample_done,        &stats.sample_pro_bytes,   &stats.sample_epi_bytes,  &stats.sample_gpr_loads,
+        &stats.sample_gpr_stores,  &stats.sample_xmm_loads,   &stats.sample_xmm_stores, &stats.sample_store_save,
+        &stats.sample_flags_load,  &stats.sample_flags_store, &stats.sample_fs,         &stats.sample_gs,
     };
     for (fields, 0..) |p, i| out[i] = p.*;
     return fields.len;
@@ -374,6 +378,8 @@ pub const Meta = extern struct {
     epi_bytes: u16 = 0,
     gpr_load: u8 = 0,
     gpr_store: u8 = 0,
+    xmm_load: u8 = 0,
+    xmm_store: u8 = 0,
     store_save: u8 = 0,
     /// bit0 flags load, bit1 flags store, bit2 fs, bit3 gs.
     cost_flags: u8 = 0,
@@ -782,6 +788,34 @@ fn getReg(e: *Emit, r: u4, sz: u8, rex: bool) void {
     }
 }
 
+/// XMM0..15 live in v128 locals 37..52; the memory image is
+/// Regs.xmm[16][2]u64 (16 bytes per register).
+inline fn xmmLocal(i: u4) u32 {
+    return @as(u32, l_xmm0) + @as(u32, i);
+}
+
+inline fn xmmOff(i: u4) u64 {
+    return @offsetOf(Regs, "xmm") + @as(u64, i) * 16;
+}
+
+fn getXmm(e: *Emit, i: u4) void {
+    e.get(l_x);
+    e.op(0xfd);
+    e.uleb(0x00); // v128.load
+    e.uleb(0);
+    e.uleb(xmmOff(i));
+    e.set(xmmLocal(i));
+}
+
+fn setXmm(e: *Emit, i: u4) void {
+    e.get(l_x);
+    e.get(xmmLocal(i));
+    e.op(0xfd);
+    e.uleb(0x0b); // v128.store
+    e.uleb(0);
+    e.uleb(xmmOff(i));
+}
+
 /// Pop the value on the stack into register `r` with x86 write semantics
 /// (8/16-bit partial writes keep the rest, 32-bit writes zero-extend).
 fn setReg(e: *Emit, r: u4, sz: u8, rex: bool) void {
@@ -876,6 +910,14 @@ pub fn supported(ins: *const Insn) bool {
             else => false,
         },
         .pop => ins.opsz == 8 and ins.form == 0x58 and !ins.mem,
+        .sse => blk: {
+            if (!simd_ok) break :blk false;
+            break :blk switch (ins.sse) {
+                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor => true,
+                .lddqu => ins.mem,
+                else => false,
+            };
+        },
         else => false,
     };
 }
@@ -932,7 +974,7 @@ fn markWritten(w: *u16, ins: *const Insn) void {
             mark_rax = true;
         },
         .pop => mark_rm = true,
-        .push, .leave, .call, .ret, .jmp, .jcc, .nop, .endbr, .pause => {},
+        .push, .leave, .call, .ret, .jmp, .jcc, .nop, .endbr, .pause, .sse => {},
         else => {
             if (ins.has_modrm) {
                 mark_reg = true;
@@ -1579,6 +1621,31 @@ fn memLoad(e: *Emit, size: u8) void {
     e.mem(loadOp(size), sizeAlign(size), 0);
 }
 
+/// 16-byte fast-path load: 0xfd 0x00 v128.load, unaligned-safe.
+fn memLoad128(e: *Emit) void {
+    e.get(l_e);
+    e.mem(W.i64_load, 3, tlb_r_off + 8);
+    e.get(l_va);
+    e.op(W.i64_add);
+    e.op(0xfd);
+    e.uleb(0x00);
+    e.uleb(0);
+    e.uleb(0);
+}
+
+/// 16-byte fast-path store of XMM `src` to l_va (after tlbWriteCheck).
+fn memStore128(e: *Emit, src: u4) void {
+    e.get(l_e);
+    e.mem(W.i64_load, 3, tlb_w_off + 8);
+    e.get(l_va);
+    e.op(W.i64_add);
+    e.get(xmmLocal(src));
+    e.op(0xfd);
+    e.uleb(0x0b);
+    e.uleb(0);
+    e.uleb(0);
+}
+
 /// Store l_val to l_va (after tlbWriteCheck).
 fn memStore(e: *Emit, size: u8) void {
     e.get(l_e);
@@ -1672,6 +1739,73 @@ fn signExtend(e: *Emit, bits: u8) void {
     e.op(W.i64_shl);
     e.k64(sh);
     e.op(W.i64_shr_s);
+}
+
+/// MOVAPS/MOVAPD/MOVDQA memory forms require 16-byte alignment. A
+/// misaligned address hands back before any state change; the interpreter
+/// re-executes the op and raises the exact #GP. The kind only selects the
+/// hand-back bucket (load vs store).
+fn sseAlignCheck(e: *Emit, pc: u64, is_store: bool) void {
+    e.get(l_va);
+    e.k64(15);
+    e.op(W.i64_and);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.open(W.@"if", W.void_t);
+    handBack(e, pc, if (is_store) kind_hb_write else kind_hb_read);
+    e.close();
+}
+
+fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const dst = ins.reg;
+    const src = ins.rm;
+    const aligned = ins.sse == .movaps or ins.sse == .movapd or ins.sse == .movdqa;
+    switch (ins.sse) {
+        .movups, .movupd, .movdqu, .lddqu, .movaps, .movapd, .movdqa => {
+            if (ins.aux == 1) {
+                // store: value = XMM[reg], destination = rm (memory or XMM)
+                if (ins.mem) {
+                    emitEa(e, ins, next, true);
+                    e.set(l_va);
+                    if (aligned) sseAlignCheck(e, pc, true);
+                    tlbWriteCheck(e, pc, 16);
+                    memStore128(e, dst);
+                } else {
+                    e.get(xmmLocal(dst));
+                    e.set(xmmLocal(src));
+                }
+            } else {
+                // load: destination = XMM[reg], source = rm (memory or XMM)
+                if (ins.mem) {
+                    emitEa(e, ins, next, true);
+                    e.set(l_va);
+                    if (aligned) sseAlignCheck(e, pc, false);
+                    tlbRead(e, pc, 16);
+                    memLoad128(e);
+                    e.set(xmmLocal(dst));
+                } else {
+                    e.get(xmmLocal(src));
+                    e.set(xmmLocal(dst));
+                }
+            }
+        },
+        .pxor => {
+            if (ins.mem) {
+                emitEa(e, ins, next, true);
+                e.set(l_va);
+                tlbRead(e, pc, 16);
+                memLoad128(e);
+                e.get(xmmLocal(dst));
+            } else {
+                e.get(xmmLocal(dst));
+                e.get(xmmLocal(src));
+            }
+            e.op(0xfd);
+            e.uleb(0x51); // v128.xor
+            e.set(xmmLocal(dst));
+        },
+        else => unreachable,
+    }
 }
 
 fn emitAlu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -2622,6 +2756,7 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
         .cmovcc => emitCmov(e, ins, pc, next),
         .setcc => emitSetcc(e, ins, pc, next),
         .bswap => emitBswap(e, ins),
+        .sse => emitSse(e, ins, pc, next),
         .push => emitPush(e, ins, pc),
         .pop => emitPop(e, ins, pc),
         .call => emitCall(e, ins, pc, next),
@@ -2687,6 +2822,8 @@ const ModuleCost = struct {
     epi_bytes: u16 = 0,
     gpr_load: u8 = 0,
     gpr_store: u8 = 0,
+    xmm_load: u8 = 0,
+    xmm_store: u8 = 0,
     store_save: u8 = 0,
     flags_load: bool = false,
     flags_store: bool = false,
@@ -2745,6 +2882,8 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     // cost at ~18 guest instructions per entry.
     var gprs: u16 = 0;
     var gprs_w: u16 = 0;
+    var xmm_r: u16 = 0;
+    var xmm_w: u16 = 0;
     var flags_read = false;
     var flags_write = false;
     var need_fs = false;
@@ -2752,7 +2891,31 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     for (0..ctx.n) |k| {
         const ins = ctx.ins(k);
         markWritten(&gprs_w, ins);
-        if (ins.has_modrm) {
+        if (ins.op == .sse) {
+            const x = ins.reg;
+            const y = ins.rm;
+            switch (ins.sse) {
+                .movups, .movupd, .movdqu, .lddqu, .movaps, .movapd, .movdqa => {
+                    if (ins.aux == 1) {
+                        xmm_r |= @as(u16, 1) << x;
+                        if (!ins.mem) xmm_w |= @as(u16, 1) << y;
+                    } else {
+                        if (!ins.mem) xmm_r |= @as(u16, 1) << y;
+                        xmm_w |= @as(u16, 1) << x;
+                    }
+                },
+                .pxor => {
+                    xmm_r |= @as(u16, 1) << x;
+                    if (!ins.mem) xmm_r |= @as(u16, 1) << y;
+                    xmm_w |= @as(u16, 1) << x;
+                },
+                else => {},
+            }
+            if (ins.mem) {
+                if (ins.has_base) gprs |= @as(u16, 1) << ins.base;
+                if (ins.has_index) gprs |= @as(u16, 1) << ins.index;
+            }
+        } else if (ins.has_modrm) {
             markGpr(&gprs, ins, ins.reg, false);
             if (ins.mem) {
                 if (ins.has_base) gprs |= @as(u16, 1) << ins.base;
@@ -2786,6 +2949,8 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     }
     mc.gpr_load = @intCast(@popCount(gprs));
     mc.gpr_store = @intCast(@popCount(gprs_w));
+    mc.xmm_load = @intCast(@popCount(xmm_r));
+    mc.xmm_store = @intCast(@popCount(xmm_w));
     mc.store_save = @intCast(@popCount(gprs & ~gprs_w));
     mc.flags_load = flags_read or flags_write;
     mc.flags_store = flags_write;
@@ -2805,8 +2970,13 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     const code_sec = e.reserve();
     e.uleb(1);
     const body = e.reserve();
-    // locals: 28 i64 (4..31), 1 i32 (32)
-    e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });
+    // locals: 32 i64 (4..35), 1 i32 (36), and the 16 reserved v128
+    // (37..52) only when this module actually touches an XMM register.
+    if (simd_ok and (xmm_r | xmm_w) != 0) {
+        e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm, W.v128_t });
+    } else {
+        e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });
+    }
     const pro_before = e.pos;
 
     // f(..., cpu = 0): return 0 at once (the host's warm-up call).
@@ -2829,6 +2999,12 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
         e.get(l_x);
         e.mem(W.i64_load32_u, 2, reg_eflags);
         e.set(l_flags);
+    }
+    if (simd_ok and (xmm_r | xmm_w) != 0) {
+        var xi: usize = 0;
+        while (xi < 16) : (xi += 1) {
+            if (xmm_r & (@as(u16, 1) << @intCast(xi)) != 0) getXmm(&e, @intCast(xi));
+        }
     }
     if (need_fs) {
         e.get(l_x);
@@ -2911,6 +3087,12 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
         e.get(gprLocal(@intCast(i)));
         e.mem(W.i64_store, 3, gprOff(@intCast(i)));
     }
+    if (simd_ok and (xmm_r | xmm_w) != 0) {
+        var xi: usize = 0;
+        while (xi < 16) : (xi += 1) {
+            if (xmm_w & (@as(u16, 1) << @intCast(xi)) != 0) setXmm(&e, @intCast(xi));
+        }
+    }
     if (flags_write) {
         e.get(l_x);
         e.get(l_flags);
@@ -2975,6 +3157,8 @@ fn compile(entry: anytype, m: *Meta, cpu: *Cpu) bool {
     m.epi_bytes = mc.epi_bytes;
     m.gpr_load = mc.gpr_load;
     m.gpr_store = mc.gpr_store;
+    m.xmm_load = mc.xmm_load;
+    m.xmm_store = mc.xmm_store;
     m.store_save = mc.store_save;
     m.cost_flags = (if (mc.flags_load) @as(u8, 1) else 0) |
         (if (mc.flags_store) @as(u8, 2) else 0) |

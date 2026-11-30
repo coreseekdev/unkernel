@@ -150,6 +150,43 @@ workload where per-entry state is shown to dominate the paired time.
 - No guest SSE op is translated yet. The SSE subset remains staged behind
   `simd_ok`; per-op SSE work is Stage 4, not this round.
 
+### Stage 4 SIMD stage 1: XMM state path (2026-11-30)
+
+The XMM file now follows the same masked-state model as the GPRs:
+
+- A module that uses SSE declares the 16 v128 locals (37..52); modules
+  without SSE keep the integer-only local block, so they pay nothing.
+- Prologue loads only the XMMs the module **reads** (`xmm_r`); epilogue
+  stores only the XMMs it **writes** (`xmm_w`), at every exit, hand-back
+  and stop. Integer locals 0..36 and the ABI are unchanged.
+- The first SSE stage is capability-gated by `simd_ok`: MOVUPS/MOVUPD/
+  MOVDQU/LDDQU/MOVAPS/MOVAPD/MOVDQA (register and m128 forms) and PXOR
+  (register and m128). No other SSE op is translated yet.
+- Memory forms use the 16-byte inline TLB fast path (`v128.load/store`,
+  page check on `va+15`). MOVAPS/MOVAPD/MOVDQA memory forms check
+  `va & 15` and hand back before any state change, so the interpreter
+  raises the exact #GP; stores probe the write TLB before writing the
+  XMM local (fault-before-write); the code-page tag routes SMC stores to
+  the interpreter; a page-straddling 16-byte access hands back.
+
+E2E (all exact against the interpreter): `ssemem` (100% compiled, 3.8M
+instructions), aligned load/store faults (status 135, 2 retired), a
+16-byte straddle at 0x411000 (hand-back each iteration), an SSE store
+into a decoded W+X code page (SMC hand-back, read-back correct), and
+PXOR register/memory forms.
+
+Measurements (pinned paired, 4G windows):
+
+| workload | median B/A | min-max | verdict |
+|---|---|---|---|
+| 7-Zip md10 (43 SSE instructions, 10,275 extra compiled) | **0.985** | 0.947-1.038 | within ±5%, unresolved |
+| synthetic SSE-heavy (380,000,016 insns) | **0.134** | 0.132-0.138 | outside noise (~7.5x) |
+
+The 4G md10/18/20 windows compile the same 43 SSE instructions, so the
+7-Zip Total cannot attribute a difference; the synthetic guest isolates
+the codegen and shows the stage works. The base interprets the SSE loop;
+the SIMD build compiles 100% of it.
+
 ## 3. Decisions
 
 ### D1 - Execution model: single-block modules + one direct edge
@@ -275,9 +312,11 @@ architecture is fixed.
 **Single-block wasm64 modules with one directly linked successor, masked
 touched state (load touched, store written, FS/GS only when used), one
 lazy pending flag op, inline data-TLB with hand-back, and the fixed
-`(retired << 8) | kind` ABI.** XMM0..15 are reserved as v128 locals for a
-capability-gated SSE stage; the integer ABI and modules are unchanged
-until an SSE op is enabled.
+`(retired << 8) | kind` ABI.** XMM0..15 are reserved as v128 locals
+for a capability-gated SSE stage; the integer ABI and modules are
+unchanged until an SSE op is enabled. SIMD stage 1 (mov/pxor + masked
+XMM state) is now behind `simd_ok`; it is exact and shows a large win on
+an SSE-heavy synthetic guest, with negligible coverage in 7-Zip.
 
 Do not build a multi-block region for this workload. The hotness data
 (0.006% second-edge demand) and the direct gated experiment (1.033-1.079
@@ -301,7 +340,11 @@ rather than deepen chaining or chase per-op bytes.
   XMM representation are reserved; a v128 probe validates through the
   host. The two-slot pending-flag model and the actual SSE subset remain
   future standalone changes with their own paired measurements.
-- **Stage 4:** per-op tuning only inside the frozen architecture.
+- **Stage 4a (done):** XMM state path + the first SSE stage (mov/pxor)
+  behind `simd_ok`; exact, synthetic paired 0.134.
+- **Stage 4b:** extend SSE only where a target workload justifies it
+  (ALU/shuffle/movss/sd next), and keep integer per-op tuning frozen
+  until the SSE state path has been measured on a real SSE-heavy guest.
 
 ## 7. Consequences and risks
 
