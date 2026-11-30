@@ -989,6 +989,13 @@ advertised AVX512DQ. `test/x86-64-ssebench-dq.c` passes native ==
 interpreter == JIT. BW/IFMA/VBMI remain clear; EVEX is still
 interpreted.
 
+### Stage 4ad: AVX-512 BW advertisement (2026-12-01)
+
+No performance claims. Completed the byte/word integer set, saturating
+narrowing, VDBPSADBW, VPALIGNR, VPSHUFHW/LW and VPERMW, and advertised
+AVX512BW. `test/x86-64-ssebench-bw.c` passes native == interpreter ==
+JIT. IFMA/VBMI remain clear.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
