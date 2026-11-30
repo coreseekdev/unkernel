@@ -1435,7 +1435,7 @@ fn cpuid(s: St) Error!Exit {
             c = 0;
             d = 0;
             if (sub == 0) {
-                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 28) | (1 << 29) | (1 << 31);
+                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 31);
                 c = (1 << 8);
             }
         },
@@ -4944,6 +4944,222 @@ fn evex2Range(s: St, ins: *const Insn) Error!Exit {
     return .next;
 }
 
+fn bwElemSize(sub: decode.Avx) u8 {
+    return switch (sub) {
+        .vpaddb, .vpsubb, .vpavgb, .vpminub, .vpminsb, .vpmaxub, .vpmaxsb, .vpacksswb, .vpackuswb, .vpunpcklbw, .vpunpckhbw => 1,
+        else => 2,
+    };
+}
+
+fn evex2BwBin(s: St, ins: *const Insn) Error!Exit {
+    const sub: decode.Avx = @enumFromInt(ins.form);
+    const elem = bwElemSize(sub);
+    const n = evexLanes(ins, elem);
+    const a = zmmGet(s.r, @intCast(ins.evex_v));
+    const b = try evexReadOperand(s, ins, elem, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const old = zmmGet(s.r, dst);
+    var out = old;
+    var lane: u32 = 0;
+    while (lane < n * elem / 16) : (lane += 1) {
+        const av: Vec = .{ a[2 * lane], a[2 * lane + 1] };
+        const bv: Vec = .{ b[2 * lane], b[2 * lane + 1] };
+        const rv = avxBin128(sub, av, bv);
+        const full: [16]u8 = @bitCast(rv);
+        const per: u32 = 16 / elem;
+        var j: u32 = 0;
+        while (j < per) : (j += 1) {
+            const i = lane * per + j;
+            if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+                if (ins.evex_zero) lanePut(&out, i, elem, 0);
+                continue;
+            }
+            const v: u64 = switch (elem) {
+                1 => full[j],
+                else => @as(u16, @bitCast([2]u8{ full[2 * j], full[2 * j + 1] })),
+            };
+            lanePut(&out, i, elem, v);
+        }
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
+fn evex2BwImm(s: St, ins: *const Insn) Error!Exit {
+    const form = ins.form;
+    const elem: u8 = if (form == 0) 1 else 2;
+    const n = evexLanes(ins, elem);
+    const a = zmmGet(s.r, @intCast(ins.evex_v));
+    const b = try evexReadOperand(s, ins, elem, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const old = zmmGet(s.r, dst);
+    var out = old;
+    var lane: u32 = 0;
+    while (lane < n * elem / 16) : (lane += 1) {
+        const av: Vec = .{ a[2 * lane], a[2 * lane + 1] };
+        const bv: Vec = .{ b[2 * lane], b[2 * lane + 1] };
+        const rv = switch (form) {
+            0 => palignr(av, bv, @truncate(ins.imm)),
+            1 => pshufhwVec(bv, @truncate(ins.imm)),
+            else => pshuflwVec(bv, @truncate(ins.imm)),
+        };
+        const full: [16]u8 = @bitCast(rv);
+        const per: u32 = 16 / elem;
+        var j: u32 = 0;
+        while (j < per) : (j += 1) {
+            const i = lane * per + j;
+            if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+                if (ins.evex_zero) lanePut(&out, i, elem, 0);
+                continue;
+            }
+            const v: u64 = switch (elem) {
+                1 => full[j],
+                else => @as(u16, @bitCast([2]u8{ full[2 * j], full[2 * j + 1] })),
+            };
+            lanePut(&out, i, elem, v);
+        }
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
+fn evex2PermW(s: St, ins: *const Insn) Error!Exit {
+    const n = evexLanes(ins, 2);
+    const idx = zmmGet(s.r, @intCast(ins.evex_v));
+    const data = try evexReadOperand(s, ins, 2, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const old = zmmGet(s.r, dst);
+    var out = old;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+            if (ins.evex_zero) lanePut(&out, i, 2, 0);
+            continue;
+        }
+        const sel: u32 = @intCast(laneGet(idx, i, 2) & (n - 1));
+        lanePut(&out, i, 2, laneGet(data, sel, 2));
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
+fn satToByte(v: i64, signed: bool) u64 {
+    if (signed) {
+        return @as(u8, @bitCast(@as(i8, @intCast(std.math.clamp(v, -128, 127)))));
+    }
+    return @intCast(std.math.clamp(v, 0, 255));
+}
+
+fn evex2BwNarrow(s: St, ins: *const Insn) Error!Exit {
+    const op = ins.form;
+    const src_e: u8 = switch (op) {
+        0x10, 0x20 => 2,
+        0x11, 0x21 => 4,
+        else => 8,
+    };
+    const signed = op >= 0x20;
+    const vl = evexVlBytes(ins);
+    const n = vl / src_e;
+    const src = zmmGet(s.r, @intCast(ins.evex_reg));
+    const mask = ins.evex_mask;
+    if (!ins.mem) {
+        const dd: u5 = @intCast(ins.evex_rm);
+        const old = zmmGet(s.r, dd);
+        var out: [8]u64 = @splat(0);
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (evexOn(s.r, mask, i)) {
+                const raw = laneGet(src, i, src_e);
+                const v: i64 = if (signed) switch (src_e) {
+                    2 => @as(i64, @as(i16, @bitCast(@as(u16, @truncate(raw))))),
+                    4 => @as(i64, @as(i32, @bitCast(@as(u32, @truncate(raw))))),
+                    else => @bitCast(raw),
+                } else switch (src_e) {
+                    2 => @as(i64, @as(u16, @truncate(raw))),
+                    4 => @as(i64, @as(u32, @truncate(raw))),
+                    else => @as(i64, @intCast(raw)),
+                };
+                lanePut(&out, i, 1, satToByte(v, signed));
+            } else if (!ins.evex_zero) {
+                lanePut(&out, i, 1, laneGet(old, i, 1));
+            }
+        }
+        zmmPut(s.r, dd, out);
+    } else {
+        const ea = eaOf(s, ins);
+        const seg = ins.pfx.seg;
+        const va = ea +% common.segBase(s.r, seg);
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (evexOn(s.r, mask, i)) try s.m.probe(va +% i, .write);
+        }
+        i = 0;
+        while (i < n) : (i += 1) {
+            if (evexOn(s.r, mask, i)) {
+                const raw = laneGet(src, i, src_e);
+                const v: i64 = if (signed) switch (src_e) {
+                    2 => @as(i64, @as(i16, @bitCast(@as(u16, @truncate(raw))))),
+                    4 => @as(i64, @as(i32, @bitCast(@as(u32, @truncate(raw))))),
+                    else => @bitCast(raw),
+                } else switch (src_e) {
+                    2 => @as(i64, @as(u16, @truncate(raw))),
+                    4 => @as(i64, @as(u32, @truncate(raw))),
+                    else => @as(i64, @intCast(raw)),
+                };
+                try common.writeMem(s, ea +% i, 1, seg, satToByte(v, signed));
+            }
+        }
+    }
+    return .next;
+}
+
+fn evex2Dbpsad(s: St, ins: *const Insn) Error!Exit {
+    const n = evexLanes(ins, 2);
+    const a = zmmGet(s.r, @intCast(ins.evex_v));
+    const b = try evexReadOperand(s, ins, 2, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const old = zmmGet(s.r, dst);
+    var out = old;
+    var lane: u32 = 0;
+    while (lane < n / 8) : (lane += 1) {
+        var tmp: [16]u8 = undefined;
+        const base = lane * 16;
+        var d: u32 = 0;
+        while (d < 4) : (d += 1) {
+            const sel: u32 = @intCast((ins.imm >> @intCast(2 * d)) & 3);
+            var k: u32 = 0;
+            while (k < 4) : (k += 1) tmp[4 * d + k] = @truncate(laneGet(b, base + (sel * 4 + k), 1));
+        }
+        var s1: [16]u8 = undefined;
+        var k: u32 = 0;
+        while (k < 16) : (k += 1) s1[k] = @truncate(laneGet(a, base + k, 1));
+        var sb: u32 = 0;
+        while (sb < 2) : (sb += 1) {
+            const so = sb * 8;
+            var wi: u32 = 0;
+            while (wi < 4) : (wi += 1) {
+                const src_off: u32 = so + (if (wi < 2) @as(u32, 0) else 4);
+                const tmp_off: u32 = so + wi;
+                var sum: u32 = 0;
+                var q: u32 = 0;
+                while (q < 4) : (q += 1) {
+                    const av: u32 = s1[src_off + q];
+                    const bv: u32 = tmp[tmp_off + q];
+                    sum += if (av > bv) av - bv else bv - av;
+                }
+                const idx = (base + so) / 2 + wi;
+                if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, idx)) {
+                    if (ins.evex_zero) lanePut(&out, idx, 2, 0);
+                    continue;
+                }
+                lanePut(&out, idx, 2, sum);
+            }
+        }
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
 fn evex2Op(s: St, ins: *const Insn) Error!Exit {
     const sub: decode.Evex2 = @enumFromInt(ins.aux);
     return switch (sub) {
@@ -4973,6 +5189,11 @@ fn evex2Op(s: St, ins: *const Insn) Error!Exit {
         .lzcnt => evex2Lzcnt(s, ins),
         .fpclass => evex2FpClass(s, ins),
         .range => evex2Range(s, ins),
+        .bwbin => evex2BwBin(s, ins),
+        .bwimm => evex2BwImm(s, ins),
+        .permw => evex2PermW(s, ins),
+        .bwnarrow => evex2BwNarrow(s, ins),
+        .dbpsad => evex2Dbpsad(s, ins),
     };
 }
 

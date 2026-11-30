@@ -1699,8 +1699,9 @@ test "x86_64: cpuid leaf 7 advertises BMI/AVX2/ADX/SHA/GFNI" {
     try t.expect(ebx & (@as(u64, 1) << 16) != 0); // AVX512F advertised
     try t.expect(ebx & (@as(u64, 1) << 17) != 0); // AVX512DQ
     try t.expect(ebx & (@as(u64, 1) << 28) != 0); // AVX512CD
+    try t.expect(ebx & (@as(u64, 1) << 30) != 0); // AVX512BW
     try t.expect(ebx & (@as(u64, 1) << 31) != 0); // AVX512VL
-    const avx512_clear = [_]u6{ 21, 26, 27, 30 };
+    const avx512_clear = [_]u6{ 21, 26, 27 };
     for (avx512_clear) |bit| {
         try t.expect(ebx & (@as(u64, 1) << bit) == 0);
     }
@@ -5462,5 +5463,58 @@ test "x86_64: AVX-512 CD and VL forms" {
         m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7f, 0xc9, 0x6f, 0xca }); // vmovdqu8 xmm1{k1}{z},xmm2
         _ = m.run(1);
         try t.expectEqual(@as(u64, 0), testZmmGet(&m, 1)[1]);
+    }
+}
+
+test "x86_64: AVX-512 BW 128/256 forms" {
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var a: [64]u8 = undefined;
+        var b: [64]u8 = undefined;
+        for (0..64) |i| {
+            a[i] = @intCast(i);
+            b[i] = @intCast(100 + i);
+        }
+        testZmmSet(&m, 1, @bitCast(a));
+        testZmmSet(&m, 2, @bitCast(b));
+        m.regs.k[1] = 0x0000_5555;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x29, 0xfc, 0xc2 }); // vpaddb ymm{k1}
+        _ = m.run(1);
+        const r: [64]u8 = @bitCast(testZmmGet(&m, 0));
+        for (0..32) |i| {
+            if (m.regs.k[1] >> @intCast(i) & 1 != 0) {
+                try t.expectEqual(@as(u8, a[i] +% b[i]), r[i]);
+            } else {
+                try t.expectEqual(@as(u8, 0), r[i]); // z not set, old dest was zero
+            }
+        }
+        // 128-bit saturating narrowing: signed words -> bytes.
+        testZmmSet(&m, 1, @splat(0x7fff_8000_00ff_ff80));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x7e, 0x08, 0x20, 0xca }); // vpmovswb xmm1->xmm2
+        _ = m.run(1);
+        const z2 = testZmmGet(&m, 2);
+        const n: [16]u8 = @bitCast([2]u64{ z2[0], z2[1] });
+        try t.expectEqual(@as(u8, 0x80), n[0]);
+        try t.expectEqual(@as(u8, 0x7f), n[1]);
+        try t.expectEqual(@as(u8, 0x80), n[2]);
+        try t.expectEqual(@as(u8, 0x7f), n[3]);
+        // 256-bit VDBPSADBW and VPSHUFHW.
+        testZmmSet(&m, 1, @bitCast(a));
+        testZmmSet(&m, 2, @bitCast(b));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf3, 0x75, 0x28, 0x42, 0xc2, 0x00 }); // vdbpsadbw ymm,imm0
+        _ = m.run(1);
+        const z0 = testZmmGet(&m, 0);
+        const d: [32]u8 = @bitCast([4]u64{ z0[0], z0[1], z0[2], z0[3] });
+        try t.expectEqual(@as(u8, 0x90), d[0]);
+        try t.expectEqual(@as(u8, 0x01), d[1]);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0x28, 0x70, 0xc1, 0x1b }); // vpshufhw ymm
+        _ = m.run(1);
+        const z1 = testZmmGet(&m, 0);
+        const h: [32]u8 = @bitCast([4]u64{ z1[0], z1[1], z1[2], z1[3] });
+        // lane 0 words 0..3 keep a[0..7], words 4..7 shuffled by imm 0x1b
+        try t.expectEqual(a[0], h[0]);
+        try t.expectEqual(a[14], h[8]); // word4 = src word 4 + 3 = 7 -> bytes14,15
+        _ = m.regs.k[1];
     }
 }
