@@ -119,6 +119,14 @@ const BEntry = struct {
     link_jid: u32 = 0,
     link_len: u8 = 0,
     link_epoch: u64 = 0,
+    /// First link's target pc (the second-edge destination), 0 = none.
+    link_t2: u64 = 0,
+    /// Per-member hotness sample (first `jit.hit_sample` entries/exits).
+    hits: u32 = 0,
+    exits: u32 = 0,
+    edge2: u32 = 0,
+    edge2_hot: bool = false,
+    sampled: bool = false,
     /// Leading op has no translated prefix (compile u == 0), cached for
     /// the interpretation ledger so the hot loop does not re-run the
     /// `supported` switch on every entry.
@@ -290,6 +298,12 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
     e.link = 0;
     e.link_jid = 0;
     e.link_len = 0;
+    e.link_t2 = 0;
+    e.hits = 0;
+    e.exits = 0;
+    e.edge2 = 0;
+    e.edge2_hot = false;
+    e.sampled = false;
     if (comptime jit.enabled) {
         e.lead = !jit.supported(&e.ins[0].ins);
         if (e.lead) {
@@ -320,6 +334,7 @@ fn prepareLink(cpu: *Cpu, be: *BEntry) void {
     be.link_jid = p.jid;
     be.link_len = @intCast(v);
     be.link_epoch = xstate.code_epoch;
+    be.link_t2 = jit.linkTarget(p) orelse 0;
 }
 
 pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
@@ -384,6 +399,7 @@ pub fn runDecoded(cpu: *Cpu, regs: *Regs) u32 {
                 if (jit.maybeEnter(cpu, regs, be, left)) |r| {
                     const kind: u8 = @truncate(r & 0xff);
                     const retired: u64 = r >> 8;
+                    jit.noteSampleExit(be, kind, regs.rip);
                     left = left -| retired;
                     executed += retired;
                     if (comptime jit.enabled) {

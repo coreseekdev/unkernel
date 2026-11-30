@@ -79,6 +79,16 @@ pub const Stats = extern struct {
     stops_irq: u64 = 0,
     stops_budget: u64 = 0,
     links: u64 = 0,
+    /// Per-member hotness sample (first `hit_sample` entries/exits of each
+    /// block). Instrumentation only; it does not change emitted code.
+    sample_blocks: u64 = 0,
+    sample_hits: u64 = 0,
+    sample_exits: u64 = 0,
+    edge2_sample_exits: u64 = 0,
+    edge2_ge32: u64 = 0,
+    edge2_half: u64 = 0,
+    edge2_80: u64 = 0,
+    sample_done: u64 = 0,
 };
 
 var stats: Stats = .{};
@@ -240,16 +250,55 @@ pub fn noteStop(irq: bool) void {
     if (irq) stats.stops_irq += 1 else stats.stops_budget += 1;
 }
 
+/// Per-member hotness instrumentation. Each block is sampled for its first
+/// `hit_sample` module entries and exits; after that the counters freeze so
+/// the cost stays bounded. It never changes the emitted module.
+pub const hit_sample: u32 = 256;
+pub const edge2_probe: u32 = 32;
+
+pub fn noteSampleEntry(e: anytype) void {
+    if (!enabled) return;
+    if (e.hits >= hit_sample) return;
+    e.hits +%= 1;
+    if (!e.sampled) {
+        e.sampled = true;
+        stats.sample_blocks += 1;
+    }
+    stats.sample_hits += 1;
+}
+
+pub fn noteSampleExit(e: anytype, kind: u8, rip: u64) void {
+    if (!enabled) return;
+    if (e.exits >= hit_sample) return;
+    e.exits +%= 1;
+    stats.sample_exits += 1;
+    // A module exit exactly at the first link's target means a second edge
+    // would have been taken.
+    if (kind == kind_done and e.link_t2 != 0 and rip == e.link_t2) {
+        e.edge2 +%= 1;
+        stats.edge2_sample_exits += 1;
+        if (e.edge2 == edge2_probe and !e.edge2_hot) {
+            e.edge2_hot = true;
+            stats.edge2_ge32 += 1;
+            if (edge2_probe * 2 >= e.exits) stats.edge2_half += 1;
+            if (edge2_probe * 5 >= e.exits * 4) stats.edge2_80 += 1;
+        }
+    }
+    if (e.exits == hit_sample) stats.sample_done += 1;
+}
+
 pub fn endRun(executed: u64, compiled: u64) void {
     if (executed > compiled) stats.interpreted_insns += executed - compiled;
 }
 
 fn statsExport(out: [*]u64) callconv(.c) u32 {
     const fields = [_]*const u64{
-        &stats.modules,        &stats.compile_fails,     &stats.translated_insns, &stats.entries,
-        &stats.compiled_insns, &stats.interpreted_insns, &stats.hb_prefix,        &stats.hb_read,
-        &stats.hb_write,       &stats.hb_code,           &stats.stops_irq,        &stats.stops_budget,
-        &stats.links,
+        &stats.modules,            &stats.compile_fails,     &stats.translated_insns, &stats.entries,
+        &stats.compiled_insns,     &stats.interpreted_insns, &stats.hb_prefix,        &stats.hb_read,
+        &stats.hb_write,           &stats.hb_code,           &stats.stops_irq,        &stats.stops_budget,
+        &stats.links,              &stats.sample_blocks,     &stats.sample_hits,      &stats.sample_exits,
+        &stats.edge2_sample_exits, &stats.edge2_ge32,        &stats.edge2_half,       &stats.edge2_80,
+        &stats.sample_done,
     };
     for (fields, 0..) |p, i| out[i] = p.*;
     return fields.len;
@@ -475,6 +524,7 @@ pub fn maybeEnter(cpu: *Cpu, regs: *Regs, e: anytype, left: u64) ?u64 {
         if (e.pc == skip_pc) return null;
     }
     const slot = m.slot - 1;
+    noteSampleEntry(e);
     stats.entries += 1;
     const irqp: u64 = if (cpu.irq_pending) |p| @intFromPtr(p) else @intFromPtr(&zero_irq);
     return pool[slot](@intFromPtr(regs), @intFromPtr(cpu), irqp, left);

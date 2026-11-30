@@ -1,0 +1,288 @@
+# x86-64 wasm JIT architecture decision record
+
+Status: **accepted** for the current wasm64 / 7-Zip-compress workload.
+Date: 2026-11-30. Scope: `src/x86_64/jit.zig`, `src/x86_64/run.zig`.
+Companion: `.agents/x86_64-jit.md` (implementation log and measurements).
+
+This record deliberately freezes the architecture before more per-op
+codegen. The rule from here: an architecture change that invalidates a
+per-op optimization wins until the architecture is stable.
+
+## 1. Context
+
+- Host: wasm64 freestanding module; the JIT emitter itself runs in wasm
+  and hands each module to the host through `kw_host_jit_compile`.
+- Guest: x86-64, decoded into 24-instruction `BEntry` blocks in a
+  8,192-set x 2-way cache (16,384 entries). Unsupported or faulting ops
+  hand the prefix back to the interpreter, so the tier is always exact.
+- The workload gate is the pinned paired 7-Zip benchmark: CPU 3, fixed
+  4G guest-instruction md10 window, per-pair CPU-time B/A, >=7 pairs,
+  load < 2.5, |median B/A - 1| < 5% is unresolved. Absolute MIPS is
+  host-dependent and is never a decision input.
+- Current 4G md10 state: **4,000,958,001 compiled / 327,003 interpreted
+  = 99.99%**, 414 compiled modules, 178 direct links, 183,270,971 module
+  entries; absolute ~615-655 MIPS under load (683.5 on a quiet sample).
+  The A64 tier's reference point is 780 MIPS at md22.
+
+The purpose of the wasm64 JIT is compiled-code quality on the hot x86-64
+subset, not full x86 emulation. SSE/x87/system instructions remain
+interpreted by design.
+
+## 2. Evidence used by this decision
+
+### Region / second edge
+
+Per-member instrumentation samples the first 256 module entries/exits of
+every block and counts a **second-edge exit**: a module exit exactly at
+the first link's target, i.e. where a second linked member would have
+been entered.
+
+| measurement (4G md10) | value |
+|---|---|
+| modules / links | 414 / 178 |
+| blocks sampled | 414 |
+| sampled entries / exits | 31,637 / 31,637 |
+| second-edge exits in the sample | 6,088 (19.2% of sampled exits) |
+| blocks reaching 32 second-edge exits | 64 |
+| of those, >=50% / >=80% of their sampled exits | 63 / 57 |
+| **uncapped full pass: second-edge exits / all module exits** | **10,979 / 183,270,971 = 0.006%** |
+| gated second edge, paired median | 1.033 (1.009-1.058) |
+| gated second edge, bounded-counter rerun | 1.079 (1.019-1.107) |
+| generated instruction bytes | 421,735 -> 483,333 (+14.6%) |
+| translated instructions / compile events | 6,740 -> 7,877 / 414 -> 478 |
+
+The sampled 19.2% is a **per-block sampling artifact**: each block can
+contribute at most 256 samples, so a block with 200 entries looks
+"100% second-edge". Weighted by dynamic exits, the second edge is
+0.006% of all module exits. The direct gated experiment confirms the
+cost side: inlining the second member regressed even where its local
+ratio was high, because the deeper module pays a larger touched-state
+prologue/epilogue and compile churn for an entry/exit that almost never
+happens.
+
+Cross-block flag liveness for the requested hot pattern (a linked direct
+`jmp` carrying live pending flags into a callee whose first op reads only
+ZF/CF) also has **zero sites** at md10 and md20:
+
+| linked direct jmps | live pending flags | callee first op is a flag reader | reads only ZF/CF |
+|---|---|---|---|
+| 48 | 7 | 0 | 0 |
+
+The remaining 130 of 178 links are calls. There is nothing to pair on
+this workload.
+
+### Per-entry and state costs
+
+- Charge-at-exit replaced a per-instruction retired increment; it was
+  flat alone (md18 162 vs 163) but is the enabler for the mask work.
+- Touched-only GPR load/store and the RFLAGS mask produced the largest
+  gains so far: md10 4G 514.9 -> 683.1 MIPS, md10/md18/md20 Totals
+  162 -> 187/184/188. This is why the current ABI keeps a per-module
+  prologue/epilogue rather than pinning a global register file.
+- Lazy RFLAGS (one pending full-writer ALU op, materialised at consumers,
+  partial writers, memory ops, calls/ret/leave/jmp and exits) removed
+  eager flag work from ALU chains. Register ADC/SBB/INC/DEC partial CF
+  is exact and kept; memory ADC/SBB partial CF was exact on the
+  microbenchmark (451.5 -> 348.5 B/inst with a shared cold exit) but the
+  workload compiles no ADC/SBB at md10/18/20, and it was reverted with
+  the rest of the per-op experiments.
+- Predicate-only jcc/cmov/setcc, the shared cold block, and the widened
+  memory-mov deferral were all within ±5% in paired runs (1.008-1.011);
+  the source was larger, so they were reverted. The lesson is that the
+  current flag model is good enough for the workload; further flag work
+  must be justified by a measured bottleneck, not by bytes/inst.
+
+### Coverage tail
+
+The full md20 run interprets 222.1M instructions (0.235%), down from
+5.226G: fallback/one-instruction 130.77M (59%), u0 lead 63.04M (28%),
+warm/cold 15.99M (7%), budget/skip 7.15M (3%). The fallback is now
+**100% page-straddling first instructions**; the leading-SSE subset
+removed 22M interpreted instructions but did not move Tot and was
+reverted. Event hand-backs in that run: 23,297 prefix (SSE 17,518),
+341,433 read-TLB, 213,451 write-TLB, 19,623 budget.
+
+## 3. Decisions
+
+### D1 - Execution model: single-block modules + one direct edge
+
+Keep the current model: one `BEntry` prefix per module, optionally one
+inlined direct call/jmp successor. **Do not build multi-block regions,
+superblocks, or traces now.**
+
+Rationale: the second-edge demand is 0.006% of dynamic exits; the gated
+region regressed 3.3-7.9% and grew generated code 14.6%. A region model
+would need to amortize more than one boundary to pay, which means a
+shared region prologue/epilogue and different state masks - a much
+larger change than the one that already failed.
+
+Revisit only if a target workload shows **>5% of dynamic module exits at
+a second edge**, or if a shared-prologue prototype shows the per-entry
+cost can drop below the current single-block cost.
+
+Validation/invalidation stays snapshot-based: `BEntry.jid` + the link's
+decode id, `x86_64.state.code_epoch` for code rewrites/home changes, and
+one revalidation of the inlined member on an epoch change. Page-fault
+TLB flushes intentionally do not bump the epoch. Indirect call/jmp
+targets stay in the block cache; a dispatch table is a separate
+architecture decision, not part of a region.
+
+### D2 - State: wasm locals with masked touched state
+
+Keep:
+- 16 GPRs in wasm locals (`l_x`..), loaded/stored **only if touched**;
+  RFLAGS loaded if read/written and stored if written; FS/GS always.
+- One pending full-flag ALU op, materialised at consumers, partial
+  writers, memory ops (fault-before-flags), calls/ret/leave/jmp and
+  exits. Partial CF for register ADC/SBB/INC/DEC is part of this model.
+- Shifts keep CF/OF in `l_pcf`/`l_t2` and defer PF/ZF/SF.
+
+The shared cold-flag exit is a **valid architectural option** (it is
+exact and makes memory ADC/SBB's hot path smaller), but it is not
+enabled because the workload has no qualifying sites. If flags ever
+become the measured bottleneck, the next state-model change is a
+**two-slot pending** model (inc/dec/imul/bit-scan or cross-block
+predicates) plus one shared cold exit; it invalidates the current
+`deferFlags` conditions and must be done as one architecture change.
+
+### D3 - Module ABI and accounting
+
+Keep `f(x, cpu, irqp, jl) -> i64` with `(retired << 8) | kind`:
+`kind 0` finished (pc in `x[rip]`), `1` prefix hand-back, `2` stop
+(interrupt/budget), `3/4/5` hand-back before load/store/code store.
+Retired instructions are charged in bulk at exits (`ret_pending`);
+backward branches subtract the whole prefix from `jl` before continuing
+and check `*irq_pending`; a stop continues at the branch target, not the
+block start. Module pool 4,096 slots; compile threshold 16 (1 with the
+eager host cap).
+
+A region would have to redefine this ABI (shared prologue/epilogue,
+per-member masks, member-scoped retired counts). That is the main reason
+not to take the region step casually.
+
+### D4 - Memory and TLB
+
+Keep the inline data-TLB fast path: index from `(va >> 8)`, compare the
+last byte's page tag, load the add, add the VA; the write path folds the
+code-page flag into the tag. A miss, page straddle, or code-page store
+hands the op back before it runs.
+
+The next coverage lever is the **page-straddling first instruction**
+(two-page block metadata or a raw-byte micro-block), not per-op codegen.
+Large-page/TLB-size changes are a separate architecture decision and
+must keep the hand-back contract.
+
+### D5 - SIMD/SSE strategy
+
+SSE remains outside the subset until the state model reserves v128
+locals and the host advertises a SIMD capability. The A64 tier already
+does this with `jitcore.cap_simd` and a v128 per V register; the x86-64
+emitter must mirror that before any SSE op is translated:
+
+1. reserve v128 locals (and a v128 load/store mask) in the module ABI;
+2. negotiate `cap_simd` through `kw_host_jit_caps` and keep the tier
+   disabled for it if the binary/host lacks simd128;
+3. stage loads/stores + PXOR, measure, then ALU/shuffle.
+
+The earlier leading-SSE experiment (MOVUPS/MOVDQU/MOVDQA/MOVAPS/PXOR)
+removed interpreted instructions but did not move Tot, so it is not a
+reason to bypass this capability work.
+
+### D6 - Hotness and compile policy
+
+Keep block cache 16,384 entries, module pool 4,096, threshold 16. Keep
+the new per-member instrumentation bounded (`hit_sample = 256`) and
+host-side; it must never be on the emitted hot path. Do **not** chain
+blindly; a future region must be gated by dynamic exit share, not
+per-block ratios.
+
+### D7 - Benchmark gates
+
+Every decision uses `test/bench-x86-64-7z-paired.sh`: CPU 3, fixed 4G
+md10, interleaved A/B, >=7 pairs, CPU-time ratios, load < 2.5, and
+|median B/A - 1| < 5% means unresolved. Absolute MIPS/Totals are
+labeled host-dependent. Per-op byte counts are diagnostic only, never a
+substitute for a paired result.
+
+## 4. Architecture-sensitive per-op optimizations
+
+These are correct today but would be invalidated or need rework by the
+listed architecture changes. Do not tune them further before the
+architecture is fixed.
+
+| optimization | invalidated by |
+|---|---|
+| lazy RFLAGS + `deferFlags` + partial CF | any second pending slot, cross-block flag liveness, region-shared flags |
+| shared cold-flag exit (reverted) | same flag-model changes; region ABI |
+| touched-GPR / RFLAGS masks | pinned registers, region-shared prologue/epilogue, v128 locals |
+| one-edge link (`link_len/jid/epoch`) | region/superblock model, block-cache layout, indirect-target policy |
+| charge-at-exit / `ret_pending` | region/trace retired accounting, budget model |
+| memory ADC/SBB partial CF (reverted) | flag model and cold-exit sharing |
+| immediate-shift specialization (reverted) | none architectural; it is a per-op size trade, not to be redone without a paired win |
+| op-size histogram / `noteOpSize` | diagnostic only; keep as a measurement tool |
+
+## 5. Recommended architecture
+
+**Single-block wasm64 modules with one directly linked successor, masked
+touched state, one lazy pending flag op, inline data-TLB with hand-back,
+and the fixed `(retired << 8) | kind` ABI.**
+
+Do not build a multi-block region for this workload. The hotness data
+(0.006% second-edge demand) and the direct gated experiment (1.033-1.079
+regression, +14.6% code) agree. The next architecture-level work should
+reduce the residual interpreted tail (page-straddle first instructions,
+then a capability-gated SSE stage) and quantify per-entry overhead,
+rather than deepen chaining or chase per-op bytes.
+
+## 6. Staged plan
+
+- **Stage 0 (this round):** freeze the architecture in this record, keep
+  the bounded per-member instrumentation, no codegen changes; required
+  builds/e2e pass.
+- **Stage 1:** measure per-entry module cost (prologue/epilogue bytes and
+  time) and the page-straddle tail; choose the next coverage lever
+  (two-page block vs capability-gated SSE) with paired data.
+- **Stage 2:** only if a workload reaches the >5% second-edge trigger,
+  prototype a shared-prologue region behind a feature flag and gate it
+  on dynamic exit share; otherwise skip.
+- **Stage 3:** state-model upgrades (two-slot pending flags, v128
+  locals/SIMD capability) as standalone architecture changes with their
+  own paired measurements.
+- **Stage 4:** per-op tuning only inside the frozen architecture.
+
+## 7. Consequences and risks
+
+- The region question is settled for 7-Zip compress; a different
+  workload (decompression, branch-heavy code) could change the dynamic
+  share and must be measured before reopening it.
+- Keeping one-edge linking leaves the 130 linked calls and 48 linked
+  jmps as the only cross-block fast paths; indirect targets still pay a
+  block-cache round trip.
+- SIMD work is blocked on v128 local allocation and host capability
+  negotiation; doing per-op SSE before that would be invalidated.
+- The instrumentation is sampled and host-side; it adds a few counters
+  per entry/exit only during each block's first 256 samples, so it does
+  not change the emitted module or the hot path.
+
+## Appendix A - Reproducing the hotness data
+
+`test/x86-64-7z-jit.mjs` prints `sample_blocks`, `sample_hits`,
+`sample_exits`, `edge2_sample_exits`, `edge2_ge32`, `edge2_half`,
+`edge2_80`, `sample_done` after each run. The bounded sample is the
+committed default (`hit_sample = 256`); a one-off full pass can raise
+`hit_sample` to a large value to get the dynamic totals (the reported
+0.006% came from `0x3fff_ffff`). Keep the default for normal runs.
+
+## Appendix B - Paired results referenced here
+
+| variant vs one-edge base | median B/A | min-max | verdict |
+|---|---|---|---|
+| immediate-shift specialization | 0.997 | 0.957-1.021 | within ±5% |
+| three-block region (blind) | 1.019 | 1.006-1.047 | within ±5% |
+| predicate-only jcc/cmov/setcc | 1.011 | 0.969-1.042 | within ±5% |
+| shared cold + memory ADC/SBB | 0.989 | 0.936-1.010 | within ±5% |
+| gated second edge | 1.033 / 1.079 | 1.009-1.058 / 1.019-1.107 | regressive |
+| widened deferral only | 0.994 | 0.976-1.079 | within ±5% |
+
+Load at those runs was 0.3-2.2; absolute 4G MIPS was ~604-670. The
+region and all flat per-op variants are reverted.
