@@ -120,7 +120,10 @@ pub inline fn one(s: St, ins: *const Insn) Error!Exit {
             // simplified user-mode one, so accept it and validate the value.
             if (s.r.rcx != 0) return common.misaligned(s, 0);
             const v = (s.r.rdx << 32) | (s.r.rax & 0xffff_ffff);
-            if (v & ~@as(u64, 7) != 0 or v & 1 == 0 or (v & 4 != 0 and v & 2 == 0))
+            if (v & ~@as(u64, 0xe7) != 0 or v & 1 == 0 or
+                (v & 2 != 0 and v & 1 == 0) or
+                (v & 4 != 0 and v & 3 != 3) or
+                (v & 0xe0 != 0 and v & 4 == 0))
                 return common.misaligned(s, 0);
             s.priv().xcr0 = v;
             return .next;
@@ -1432,7 +1435,7 @@ fn cpuid(s: St) Error!Exit {
             c = 0;
             d = 0;
             if (sub == 0) {
-                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 19) | (1 << 29);
+                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 19) | (1 << 29);
                 c = (1 << 8);
             }
         },
@@ -1443,20 +1446,38 @@ fn cpuid(s: St) Error!Exit {
             // supported among the optional XSAVE subfeatures.
             switch (s.r.rcx) {
                 0 => {
-                    a = 0x7;
-                    b = 832;
-                    c = 832;
+                    a = 0xe7;
+                    b = 2688;
+                    c = 2688;
                     d = 0;
                 },
                 1 => {
                     a = 1 | 2 | 8; // XSAVEOPT, XSAVEC, XSAVES
-                    b = 832;
+                    b = 2688;
                     c = 0;
                     d = 0;
                 },
                 2 => {
                     a = 256; // YMM_Hi128 component size
                     b = 576; // component offset
+                    c = 0;
+                    d = 0;
+                },
+                5 => {
+                    a = 64; // opmask
+                    b = 1088;
+                    c = 0;
+                    d = 0;
+                },
+                6 => {
+                    a = 512; // ZMM_Hi256
+                    b = 1152;
+                    c = 0;
+                    d = 0;
+                },
+                7 => {
+                    a = 1024; // Hi16_ZMM
+                    b = 1664;
                     c = 0;
                     d = 0;
                 },
@@ -4139,8 +4160,58 @@ fn evex2Sqrt(s: St, ins: *const Insn) Error!Exit {
     return .next;
 }
 
+fn evex2ScalarCvt(s: St, ins: *const Insn) Error!Exit {
+    const f = ins.form;
+    if (f <= 18) {
+        const sd = f == 16 or f == 18;
+        const src_sz: u8 = if (f == 15 or f == 16) 4 else 8;
+        const raw = if (ins.mem)
+            try common.readMem(s, eaOf(s, ins), src_sz, ins.pfx.seg)
+        else
+            common.regRead(s.r, ins.rm, src_sz, true);
+        var fl: u32 = 0;
+        const a = zmmGet(s.r, @intCast(ins.evex_v));
+        const dst: u5 = @intCast(ins.evex_reg);
+        if (sd) {
+            const x = fpu.F64.fromInt(false, raw, mxcsrRm(s.r), &fl);
+            mxcsrFlags(s.r, fl);
+            zmmPutVl(s.r, dst, .{ x, a[1], 0, 0, 0, 0, 0, 0 }, 0);
+        } else {
+            const x = fpu.F32.fromInt(false, raw & 0xffff_ffff, mxcsrRm(s.r), &fl);
+            mxcsrFlags(s.r, fl);
+            zmmPutVl(s.r, dst, .{ (a[0] & ~@as(u64, 0xffff_ffff)) | @as(u64, x), a[1], 0, 0, 0, 0, 0, 0 }, 0);
+        }
+        return .next;
+    }
+    const ss = f == 19 or f == 20 or f == 23 or f == 24;
+    const trunc = f >= 23;
+    const sz: u8 = ins.opsz;
+    const bits: u64 = if (ins.mem)
+        try common.readMem(s, eaOf(s, ins), if (ss) 4 else 8, ins.pfx.seg)
+    else
+        zmmGet(s.r, @intCast(ins.evex_rm))[0];
+    const rm = if (trunc) fpu.RTZ else mxcsrRm(s.r);
+    var lf: u32 = 0;
+    var res: u64 = undefined;
+    if (ss) {
+        const a: u32 = @truncate(bits);
+        if (!(s.r.mxcsr & 0x40 != 0) and denormF32(a) and !nanF32(a)) s.r.mxcsr |= 0x02;
+        const av = dazF32(a, s.r);
+        res = if (sz == 8) fpu.F32.toInt(av, rm, false, 64, &lf) else fpu.F32.toInt(av, rm, false, 32, &lf);
+    } else {
+        if (!(s.r.mxcsr & 0x40 != 0) and denormF64(bits) and !nanF64(bits)) s.r.mxcsr |= 0x02;
+        const av = dazF64(bits, s.r);
+        res = if (sz == 8) fpu.F64.toInt(av, rm, false, 64, &lf) else fpu.F64.toInt(av, rm, false, 32, &lf);
+    }
+    if (lf & fpu.NV != 0) res = if (sz == 8) ~@as(u64, 0) else 0xffff_ffff;
+    mxcsrFlags(s.r, lf);
+    common.regWrite(s.r, ins.reg, sz, ins.pfx.rex != 0, res);
+    return .next;
+}
+
 fn evex2Cvt(s: St, ins: *const Insn) Error!Exit {
     const f = ins.form;
+    if (f >= 15) return evex2ScalarCvt(s, ins);
     const src_e: u8 = if (f == 3 or f == 5 or f == 6 or f == 7 or f == 8 or f == 10 or f == 14) 8 else 4;
     const dst_e: u8 = if (f == 4 or f == 8 or f == 9 or f == 10 or f == 12) 8 else 4;
     const mx: u8 = if (src_e > dst_e) src_e else dst_e;
@@ -4614,6 +4685,43 @@ fn evex2PshufD(s: St, ins: *const Insn) Error!Exit {
     return .next;
 }
 
+fn evex2GatherScatter(s: St, ins: *const Insn, scatter: bool) Error!Exit {
+    const form = ins.form;
+    const data_e: u8 = if (form & 2 != 0) 8 else 4;
+    const idx_e: u8 = if (form & 1 != 0) 8 else 4;
+    const mx: u8 = if (data_e > idx_e) data_e else idx_e;
+    const n: u32 = (@as(u32, 16) << @as(u5, @intCast(ins.evex_ll))) / mx;
+    const dst: u5 = @intCast(ins.evex_reg);
+    var out = zmmGet(s.r, dst);
+    const idxv = zmmGet(s.r, @intCast(ins.sib_index));
+    const base: u64 = if (ins.has_base) common.regRead(s.r, ins.base, 8, true) else 0;
+    const disp: u64 = @bitCast(ins.disp);
+    const scale: u64 = @as(u64, 1) << ins.scale;
+    const seg = ins.pfx.seg;
+    const mask_reg = ins.evex_mask;
+    var mask: u64 = if (mask_reg == 0) 0 else s.r.k[mask_reg];
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        const bit = @as(u64, 1) << @intCast(i);
+        if (mask & bit == 0) continue;
+        const raw = laneGet(idxv, i, idx_e);
+        const idx: i64 = if (idx_e == 4)
+            @as(i32, @bitCast(@as(u32, @truncate(raw))))
+        else
+            @bitCast(raw);
+        const addr = base +% (@as(u64, @bitCast(idx)) *% scale) +% disp;
+        if (scatter) {
+            try common.writeMem(s, addr, data_e, seg, laneGet(out, i, data_e));
+        } else {
+            lanePut(&out, i, data_e, try common.readMem(s, addr, data_e, seg));
+        }
+        mask &= ~bit;
+        if (mask_reg != 0) s.r.k[mask_reg] = mask;
+    }
+    if (!scatter) zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
 fn evex2Op(s: St, ins: *const Insn) Error!Exit {
     const sub: decode.Evex2 = @enumFromInt(ins.aux);
     return switch (sub) {
@@ -4637,6 +4745,8 @@ fn evex2Op(s: St, ins: *const Insn) Error!Exit {
         .bcast => evex2Bcast(s, ins),
         .pshufb => evex2PshufB(s, ins),
         .pshufd => evex2PshufD(s, ins),
+        .gather => evex2GatherScatter(s, ins, false),
+        .scatter => evex2GatherScatter(s, ins, true),
     };
 }
 
@@ -7948,29 +8058,147 @@ fn fxrstor(s: St, ins: *const Insn) Error!Exit {
     return .next;
 }
 
+fn xsaveCompSize(bit: u6) u64 {
+    return switch (bit) {
+        2 => 256,
+        5 => 64,
+        6 => 512,
+        7 => 1024,
+        else => 0,
+    };
+}
+
+fn xsaveStdOff(bit: u6) u64 {
+    return switch (bit) {
+        2 => 576,
+        5 => 1088,
+        6 => 1152,
+        7 => 1664,
+        else => 0,
+    };
+}
+
+fn opmaskIsInit(r: *const Regs) bool {
+    for (r.k) |v| if (v != 0) return false;
+    return true;
+}
+fn zmmHiIsInit(r: *const Regs) bool {
+    for (0..16) |i| {
+        if (r.zmm_hi256[i][0] != 0 or r.zmm_hi256[i][1] != 0) return false;
+        if (r.zmm_hi384[i][0] != 0 or r.zmm_hi384[i][1] != 0) return false;
+    }
+    return true;
+}
+fn hi16IsInit(r: *const Regs) bool {
+    for (0..16) |i| {
+        if (r.zmm16_lo[i][0] != 0 or r.zmm16_lo[i][1] != 0) return false;
+        if (r.zmm16_hi[i][0] != 0 or r.zmm16_hi[i][1] != 0) return false;
+        if (r.zmm_hi256[16 + i][0] != 0 or r.zmm_hi256[16 + i][1] != 0) return false;
+        if (r.zmm_hi384[16 + i][0] != 0 or r.zmm_hi384[16 + i][1] != 0) return false;
+    }
+    return true;
+}
+fn setOpmaskInit(r: *Regs) void {
+    r.k = @splat(0);
+}
+fn setZmmHiInit(r: *Regs) void {
+    for (0..16) |i| {
+        r.zmm_hi256[i] = .{ 0, 0 };
+        r.zmm_hi384[i] = .{ 0, 0 };
+    }
+}
+fn setHi16Init(r: *Regs) void {
+    for (0..16) |i| {
+        r.zmm16_lo[i] = .{ 0, 0 };
+        r.zmm16_hi[i] = .{ 0, 0 };
+        r.zmm_hi256[16 + i] = .{ 0, 0 };
+        r.zmm_hi384[16 + i] = .{ 0, 0 };
+    }
+}
+
+fn xsaveComp(s: St, ins: *const Insn, bit: u6, off: u64) Error!void {
+    const r = s.r;
+    switch (bit) {
+        2 => for (0..16) |i| {
+            try xsaveWrite(s, ins, off + @as(u64, i) * 16, r.ymm_hi[i][0]);
+            try xsaveWrite(s, ins, off + @as(u64, i) * 16 + 8, r.ymm_hi[i][1]);
+        },
+        5 => for (0..8) |i| try xsaveWrite(s, ins, off + @as(u64, i) * 8, r.k[i]),
+        6 => for (0..16) |i| {
+            try xsaveWrite(s, ins, off + @as(u64, i) * 32, r.zmm_hi256[i][0]);
+            try xsaveWrite(s, ins, off + @as(u64, i) * 32 + 8, r.zmm_hi256[i][1]);
+            try xsaveWrite(s, ins, off + @as(u64, i) * 32 + 16, r.zmm_hi384[i][0]);
+            try xsaveWrite(s, ins, off + @as(u64, i) * 32 + 24, r.zmm_hi384[i][1]);
+        },
+        7 => for (0..16) |i| {
+            const b = off + @as(u64, i) * 64;
+            try xsaveWrite(s, ins, b, r.zmm16_lo[i][0]);
+            try xsaveWrite(s, ins, b + 8, r.zmm16_lo[i][1]);
+            try xsaveWrite(s, ins, b + 16, r.zmm16_hi[i][0]);
+            try xsaveWrite(s, ins, b + 24, r.zmm16_hi[i][1]);
+            try xsaveWrite(s, ins, b + 32, r.zmm_hi256[16 + i][0]);
+            try xsaveWrite(s, ins, b + 40, r.zmm_hi256[16 + i][1]);
+            try xsaveWrite(s, ins, b + 48, r.zmm_hi384[16 + i][0]);
+            try xsaveWrite(s, ins, b + 56, r.zmm_hi384[16 + i][1]);
+        },
+        else => {},
+    }
+}
+
+fn xsaveCompRead(s: St, ins: *const Insn, bit: u6, off: u64, buf: *[128]u64) Error!void {
+    const n: u64 = xsaveCompSize(bit) / 8;
+    var i: u64 = 0;
+    while (i < n) : (i += 1) buf[i] = try xsaveRead(s, ins, off + i * 8);
+}
+
+fn xsaveCompPut(s: *Regs, bit: u6, buf: *const [128]u64) void {
+    switch (bit) {
+        2 => {
+            for (0..16) |i| s.ymm_hi[i] = .{ buf[2 * i], buf[2 * i + 1] };
+        },
+        5 => {
+            for (0..8) |i| s.k[i] = buf[i];
+        },
+        6 => for (0..16) |i| {
+            s.zmm_hi256[i] = .{ buf[4 * i], buf[4 * i + 1] };
+            s.zmm_hi384[i] = .{ buf[4 * i + 2], buf[4 * i + 3] };
+        },
+        7 => for (0..16) |i| {
+            s.zmm16_lo[i] = .{ buf[8 * i], buf[8 * i + 1] };
+            s.zmm16_hi[i] = .{ buf[8 * i + 2], buf[8 * i + 3] };
+            s.zmm_hi256[16 + i] = .{ buf[8 * i + 4], buf[8 * i + 5] };
+            s.zmm_hi384[16 + i] = .{ buf[8 * i + 6], buf[8 * i + 7] };
+        },
+        else => {},
+    }
+}
+
 fn xsave(s: St, ins: *const Insn) Error!Exit {
     const ea = eaOf(s, ins);
     if (ea & 63 != 0) return common.misaligned(s, ea);
     const mask = (s.r.rdx << 32) | (s.r.rax & 0xffff_ffff);
     const xcr0 = s.priv().xcr0;
     if (mask & ~xcr0 != 0) return common.misaligned(s, ea);
-    // Pre-probe the whole area so a page-straddling save leaves memory
-    // unchanged. The legacy image is 512 bytes, the header 64, and the AVX
-    // component 256 bytes at offset 576.
-    const size: u64 = 576 + @as(u64, if (mask & 4 != 0) 256 else 0);
+    const sel = mask & xcr0;
     const va = ea +% common.segBase(s.r, ins.pfx.seg);
-    var off: u64 = 0;
-    while (off < size) : (off += 8) try s.m.probe(va + off, .write);
-
-    if (mask & 3 != 0) try fxsaveLegacy(s, ins);
-    try xsaveWrite(s, ins, 512, mask & xcr0);
-    try xsaveWrite(s, ins, 520, 0); // XCOMP_BV: uncompressed
-    // Bytes 528..575 are reserved; like the hardware, leave them untouched.
-    if (mask & 4 != 0) {
-        for (0..16) |i| {
-            try xsaveWrite(s, ins, 576 + @as(u64, i) * 16, s.r.ymm_hi[i][0]);
-            try xsaveWrite(s, ins, 584 + @as(u64, i) * 16, s.r.ymm_hi[i][1]);
+    // Probe only the regions this save touches: legacy/header and each
+    // selected standard component.
+    if (sel & 3 != 0 or true) {
+        var off: u64 = 0;
+        while (off < 576) : (off += 8) try s.m.probe(va + off, .write);
+    }
+    inline for (.{ 2, 5, 6, 7 }) |bit| {
+        if (sel & (@as(u64, 1) << bit) != 0) {
+            const sz = xsaveCompSize(bit);
+            var off: u64 = 0;
+            while (off < sz) : (off += 8) try s.m.probe(va + xsaveStdOff(bit) + off, .write);
         }
+    }
+    if (sel & 3 != 0) try fxsaveLegacy(s, ins);
+    try xsaveWrite(s, ins, 512, sel);
+    try xsaveWrite(s, ins, 520, 0);
+    inline for (.{ 2, 5, 6, 7 }) |bit| {
+        if (sel & (@as(u64, 1) << bit) != 0) try xsaveComp(s, ins, bit, xsaveStdOff(bit));
     }
     return .next;
 }
@@ -7988,22 +8216,34 @@ fn xsavec(s: St, ins: *const Insn) Error!Exit {
     var bv: u64 = 0;
     if (sel & 1 != 0 and !x87IsInit(s.r)) bv |= 1;
     if (sel & 2 != 0 and !sseIsInit(s.r)) bv |= 2;
-    if (sel & 4 != 0 and !avxIsInit(s.r)) bv |= 4;
-
-    const size: u64 = 576 + @as(u64, if (sel & 4 != 0) 256 else 0);
+    inline for (.{ 2, 5, 6, 7 }) |bit| {
+        if (sel & (@as(u64, 1) << bit) != 0) {
+            const init = switch (bit) {
+                2 => avxIsInit(s.r),
+                5 => opmaskIsInit(s.r),
+                6 => zmmHiIsInit(s.r),
+                else => hi16IsInit(s.r),
+            };
+            if (!init) bv |= @as(u64, 1) << bit;
+        }
+    }
+    var area: u64 = 576;
+    inline for (.{ 2, 5, 6, 7 }) |bit| {
+        if (sel & (@as(u64, 1) << bit) != 0) area += xsaveCompSize(bit);
+    }
     const va = ea +% common.segBase(s.r, ins.pfx.seg);
     var off: u64 = 0;
-    while (off < size) : (off += 8) try s.m.probe(va + off, .write);
+    while (off < area) : (off += 8) try s.m.probe(va + off, .write);
 
     try xsaveWrite(s, ins, 512, bv);
     try xsaveWrite(s, ins, 520, 0x8000_0000_0000_0000 | sel);
-    // Bytes 528..575 are reserved; like the hardware, leave them untouched.
     if (sel & 1 != 0 and bv & 1 != 0) try fxsaveX87(s, ins);
     if (sel & 2 != 0 and bv & 2 != 0) try fxsaveSSE(s, ins);
-    if (sel & 4 != 0 and bv & 4 != 0) {
-        for (0..16) |i| {
-            try xsaveWrite(s, ins, 576 + @as(u64, i) * 16, s.r.ymm_hi[i][0]);
-            try xsaveWrite(s, ins, 584 + @as(u64, i) * 16, s.r.ymm_hi[i][1]);
+    var comp_off: u64 = 576;
+    inline for (.{ 2, 5, 6, 7 }) |bit| {
+        if (sel & (@as(u64, 1) << bit) != 0) {
+            if (bv & (@as(u64, 1) << bit) != 0) try xsaveComp(s, ins, bit, comp_off);
+            comp_off += xsaveCompSize(bit);
         }
     }
     return .next;
@@ -8018,8 +8258,6 @@ fn xrstorState(s: St, ins: *const Insn, rstors: bool) Error!Exit {
     if (ea & 63 != 0) return common.misaligned(s, ea);
     const xstate = try xsaveRead(s, ins, 512);
     const xcomp = try xsaveRead(s, ins, 520);
-    // The 48 reserved header bytes must be zero, so software must clear the
-    // XSAVE area before saving (the save instructions leave them untouched).
     var h: u64 = 528;
     while (h < 576) : (h += 8) {
         if (try xsaveRead(s, ins, h) != 0) return common.misaligned(s, ea);
@@ -8028,10 +8266,10 @@ fn xrstorState(s: St, ins: *const Insn, rstors: bool) Error!Exit {
     if (xcomp & (0x8000_0000_0000_0000) != 0) {
         const comp = xcomp & ~@as(u64, 0x8000_0000_0000_0000);
         if (comp & ~xcr0 != 0 or xstate & ~comp != 0) return common.misaligned(s, ea);
-        // The whole compact area must be accessible, including components that
-        // will be reset to their init state. Only the AVX component (bit 2) is
-        // extended for XCR0=7; its compact offset is 576.
-        const area: u64 = 576 + @as(u64, if (comp & 4 != 0) 256 else 0);
+        var area: u64 = 576;
+        inline for (.{ 2, 5, 6, 7 }) |bit| {
+            if (comp & (@as(u64, 1) << bit) != 0) area += xsaveCompSize(bit);
+        }
         const va = ea +% common.segBase(s.r, ins.pfx.seg);
         var off: u64 = 0;
         while (off < area) : (off += 8) try s.m.probe(va + off, .read);
@@ -8039,9 +8277,14 @@ fn xrstorState(s: St, ins: *const Insn, rstors: bool) Error!Exit {
         if (comp & 3 != 0) {
             for (0..52) |i| q[i] = try xsaveRead(s, ins, @as(u64, i) * 8);
         }
-        var yq: [32]u64 = undefined;
-        if (comp & 4 != 0 and xstate & 4 != 0) {
-            for (0..32) |i| yq[i] = try xsaveRead(s, ins, 576 + @as(u64, i) * 8);
+        var bufs: [4][128]u64 = @splat(@splat(0));
+        var comp_off: u64 = 576;
+        inline for (.{ 2, 5, 6, 7 }, 0..) |bit, bi| {
+            if (comp & (@as(u64, 1) << bit) != 0) {
+                if (xstate & (@as(u64, 1) << bit) != 0)
+                    try xsaveCompRead(s, ins, bit, comp_off, &bufs[bi]);
+                comp_off += xsaveCompSize(bit);
+            }
         }
         if (comp & 1 != 0) {
             if (xstate & 1 != 0) fxrstorFields(s.r, &q, true, false) else setX87Init(s.r);
@@ -8049,34 +8292,34 @@ fn xrstorState(s: St, ins: *const Insn, rstors: bool) Error!Exit {
         if (comp & 2 != 0) {
             if (xstate & 2 != 0) fxrstorFields(s.r, &q, false, true) else setSseInit(s.r);
         }
-        if (comp & 4 != 0) {
-            if (xstate & 4 != 0) {
-                for (0..16) |i| {
-                    s.r.ymm_hi[i][0] = yq[2 * i];
-                    s.r.ymm_hi[i][1] = yq[2 * i + 1];
+        inline for (.{ 2, 5, 6, 7 }, 0..) |bit, bi| {
+            if (comp & (@as(u64, 1) << bit) != 0) {
+                if (xstate & (@as(u64, 1) << bit) != 0) {
+                    xsaveCompPut(s.r, bit, &bufs[bi]);
+                } else switch (bit) {
+                    2 => setAvxInit(s.r),
+                    5 => setOpmaskInit(s.r),
+                    6 => setZmmHiInit(s.r),
+                    else => setHi16Init(s.r),
                 }
-            } else setAvxInit(s.r);
+            }
         }
         return .next;
     }
     if (rstors) return common.misaligned(s, ea);
     if (xcomp != 0 or xstate & ~xcr0 != 0) return common.misaligned(s, ea);
-    // Standard (uncompressed) form: restore only XSTATE_BV components and
-    // leave the rest untouched.
     var q: [52]u64 = undefined;
     if (xstate & 3 != 0) {
         for (0..52) |i| q[i] = try xsaveRead(s, ins, @as(u64, i) * 8);
     }
-    var yq: [32]u64 = undefined;
-    if (xstate & 4 != 0) {
-        for (0..32) |i| yq[i] = try xsaveRead(s, ins, 576 + @as(u64, i) * 8);
+    var bufs: [4][128]u64 = @splat(@splat(0));
+    inline for (.{ 2, 5, 6, 7 }, 0..) |bit, bi| {
+        if (xstate & (@as(u64, 1) << bit) != 0)
+            try xsaveCompRead(s, ins, bit, xsaveStdOff(bit), &bufs[bi]);
     }
     if (xstate & 3 != 0) fxrstorFields(s.r, &q, xstate & 1 != 0, xstate & 2 != 0);
-    if (xstate & 4 != 0) {
-        for (0..16) |i| {
-            s.r.ymm_hi[i][0] = yq[2 * i];
-            s.r.ymm_hi[i][1] = yq[2 * i + 1];
-        }
+    inline for (.{ 2, 5, 6, 7 }, 0..) |bit, bi| {
+        if (xstate & (@as(u64, 1) << bit) != 0) xsaveCompPut(s.r, bit, &bufs[bi]);
     }
     return .next;
 }

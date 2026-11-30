@@ -1696,7 +1696,8 @@ test "x86_64: cpuid leaf 7 advertises BMI/AVX2/ADX/SHA/GFNI" {
     try t.expect(ebx & (1 << 19) != 0); // ADX
     try t.expect(ebx & (1 << 29) != 0); // SHA
     try t.expect(ecx & (1 << 8) != 0); // GFNI
-    const avx512_clear = [_]u6{ 16, 17, 21, 26, 27, 28, 30, 31 };
+    try t.expect(ebx & (@as(u64, 1) << 16) != 0); // AVX512F advertised
+    const avx512_clear = [_]u6{ 17, 21, 26, 27, 28, 30, 31 };
     for (avx512_clear) |bit| {
         try t.expect(ebx & (@as(u64, 1) << bit) == 0);
     }
@@ -3079,13 +3080,13 @@ test "x86_64: AVX Stage AVX-4 corpus (no #UD)" {
 }
 
 test "x86_64: xgetbv/xsetbv and xcr0" {
-    // Default XCR0 is x87|SSE|AVX.
+    // Default XCR0 is x87|SSE|AVX|opmask|ZMM_Hi256|Hi16_ZMM.
     {
         var m = try Machine.init(t.allocator);
         defer m.deinit();
         m.code(0x1000, &[_]u8{ 0x0f, 0x01, 0xd0 }); // xgetbv
         _ = m.run(1);
-        try t.expectEqual(@as(u64, 7), m.regs.rax);
+        try t.expectEqual(@as(u64, 0xe7), m.regs.rax);
         try t.expectEqual(@as(u64, 0), m.regs.rdx);
     }
     // XSETBV updates XCR0 (emulator privilege model: allowed).
@@ -3274,10 +3275,14 @@ test "x86_64: xsave/xrstor state components and precise faults" {
 
 test "x86_64: cpuid leaf 0xd xsave sizes" {
     const want = [_][4]u64{
-        .{ 0x7, 832, 832, 0 },
-        .{ 0xb, 832, 0, 0 },
+        .{ 0xe7, 2688, 2688, 0 },
+        .{ 0xb, 2688, 0, 0 },
         .{ 256, 576, 0, 0 },
         .{ 0, 0, 0, 0 },
+        .{ 0, 0, 0, 0 },
+        .{ 64, 1088, 0, 0 },
+        .{ 512, 1152, 0, 0 },
+        .{ 1024, 1664, 0, 0 },
     };
     for (want, 0..) |w, sub| {
         var m = try Machine.init(t.allocator);
@@ -5237,5 +5242,153 @@ test "x86_64: EVEX Stage 3 128/256 forms" {
         const d = testZmmGet32(&m, 0);
         for (0..4) |i| try t.expectEqual(@as(u32, 0x1234_5678), d[i]);
         for (4..16) |i| try t.expectEqual(@as(u32, 0), d[i]);
+    }
+}
+
+test "x86_64: XSAVE/XSAVEC AVX-512 components" {
+    // Standard layout (2688 bytes) and XRSTOR restore.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x20000;
+        m.regs.rax = 0xe7;
+        m.regs.rdx = 0;
+        const v0 = [8]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const v16 = [8]u64{ 9, 10, 11, 12, 13, 14, 15, 16 };
+        testZmmSet(&m, 0, v0);
+        testZmmSet(&m, 16, v16);
+        for (0..8) |i| m.regs.k[i] = 0x1000 + i;
+        m.code(0x1000, &[_]u8{ 0x0f, 0xae, 0x21 }); // xsave [rcx]
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xe7), std.mem.readInt(u64, m.at(0x20200)[0..8], .little));
+        try t.expectEqual(@as(u64, 0), std.mem.readInt(u64, m.at(0x20208)[0..8], .little));
+        // opmask at 1088, ZMM_Hi256 at 1152, Hi16_ZMM at 1664.
+        try t.expectEqual(@as(u64, 0x1000), std.mem.readInt(u64, m.at(0x20000 + 1088)[0..8], .little));
+        try t.expectEqual(v0[4], std.mem.readInt(u64, m.at(0x20000 + 1152)[0..8], .little));
+        try t.expectEqual(v0[6], std.mem.readInt(u64, m.at(0x20000 + 1152 + 16)[0..8], .little));
+        try t.expectEqual(v16[0], std.mem.readInt(u64, m.at(0x20000 + 1664)[0..8], .little));
+        try t.expectEqual(v16[4], std.mem.readInt(u64, m.at(0x20000 + 1664 + 32)[0..8], .little));
+
+        testZmmSet(&m, 0, @splat(0));
+        testZmmSet(&m, 16, @splat(0));
+        for (0..8) |i| m.regs.k[i] = 0;
+        m.code(0x1000, &[_]u8{ 0x0f, 0xae, 0x29 }); // xrstor [rcx]
+        _ = m.run(1);
+        try t.expectEqual(v0, testZmmGet(&m, 0));
+        try t.expectEqual(v16, testZmmGet(&m, 16));
+        for (0..8) |i| try t.expectEqual(@as(u64, 0x1000 + i), m.regs.k[i]);
+    }
+    // Compact layout (2432 bytes) and restore.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x20000;
+        m.regs.rax = 0xe7;
+        m.regs.rdx = 0;
+        const v0 = [8]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        const v16 = [8]u64{ 9, 10, 11, 12, 13, 14, 15, 16 };
+        testZmmSet(&m, 0, v0);
+        testZmmSet(&m, 16, v16);
+        for (0..8) |i| m.regs.k[i] = 0x2000 + i;
+        m.code(0x1000, &[_]u8{ 0x0f, 0xc7, 0x21 }); // xsavec [rcx]
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xe6), std.mem.readInt(u64, m.at(0x20200)[0..8], .little));
+        try t.expectEqual(@as(u64, 0x8000_0000_0000_00e7), std.mem.readInt(u64, m.at(0x20208)[0..8], .little));
+        // AVX 576, opmask 832, ZMM_Hi256 896, Hi16_ZMM 1408.
+        try t.expectEqual(v0[2], std.mem.readInt(u64, m.at(0x20000 + 576)[0..8], .little));
+        try t.expectEqual(@as(u64, 0x2000), std.mem.readInt(u64, m.at(0x20000 + 832)[0..8], .little));
+        try t.expectEqual(v0[4], std.mem.readInt(u64, m.at(0x20000 + 896)[0..8], .little));
+        try t.expectEqual(v16[0], std.mem.readInt(u64, m.at(0x20000 + 1408)[0..8], .little));
+
+        testZmmSet(&m, 0, @splat(0));
+        testZmmSet(&m, 16, @splat(0));
+        for (0..8) |i| m.regs.k[i] = 0;
+        m.code(0x1000, &[_]u8{ 0x0f, 0xae, 0x29 }); // xrstor compact
+        _ = m.run(1);
+        try t.expectEqual(v0, testZmmGet(&m, 0));
+        try t.expectEqual(v16, testZmmGet(&m, 16));
+        try t.expectEqual(@as(u64, 0x2000), m.regs.k[0]);
+    }
+    // Init-state optimization + compact reset of an omitted opmask.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rcx = 0x20000;
+        m.regs.rax = 0xe7;
+        m.regs.rdx = 0;
+        testZmmSet(&m, 0, .{ 1, 2, 3, 4, 5, 6, 7, 8 });
+        m.code(0x1000, &[_]u8{ 0x0f, 0xc7, 0x21 }); // xsavec
+        _ = m.run(1);
+        const bv = std.mem.readInt(u64, m.at(0x20200)[0..8], .little);
+        try t.expect(bv & 1 == 0); // x87 init
+        try t.expect(bv & 2 != 0); // SSE non-init
+        try t.expect(bv & 4 != 0); // AVX non-init
+        try t.expect(bv & 0x20 == 0); // opmask init
+        // Clear XSTATE_BV and set opmask to a non-init value; XRSTOR compact
+        // must reset it to zero.
+        std.mem.writeInt(u64, m.at(0x20200)[0..8], 0, .little);
+        m.regs.k[0] = 0xffff;
+        m.code(0x1000, &[_]u8{ 0x0f, 0xae, 0x29 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.k[0]);
+    }
+}
+
+test "x86_64: EVEX gather/scatter 256" {
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x20000;
+        for (0..64) |i| m.at(0x20000 + i)[0] = @intCast(0x80 + i);
+        var idx: [8]u32 = undefined;
+        for (0..8) |i| idx[i] = @intCast(i);
+        testZmmSet32(&m, 1, .{ idx[0], idx[1], idx[2], idx[3], idx[4], idx[5], idx[6], idx[7], 0, 0, 0, 0, 0, 0, 0, 0 });
+        testZmmSet32(&m, 2, @splat(0xdead_beef));
+        m.regs.k[1] = 0x55;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x7d, 0x29, 0x92, 0x14, 0x88 }); // vgatherdps ymm
+        _ = m.run(1);
+        const v = testZmmGet32(&m, 2);
+        for (0..8) |i| {
+            if (i & 1 == 0) {
+                try t.expectEqual(@as(u32, @intCast(0x80 + 4 * i)) |
+                    (@as(u32, @intCast(0x81 + 4 * i)) << 8) |
+                    (@as(u32, @intCast(0x82 + 4 * i)) << 16) |
+                    (@as(u32, @intCast(0x83 + 4 * i)) << 24), v[i]);
+            } else {
+                try t.expectEqual(@as(u32, 0xdead_beef), v[i]);
+            }
+        }
+        try t.expectEqual(@as(u64, 0), m.regs.k[1]);
+        // scatter dwords back with mask 0xaa into the same page.
+        for (0..64) |i| m.at(0x20000 + i)[0] = 0xcc;
+        m.regs.rax = 0x20000;
+        testZmmSet32(&m, 2, @splat(0x1122_3344));
+        m.regs.k[1] = 0xaa;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x7d, 0x29, 0xa2, 0x14, 0x88 }); // vscatterdps ymm
+        _ = m.run(1);
+        for (0..8) |i| {
+            const got = std.mem.readInt(u32, m.at(0x20000 + 4 * i)[0..4], .little);
+            try t.expectEqual(if (i & 1 != 0) @as(u32, 0x1122_3344) else @as(u32, 0xcccc_cccc), got);
+        }
+        try t.expectEqual(@as(u64, 0), m.regs.k[1]);
+    }
+    // Masked-off elements never touch their (unmapped) addresses.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x20000;
+        var idx: [8]u32 = @splat(0x1000); // would point outside the page
+        idx[0] = 0;
+        testZmmSet32(&m, 1, .{ idx[0], idx[1], idx[2], idx[3], idx[4], idx[5], idx[6], idx[7], 0, 0, 0, 0, 0, 0, 0, 0 });
+        testZmmSet32(&m, 2, @splat(0));
+        m.regs.k[1] = 1;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x7d, 0x29, 0x92, 0x14, 0x88 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.k[1]);
     }
 }

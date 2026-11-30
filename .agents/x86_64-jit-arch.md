@@ -966,6 +966,15 @@ insert/extract/align, VPERMI2/T2, expand/compress, broadcasts and
 JIT. VDBPSADBW, gather/scatter, scalar EVEX conversions, IFMA and
 VBMI2 remain.
 
+### Stage 4aa: gather/scatter, scalar conversions, XSAVE, AVX512F advertisement (2026-12-01)
+
+No performance claims. Added EVEX gather/scatter, unsigned scalar
+conversions, XCR0=0xE7 with opmask/ZMM_Hi256/Hi16_ZMM XSAVE components
+and the CPUID leaf 0xD subleaves. AVX512F is now advertised; other
+AVX-512 leaf-7 bits remain clear. The JIT still interprets all EVEX
+instructions. `test/x86-64-ssebench-gather.c`, `-scalar-cvt.c` and
+`-xsave512.c` pass native == interpreter == JIT.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
