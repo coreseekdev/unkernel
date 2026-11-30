@@ -150,23 +150,34 @@ fn roundEvenN(x: f64) f64 {
 /// The low 32 bits hold an f32 result (or an f64 result for `ss2sd`), the
 /// full i64 holds a converted integer. Retries are not needed: these ops do
 /// not fault.
-pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
-    const r: *Regs = @ptrFromInt(x);
-    const rm = f32Rm(r);
+inline fn f32opCore(r: *Regs, op: u64, a: u64, b: u64, mx: u32, comptime plain: bool) u64 {
+    const rm = switch ((mx >> 13) & 3) {
+        0 => fpu.RNE,
+        1 => fpu.RDN,
+        2 => fpu.RUP,
+        else => fpu.RTZ,
+    };
+    const daz = if (plain) false else mx & 0x40 != 0;
+    const ftz = if (plain) false else mx & 0x8000 != 0;
     var fl: u32 = 0;
-    const av: u32 = @truncate(a);
-    const bv: u32 = @truncate(b);
+    const av0: u32 = @truncate(a);
+    const bv0: u32 = @truncate(b);
+    // DAZ: denormal sources are signed zero; DE is suppressed.
+    const av = if (daz and denormF32N(av0)) av0 & 0x8000_0000 else av0;
+    const bv = if (daz and denormF32N(bv0)) bv0 & 0x8000_0000 else bv0;
+    const a64 = if (daz and denormF64N(a)) a & 0x8000_0000_0000_0000 else a;
     var out: u64 = 0;
+    var newmx = mx;
     // x86-only input-denormal sticky bit; the shared fpu has no DE flag.
-    const de = switch (op) {
-        NF.add, NF.sub, NF.mul, NF.min, NF.max => (denormF32N(av) or denormF32N(bv)) and !nanF32N(av) and !nanF32N(bv),
-        NF.div => (denormF32N(av) or denormF32N(bv)) and (bv & 0x7fff_ffff) != 0 and
-            !nanF32N(av) and !nanF32N(bv),
-        NF.sqrt, NF.ss2sd => denormF32N(av),
+    const de = !daz and switch (op) {
+        NF.add, NF.sub, NF.mul, NF.min, NF.max => (denormF32N(av0) or denormF32N(bv0)) and !nanF32N(av0) and !nanF32N(bv0),
+        NF.div => (denormF32N(av0) or denormF32N(bv0)) and (bv0 & 0x7fff_ffff) != 0 and
+            !nanF32N(av0) and !nanF32N(bv0),
+        NF.sqrt, NF.ss2sd => denormF32N(av0),
         NF.sd2ss => denormF64N(a),
         else => false,
     };
-    if (de) r.mxcsr |= 0x02;
+    if (de) newmx |= 0x02;
     switch (op) {
         NF.add => out = @as(u64, @as(u32, @bitCast(fpu.F32.add(@bitCast(av), @bitCast(bv), rm, &fl)))),
         NF.sub => out = @as(u64, @as(u32, @bitCast(fpu.F32.sub(@bitCast(av), @bitCast(bv), rm, &fl)))),
@@ -175,13 +186,11 @@ pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
         NF.sqrt => out = @as(u64, @as(u32, @bitCast(fpu.F32.sqrt(@bitCast(av), rm, &fl)))),
         NF.min => {
             out = @as(u64, @as(u32, @bitCast(f32MinNarrow(@bitCast(av), @bitCast(bv)))));
-            if (std.math.isNan(@as(f32, @bitCast(av))) or std.math.isNan(@as(f32, @bitCast(bv))))
-                r.mxcsr |= 0x01;
+            if (nanF32N(av0) or nanF32N(bv0)) newmx |= 0x01;
         },
         NF.max => {
             out = @as(u64, @as(u32, @bitCast(f32MaxNarrow(@bitCast(av), @bitCast(bv)))));
-            if (std.math.isNan(@as(f32, @bitCast(av))) or std.math.isNan(@as(f32, @bitCast(bv))))
-                r.mxcsr |= 0x01;
+            if (nanF32N(av0) or nanF32N(bv0)) newmx |= 0x01;
         },
         NF.si2ss => {
             const sv = a;
@@ -194,28 +203,58 @@ pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
             var iv: i64 = undefined;
             if (std.math.isNan(f)) {
                 iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);
-                r.mxcsr |= 0x01;
+                newmx |= 0x01;
             } else {
                 const rv = if (trunc) @trunc(f) else roundRmN(f, rm);
                 const limit: f64 = if (wide) 9.2233720368547758e18 else 2147483648.0;
                 if (rv >= limit or rv < -limit) {
                     iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);
-                    r.mxcsr |= 0x01;
+                    newmx |= 0x01;
                 } else iv = @intFromFloat(rv);
-                if (rv != f) r.mxcsr |= 0x20;
+                if (rv != f) newmx |= 0x20;
             }
             out = @bitCast(iv);
         },
         NF.ss2sd => out = @bitCast(fpu.F64.fromOther(u32, av, rm, &fl)),
-        NF.sd2ss => out = @as(u64, @as(u32, @bitCast(fpu.F32.fromOther(u64, a, rm, &fl)))),
+        NF.sd2ss => out = @as(u64, @as(u32, @bitCast(fpu.F32.fromOther(u64, a64, rm, &fl)))),
         else => return 0,
     }
-    if (fl & fpu.NV != 0) r.mxcsr |= 0x01;
-    if (fl & fpu.DZ != 0) r.mxcsr |= 0x04;
-    if (fl & fpu.OF != 0) r.mxcsr |= 0x08;
-    if (fl & fpu.UF != 0) r.mxcsr |= 0x10;
-    if (fl & fpu.NX != 0) r.mxcsr |= 0x20;
+    // FTZ: flush denormal arithmetic results to signed zero and report
+    // UE|PE. MIN/MAX and the conversions that cannot produce a denormal
+    // result are excluded (native behavior).
+    if (ftz) {
+        const f32_result = switch (op) {
+            NF.add, NF.sub, NF.mul, NF.div, NF.sqrt, NF.sd2ss => true,
+            else => false,
+        };
+        if (f32_result) {
+            const rb: u32 = @truncate(out);
+            if (denormF32N(rb)) {
+                out = rb & 0x8000_0000;
+                newmx |= 0x30;
+            }
+        }
+    }
+    if (fl & fpu.NV != 0) newmx |= 0x01;
+    if (fl & fpu.DZ != 0) newmx |= 0x04;
+    if (fl & fpu.OF != 0) newmx |= 0x08;
+    if (fl & fpu.UF != 0) newmx |= 0x10;
+    if (fl & fpu.NX != 0) newmx |= 0x20;
+    r.mxcsr = newmx;
     return out;
+}
+
+/// The common DAZ=FTZ=0 path is monomorphised without the mode checks;
+/// only a guest that sets DAZ/FTZ takes the dynamic path.
+noinline fn f32opMode(r: *Regs, op: u64, a: u64, b: u64, mx: u32) u64 {
+    return f32opCore(r, op, a, b, mx, false);
+}
+
+pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
+    const r: *Regs = @ptrFromInt(x);
+    const mx = r.mxcsr;
+    if (mx & 0x8040 == 0) return f32opCore(r, op, a, b, mx, true);
+    return f32opMode(r, op, a, b, mx);
 }
 
 pub const kind_done: u64 = 0;
