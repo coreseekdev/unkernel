@@ -64,6 +64,14 @@ pub const Regs = extern struct {
     /// offset stays stable). Legacy SSE writes preserve it; VEX.128 writes
     /// zero it; VEX.256 writes both halves. Zero at reset.
     ymm_hi: [16][2]u64 align(16) = @splat(.{ 0, 0 }),
+    /// AVX-512 state (ABI 7). ZMM0..15 are xmm + ymm_hi + these two
+    /// 128-bit halves; ZMM16..31 live in zmm16_lo/zmm16_hi plus the same
+    /// zmm_hi256/zmm_hi384 entries. `k` is opmask k0..k7.
+    zmm_hi256: [32][2]u64 align(16) = @splat(.{ 0, 0 }),
+    zmm_hi384: [32][2]u64 align(16) = @splat(.{ 0, 0 }),
+    zmm16_lo: [16][2]u64 align(16) = @splat(.{ 0, 0 }),
+    zmm16_hi: [16][2]u64 align(16) = @splat(.{ 0, 0 }),
+    k: [8]u64 align(16) = @splat(0),
 };
 
 /// The x86-64 part of kwemu's private area in struct kw_cpu. Everything

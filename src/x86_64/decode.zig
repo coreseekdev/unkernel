@@ -129,6 +129,9 @@ pub const Op = enum(u8) {
     sha,
     gfni,
     adx,
+    xsavec,
+    xsaves,
+    xrstors,
 };
 
 /// BMI1/BMI2 sub-ops (VEX-encoded; see vexOp).
@@ -386,6 +389,11 @@ pub const Avx = enum(u8) {
     // F16C.
     vcvtph2ps,
     vcvtps2ph,
+    // AVX-512 first increment (EVEX; unadvertised).
+    evex_movdqu_load,
+    evex_movdqu_store,
+    evex_vaddps,
+    evex_vaddpd,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -833,6 +841,16 @@ pub const Insn = struct {
     vvvv: u4 = 0,
     /// VEX.L: false = 128-bit, true = 256-bit.
     vex_l: bool = false,
+    /// EVEX state (AVX-512). The 5-bit register numbers extend the 4-bit
+    /// fields above; `evex_ll` is the VL code (0=128, 1=256, 2=512).
+    evex: bool = false,
+    evex_zero: bool = false,
+    evex_b: bool = false,
+    evex_mask: u8 = 0,
+    evex_ll: u8 = 0,
+    evex_reg: u8 = 0,
+    evex_rm: u8 = 0,
+    evex_v: u8 = 0,
     /// First eight bytes of the instruction, little-endian.
     raw: u64 = 0,
 };
@@ -1260,9 +1278,77 @@ pub fn one(s: common.St, out: *Insn) common.DecodeError!void {
         },
         0x0f => try twoByte(&d),
         0xc4, 0xc5 => try vexOp(&d, op),
+        0x62 => try evexOp(&d),
         else => {},
     }
     d.finish();
+}
+
+/// EVEX front end (AVX-512). This first increment decodes the prefix and a
+/// small unmasked, non-broadcast subset (VMOVDQU64/32 and VADDPS/PD); AVX-512
+/// remains unadvertised and everything else is #UD.
+fn evexOp(d: *Dec) common.DecodeError!void {
+    const ins = d.ins;
+    if (ins.pfx.opsz16 or ins.pfx.rep != 0 or ins.pfx.rex != 0 or ins.pfx.lock)
+        return common.invalid(d.s, d.raw);
+    const p0 = try d.byte();
+    const p1 = try d.byte();
+    const p2 = try d.byte();
+    if (p0 & 0x0c != 0) return common.invalid(d.s, d.raw); // reserved
+    const r = (p0 & 0x80) == 0;
+    const x = (p0 & 0x40) == 0;
+    const b = (p0 & 0x20) == 0;
+    const rp = (p0 & 0x10) == 0;
+    const map = p0 & 3;
+    if (map != 1) return common.invalid(d.s, d.raw);
+    const w = p1 & 0x80 != 0;
+    if (p1 & 0x04 == 0) return common.invalid(d.s, d.raw);
+    const v4: u4 = @intCast(~(p1 >> 3) & 0xf);
+    const pp = p1 & 3;
+    const z = p2 & 0x80 != 0;
+    const ll = (p2 >> 5) & 3;
+    if (ll == 3) return common.invalid(d.s, d.raw);
+    const bb = p2 & 0x10 != 0;
+    const vp = (p2 & 0x08) == 0;
+    const aaa = p2 & 7;
+    // The first increment has no masking, zeroing or broadcast/rounding.
+    if (aaa != 0 or z or bb) return common.invalid(d.s, d.raw);
+    const op = try d.byte();
+    ins.pfx.rex = (if (w) @as(u8, 8) else 0) | (@as(u8, @intFromBool(r)) << 2) |
+        (@as(u8, @intFromBool(x)) << 1) | @as(u8, @intFromBool(b));
+    ins.opsz = if (w) 8 else 4;
+    ins.vex_l = ll != 0;
+    try d.modrm();
+    ins.evex = true;
+    ins.evex_reg = @as(u8, ins.reg) | (@as(u8, @intFromBool(rp)) << 4);
+    ins.evex_v = @as(u8, v4) | (@as(u8, @intFromBool(vp)) << 4);
+    ins.evex_rm = if (ins.md == 3) @as(u8, ins.rm) | (@as(u8, @intFromBool(x)) << 4) else ins.rm;
+    // EVEX disp8*N: the compressed displacement is scaled by the memory
+    // tuple size, which for the supported full-vector forms is the vector
+    // length in bytes.
+    if (ins.mem and ins.md == 1) {
+        const n: i64 = switch (ll) {
+            0 => 16,
+            1 => 32,
+            else => 64,
+        };
+        ins.disp *= n;
+    }
+    ins.evex_ll = ll;
+    ins.evex_mask = aaa;
+    ins.evex_zero = z;
+    ins.evex_b = bb;
+    if (pp == 2 and (op == 0x6f or op == 0x7f)) {
+        ins.op = .avx;
+        ins.aux = @intFromEnum(if (op == 0x6f) Avx.evex_movdqu_load else Avx.evex_movdqu_store);
+        return;
+    }
+    if (pp == 0 and op == 0x58) {
+        ins.op = .avx;
+        ins.aux = @intFromEnum(if (w) Avx.evex_vaddpd else Avx.evex_vaddps);
+        return;
+    }
+    return common.invalid(d.s, d.raw);
 }
 
 /// VEX-encoded BMI1/BMI2 (2-byte C5 or 3-byte C4 prefix). Only the BMI
@@ -2929,8 +3015,22 @@ fn twoByte(d: *Dec) common.DecodeError!void {
         0xc7 => {
             try d.modrm();
             ins.aux = @intCast(ins.opx);
-            if (ins.opx != 1) return common.invalid(d.s, d.raw);
-            ins.op = if (ins.pfx.w()) .cmpxchg16b else .cmpxchg8b;
+            switch (ins.opx) {
+                1 => ins.op = if (ins.pfx.w()) .cmpxchg16b else .cmpxchg8b,
+                3 => {
+                    if (!ins.mem) return common.invalid(d.s, d.raw);
+                    ins.op = .xrstors;
+                },
+                4 => {
+                    if (!ins.mem) return common.invalid(d.s, d.raw);
+                    ins.op = .xsavec;
+                },
+                5 => {
+                    if (!ins.mem) return common.invalid(d.s, d.raw);
+                    ins.op = .xsaves;
+                },
+                else => return common.invalid(d.s, d.raw),
+            }
         },
         0xc8...0xcf => {
             ins.op = .bswap;

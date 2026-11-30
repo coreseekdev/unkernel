@@ -901,6 +901,35 @@ flags) and passes native == interpreter == JIT. `tests.zig` adds a
 PH2PS/PS2PH rounding/overflow/SNaN tests, and the advertised CPUID
 assertions.
 
+### Stage 4w: compact XSAVE formats, ABI 7 and first EVEX increment (2026-12-01)
+
+Implemented and advertised XSAVEC/XSAVES/XRSTORS with the compact
+format (XCOMP_BV bit 63, architectural init-state optimization, reset
+of compact components omitted from XSTATE_BV, malformed-mask faults).
+CPUID leaf 0xD.1 is now `0xB` (XSAVEOPT|XSAVEC|XSAVES). The native
+fixture compares fully-modified buffers because the host's XSAVEC
+modified-state tracking is implementation-specific.
+
+Extended `struct kw_regs` to ABI 7 with the AVX-512 register file:
+`zmm_hi256[32][2]`, `zmm_hi384[32][2]`, `zmm16_lo[16][2]`,
+`zmm16_hi[16][2]`, `k[8]` appended after `ymm_hi` (size 896 -> 2496);
+all prior offsets and the JIT's fixed GPR/XMM offsets are unchanged.
+The JIT continues to interpret every AVX-512 instruction; no module
+prologue/epilogue state was added.
+
+Added the EVEX front end and the first unadvertised subset: VMOVDQU32/64
+(register/memory/ZMM16..31), VADDPS/VADDPD 128/256/512, EVEX
+upper-zeroing, full-vector `disp8*N`, and VZEROUPPER/VZEROALL clearing
+bits 128..511 of ZMM0..15. Masking/zeroing/broadcast/SAE and all other
+EVEX encodings stay `#UD`; AVX-512 CPUID bits and XCR0`0xE7` stay clear.
+The staged AVX-512 ADR (state, EVEX decoding, XSAVE components, CPUID,
+instruction groups and work estimates, "complete enough for AVX-512F")
+is in `.agents/x86_64-isa.md`.
+
+`test/x86-64-ssebench-xsavec.c` and `test/x86-64-ssebench-evex.c` pass
+native == interpreter == JIT. `tests.zig` adds compact-save/restore,
+init-state, XRSTORS and EVEX semantic/upper-zeroing tests.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*

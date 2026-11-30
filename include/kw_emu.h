@@ -82,7 +82,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 6
+#define KW_ABI_VERSION 7
 
 /*
  * The register state of one task depends on the guest ISA the emulator was
@@ -143,6 +143,14 @@ struct kw_regs {
 	 * stable). Legacy SSE preserves the upper half, VEX.128 zeroes it and
 	 * VEX.256 writes both halves. */
 	uint64_t ymm_hi[16][2] __attribute__((aligned(16)));
+	/* AVX-512 state (ABI 7): ZMM0..15 are xmm+ymm_hi+zmm_hi256+zmm_hi384;
+	 * ZMM16..31 are zmm16_lo+zmm16_hi+zmm_hi256/zmm_hi384. k0..k7 are the
+	 * opmask registers. */
+	uint64_t zmm_hi256[32][2] __attribute__((aligned(16)));
+	uint64_t zmm_hi384[32][2] __attribute__((aligned(16)));
+	uint64_t zmm16_lo[16][2] __attribute__((aligned(16)));
+	uint64_t zmm16_hi[16][2] __attribute__((aligned(16)));
+	uint64_t k[8] __attribute__((aligned(16)));
 } __attribute__((aligned(16)));
 #endif
 
