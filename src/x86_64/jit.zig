@@ -108,6 +108,15 @@ fn f32MaxNarrow(a: f32, b: f32) f32 {
     return if (a > b) a else b;
 }
 
+fn roundRmN(x: f64, rm: u32) f64 {
+    return switch (rm) {
+        fpu.RNE => roundEvenN(x),
+        fpu.RDN => @floor(x),
+        fpu.RUP => @ceil(x),
+        else => @trunc(x),
+    };
+}
+
 fn roundEvenN(x: f64) f64 {
     const fl = @floor(x);
     const d = x - fl;
@@ -151,7 +160,7 @@ pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
                 iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);
                 r.mxcsr |= 0x01;
             } else {
-                const rv = if (trunc) @trunc(f) else roundEvenN(f);
+                const rv = if (trunc) @trunc(f) else roundRmN(f, rm);
                 const limit: f64 = if (wide) 9.2233720368547758e18 else 2147483648.0;
                 if (rv >= limit or rv < -limit) {
                     iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);
@@ -3835,9 +3844,14 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
         if (ins.pfx.seg == 0x64) need_fs = true;
         if (ins.pfx.seg == 0x65) need_gs = true;
     }
-    mc.gpr_load = @intCast(@popCount(gprs));
+    // The epilogue is shared by every exit path (taken branches, hand-backs,
+    // fallthrough), so it must be able to store any written register without
+    // clobbering the guest value when this path did not write it. Load the
+    // union of read and written registers: a write-only register on the
+    // untaken path then holds its incoming value in the local.
+    mc.gpr_load = @intCast(@popCount(gprs | gprs_w));
     mc.gpr_store = @intCast(@popCount(gprs_w));
-    mc.xmm_load = @intCast(@popCount(xmm_r));
+    mc.xmm_load = @intCast(@popCount(xmm_r | xmm_w));
     mc.xmm_store = @intCast(@popCount(xmm_w));
     mc.store_save = @intCast(@popCount(gprs & ~gprs_w));
     mc.flags_load = flags_read or flags_write;
@@ -3886,10 +3900,10 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     e.op(W.@"return");
     e.close();
 
-    // prologue: touched GPRs (the accumulator-immediate forms above were
-    // the missing implicit read in the first masked-load attempt).
+    // prologue: touched GPRs. Written-only registers are loaded too because
+    // the shared epilogue stores them on paths that did not write them.
     for (0..16) |i| {
-        if (gprs & (@as(u16, 1) << @intCast(i)) == 0) continue;
+        if ((gprs | gprs_w) & (@as(u16, 1) << @intCast(i)) == 0) continue;
         e.get(l_x);
         e.mem(W.i64_load, 3, gprOff(@intCast(i)));
         e.set(gprLocal(@intCast(i)));
@@ -3902,7 +3916,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     if (simd_ok and (xmm_r | xmm_w) != 0) {
         var xi: usize = 0;
         while (xi < 16) : (xi += 1) {
-            if (xmm_r & (@as(u16, 1) << @intCast(xi)) != 0) getXmm(&e, @intCast(xi));
+            if ((xmm_r | xmm_w) & (@as(u16, 1) << @intCast(xi)) != 0) getXmm(&e, @intCast(xi));
         }
     }
     if (need_fs) {

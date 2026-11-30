@@ -1310,6 +1310,68 @@ await measure("ssescalarstraddle", sseScalarStraddleCode(), null, null, {
   printStats: true,
 });
 
+// Shared-epilogue regression: a conditional branch whose untaken path
+// loads XMM0, so the module's mask has XMM0 written but not read. On the
+// taken path the epilogue must not store an uninitialized local over the
+// guest's XMM0. The setup and the observation are separated from the jcc
+// block by unsupported `rdtsc` instructions.
+function sseUntakenXmmCode() {
+  const { b, u8, u32 } = codeBuilder();
+  const base = 0x401000;
+  const dataAddr = 0x410000;
+  const movssLoad = () => {
+    const at = b.length;
+    u8(0xf3); u8(0x0f); u8(0x10); u8(0x05); // movss xmm0,[rip+disp]
+    u32(dataAddr - (base + at + 8));
+  };
+  u8(0x48); u8(0x83); u8(0xec); u8(0x10); // sub rsp,16
+  movssLoad(); // xmm0 = 1.5f
+  u8(0x0f); u8(0x31); // rdtsc: ends the setup block
+  u8(0x31); u8(0xc9); // xor ecx,ecx
+  u8(0xff); u8(0xc1); // inc ecx
+  for (let i = 0; i < 20; i++) u8(0x90); // push the jcc past the block window
+  u8(0x0f); u8(0x85); // jne .Lskip
+  const jp = b.length;
+  u8(0); u8(0); u8(0); u8(0);
+  movssLoad(); // untaken write-only load
+  const skip = b.length;
+  const d = skip - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x90); u8(0x90);
+  u8(0x0f); u8(0x31); // rdtsc: ends the jcc block
+  u8(0xf3); u8(0x0f); u8(0x11); u8(0x44); u8(0x24); u8(0xf8); // movss [rsp-8],xmm0
+  u8(0x8b); u8(0x44); u8(0x24); u8(0xf8); // mov eax,[rsp-8]
+  u8(0xc1); u8(0xe8); u8(0x10); // shr eax,16
+  u8(0x89); u8(0xc7); // mov edi,eax
+  u8(0xb8); u32(60); // mov eax,60
+  u8(0x0f); u8(0x05); // syscall
+  return b;
+}
+const xmmConst = new Uint8Array(0x1000);
+new DataView(xmmConst.buffer).setUint32(0, 0x3fc00000, true); // 1.5f
+await measure("sseuntakenxmm", sseUntakenXmmCode(), 0xc0, null, {
+  elf: { data: xmmConst },
+  printStats: true,
+});
+
+// Non-truncating CVTSS2SI must use MXCSR.RC. RDN(-2.5) is -3; the old
+// tier used roundEven and returned -2, so this pinpoints the rounding.
+function cvtRdnCode() {
+  const { b, u8, movabs } = codeBuilder();
+  u8(0x48); u8(0x83); u8(0xec); u8(0x10); // sub rsp,16
+  movabs(0, 0xc0200000n); // rax = -2.5f
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0xf8); // mov [rsp-8],rax
+  u8(0xf3); u8(0x0f); u8(0x10); u8(0x44); u8(0x24); u8(0xf8); // movss xmm0,[rsp-8]
+  u8(0xc7); u8(0x44); u8(0x24); u8(0xf4); u8(0x80); u8(0x3f); u8(0x00); u8(0x00); // [rsp-12]=0x3f80 (RDN)
+  u8(0x0f); u8(0xae); u8(0x54); u8(0x24); u8(0xf4); // ldmxcsr [rsp-12]
+  u8(0xf3); u8(0x0f); u8(0x2d); u8(0xc0); // cvtss2si eax,xmm0
+  u8(0x89); u8(0xc7); // mov edi,eax
+  u8(0xb8); u8(60); u8(0); u8(0); u8(0); // mov eax,60
+  u8(0x0f); u8(0x05); // syscall
+  return b;
+}
+await measure("cvtss2si-rdn", cvtRdnCode(), 0xfd, null, { printStats: true });
+
 // Real SSE2 workload (test/x86-64-ssebench.c), compiled here so the e2e
 // exercises the full JIT path with exact retired counts and status.
 async function measureElf(name, elfPath, opts = {}) {

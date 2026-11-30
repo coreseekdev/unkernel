@@ -1532,6 +1532,17 @@ fn maxxD(a: f64, b: f64) f64 {
     return if (a > b) a else b;
 }
 
+/// Round an integral conversion by MXCSR.RC (CVTSS2SI/CVTSD2SI); the
+/// truncating CVTT forms use RTZ directly.
+fn roundRm(x: f64, rm: u32) f64 {
+    return switch (rm) {
+        fpu.RNE => roundEven(x),
+        fpu.RDN => @floor(x),
+        fpu.RUP => @ceil(x),
+        else => @trunc(x),
+    };
+}
+
 fn roundEven(x: f64) f64 {
     const fl = @floor(x);
     const d = x - fl;
@@ -1896,7 +1907,7 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
                 iv = if (sz == 8) std.math.minInt(i64) else std.math.minInt(i32);
                 s.r.mxcsr |= 0x01;
             } else {
-                const r = if (trunc) @trunc(f) else roundEven(f);
+                const r = if (trunc) @trunc(f) else roundRm(f, mxcsrRm(s.r));
                 const limit: f64 = if (sz == 8) 9.2233720368547758e18 else 2147483648.0;
                 if (r >= limit or r < -limit) {
                     iv = if (sz == 8) std.math.minInt(i64) else std.math.minInt(i32);
