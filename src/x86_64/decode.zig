@@ -294,6 +294,40 @@ pub const Sse = enum(u8) {
     psrldq,
     pshufb,
     packusdw,
+    // SSSE3/SSE4.1 integer breadth (0x66 0F 38 / 0F 3A)
+    phaddw,
+    phaddd,
+    phaddsw,
+    pmaddubsw,
+    phsubw,
+    phsubd,
+    phsubsw,
+    psignb,
+    psignw,
+    psignd,
+    pabsb,
+    pabsw,
+    pabsd,
+    palignr,
+    pblendvb,
+    pblendw,
+    ptest,
+    pmovsxbw,
+    pmovsxbd,
+    pmovsxbq,
+    pmovsxwd,
+    pmovsxwq,
+    pmovsxdq,
+    pmovzxbw,
+    pmovzxbd,
+    pmovzxbq,
+    pmovzxwd,
+    pmovzxwq,
+    pmovzxdq,
+    pmulld,
+    pmuldq,
+    pcmpeqq,
+    pcmpgtq,
 };
 
 /// x87 sub-ops (the small set long double needs; the rest is #UD).
@@ -1086,7 +1120,7 @@ fn twoByte(d: *Dec) common.DecodeError!void {
             ins.rm = @as(u4, @intCast(op & 7)) | (ins.pfx.rexB() << 3);
         },
         0x38 => try sseOp38(d),
-        0x3a => return common.invalid(d.s, d.raw),
+        0x3a => try sseOp3a(d),
         0x10...0x17, 0x28...0x2f, 0x50...0x76, 0x7e, 0x7f, 0xc2, 0xc4...0xc6, 0xd0...0xff => try sseOp(d, op),
         else => {},
     }
@@ -1103,7 +1137,95 @@ fn sseOp38(d: *Dec) common.DecodeError!void {
     try d.modrm();
     switch (op) {
         0x00 => ins.sse = .pshufb,
+        0x01 => ins.sse = .phaddw,
+        0x02 => ins.sse = .phaddd,
+        0x03 => ins.sse = .phaddsw,
+        0x04 => ins.sse = .pmaddubsw,
+        0x05 => ins.sse = .phsubw,
+        0x06 => ins.sse = .phsubd,
+        0x07 => ins.sse = .phsubsw,
+        0x08 => ins.sse = .psignb,
+        0x09 => ins.sse = .psignw,
+        0x0a => ins.sse = .psignd,
+        0x10 => ins.sse = .pblendvb,
+        0x17 => ins.sse = .ptest,
+        0x1c => ins.sse = .pabsb,
+        0x1d => ins.sse = .pabsw,
+        0x1e => ins.sse = .pabsd,
+        0x20 => {
+            ins.sse = .pmovsxbw;
+            ins.aux = 8;
+        },
+        0x21 => {
+            ins.sse = .pmovsxbd;
+            ins.aux = 4;
+        },
+        0x22 => {
+            ins.sse = .pmovsxbq;
+            ins.aux = 2;
+        },
+        0x23 => {
+            ins.sse = .pmovsxwd;
+            ins.aux = 8;
+        },
+        0x24 => {
+            ins.sse = .pmovsxwq;
+            ins.aux = 4;
+        },
+        0x25 => {
+            ins.sse = .pmovsxdq;
+            ins.aux = 8;
+        },
+        0x28 => ins.sse = .pmuldq,
+        0x29 => ins.sse = .pcmpeqq,
         0x2b => ins.sse = .packusdw,
+        0x30 => {
+            ins.sse = .pmovzxbw;
+            ins.aux = 8;
+        },
+        0x31 => {
+            ins.sse = .pmovzxbd;
+            ins.aux = 4;
+        },
+        0x32 => {
+            ins.sse = .pmovzxbq;
+            ins.aux = 2;
+        },
+        0x33 => {
+            ins.sse = .pmovzxwd;
+            ins.aux = 8;
+        },
+        0x34 => {
+            ins.sse = .pmovzxwq;
+            ins.aux = 4;
+        },
+        0x35 => {
+            ins.sse = .pmovzxdq;
+            ins.aux = 8;
+        },
+        0x37 => ins.sse = .pcmpgtq,
+        0x40 => ins.sse = .pmulld,
+        else => return common.invalid(d.s, d.raw),
+    }
+}
+
+/// Minimal 0F 3A map: PALIGNR and PBLENDW (immediate forms).
+fn sseOp3a(d: *Dec) common.DecodeError!void {
+    const ins = d.ins;
+    const op = try d.byte();
+    if (!ins.pfx.opsz16) return common.invalid(d.s, d.raw);
+    ins.op = .sse;
+    ins.opsz = 0;
+    try d.modrm();
+    switch (op) {
+        0x0e => {
+            ins.sse = .pblendw;
+            ins.imm = try d.immN(1);
+        },
+        0x0f => {
+            ins.sse = .palignr;
+            ins.imm = try d.immN(1);
+        },
         else => return common.invalid(d.s, d.raw),
     }
 }
