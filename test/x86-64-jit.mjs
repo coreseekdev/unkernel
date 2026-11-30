@@ -513,6 +513,29 @@ function shiftFlagsCode(n) {
   return b;
 }
 
+// A direct jmp whose target block is hot: the jmp falls through into the
+// checked linked successor, so the two-block loop runs in one module.
+function jmpChainCode(n) {
+  const { b, u8, u32, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(15, n);
+  const loopAt = b.length;
+  u8(0x48); u8(0x83); u8(0xc0); u8(1); // add rax,1
+  u8(0xe9); const jp = b.length; u8(0); u8(0); u8(0); u8(0); // jmp rel32 target
+  const target = b.length;
+  const d = target - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x49); u8(0x83); u8(0xef); u8(1); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0); // cmp r15,0
+  u8(0x0f); u8(0x85); const bp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const bd = loopAt - (bp + 4);
+  for (let i = 0; i < 4; i++) b[bp + i] = (bd >> (8 * i)) & 0xff;
+  u8(0x48); u8(0x89); u8(0xc7); // mov rdi,rax
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
 // A linked callee with its own branchy loop (push rbp; rbx=3; add rax;
 // sub/cmp/jne; leave; ret), called N times.
 const callBranchPerIter = 21;
@@ -646,6 +669,7 @@ await measure("callind", callIndCode(5_000_001), 5_000_001 & 0xff, 6 + 9 * 5_000
 await measure("smallshift", smallShiftCode(500_000), null, 6 + smallBody * 500_000, { printStats: true });
 await measure("shiftflags", shiftFlagsCode(1_000_001), null, null, { printStats: true });
 await measure("callbranch", callBranchCode(2_000_001), null, 5 + callBranchPerIter * 2_000_001, { eager: false, printStats: true });
+await measure("jmpchain", jmpChainCode(2_000_001), null, null, { printStats: true });
 await measure("cmpxchg", cmpxchgCode(100_000), null, null, { printStats: true });
 
 process.exit(failed === 0 ? 0 : 1);

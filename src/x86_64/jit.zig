@@ -785,17 +785,20 @@ fn markGpr(gprs: *u16, ins: *const Insn, r: u4, src8: bool) void {
     gprs.* |= @as(u16, 1) << rr;
 }
 
-/// Target pc of a block whose last instruction is a direct call, or null.
+/// Target pc of a block whose last instruction is a direct call or jmp.
 pub fn linkTarget(e: anytype) ?u64 {
     if (e.n == 0) return null;
     const k: usize = e.n - 1;
     const ins = &e.ins[k].ins;
-    if (ins.op != .call or ins.has_modrm or ins.pfx.opsz16) return null;
-    return e.pc +% e.ins[k].off +% e.ins[k].len +% ins.imm;
+    if (ins.has_modrm or ins.pfx.opsz16) return null;
+    switch (ins.op) {
+        .call, .jmp => return e.pc +% e.ins[k].off +% e.ins[k].len +% ins.imm,
+        else => return null,
+    }
 }
 
-/// Prefix length of a linkable callee: a supported straight-line prefix
-/// (no jmp/jcc/call before its first ret) ending in ret, else null.
+/// Prefix length of a linked successor: its supported prefix (which may
+/// branch, loop or call), or null if it starts unsupported.
 pub fn linkPrefix(p: anytype) ?usize {
     var i: usize = 0;
     while (i < p.n and supported(&p.ins[i].ins)) i += 1;
@@ -1318,7 +1321,6 @@ fn tlbWriteCheck(e: *Emit, pc: u64, size: u8) void {
     e.op(W.i64_add);
     e.tee(l_e);
     e.mem(W.i64_load, 3, tlb_w_off);
-    e.tee(l_t0);
     e.get(l_va);
     if (size > 1) {
         e.k64(size - 1);
@@ -1328,16 +1330,9 @@ fn tlbWriteCheck(e: *Emit, pc: u64, size: u8) void {
     e.op(W.i64_shr_u);
     e.op(W.i64_ne);
     e.open(W.@"if", W.void_t);
+    // A code page's tag is vpn | code_flag, so this one compare also sends
+    // stores into decoded code to the interpreter/SMC slow path.
     handBack(e, pc, kind_hb_write);
-    e.close();
-    // tag & code_flag != 0: the page holds decoded code, take the slow path.
-    e.get(l_t0);
-    e.k64(code_flag);
-    e.op(W.i64_and);
-    e.op(W.i64_eqz);
-    e.op(W.i32_eqz);
-    e.open(W.@"if", W.void_t);
-    handBack(e, pc, kind_hb_code);
     e.close();
 }
 
@@ -2386,6 +2381,8 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
                 e.k64(kind_done);
                 e.set(l_kind);
                 e.brExit();
+            } else if (e.link_call) {
+                // fall through into the linked successor (jmp link)
             } else {
                 const target = next +% ins.imm;
                 emitBranch(e, ctx, k, target, next);
@@ -2422,7 +2419,7 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
     }
     const falls = switch (ins.op) {
         .ret => false,
-        .jmp => if (ins.has_modrm) false else next +% ins.imm == next,
+        .jmp => if (ins.has_modrm) false else e.link_call or next +% ins.imm == next,
         .call => e.link_call,
         else => true,
     };
