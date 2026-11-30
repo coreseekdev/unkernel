@@ -48,7 +48,8 @@ comptime {
     std.debug.assert(@offsetOf(Regs, "fop") == 614);
     std.debug.assert(@offsetOf(Regs, "fip") == 616);
     std.debug.assert(@offsetOf(Regs, "fdp") == 624);
-    std.debug.assert(@sizeOf(Regs) == 640);
+    std.debug.assert(@offsetOf(Regs, "ymm_hi") == 640);
+    std.debug.assert(@sizeOf(Regs) == 896);
     std.debug.assert(kw_h.KW_ABI_VERSION == kwemu.abi_version);
 }
 

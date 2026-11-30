@@ -60,6 +60,10 @@ pub const Regs = extern struct {
     fop: u16 = 0,
     fip: u64 = 0,
     fdp: u64 = 0,
+    /// AVX upper 128 bits of YMM0..YMM15 (appended so every existing
+    /// offset stays stable). Legacy SSE writes preserve it; VEX.128 writes
+    /// zero it; VEX.256 writes both halves. Zero at reset.
+    ymm_hi: [16][2]u64 align(16) = @splat(.{ 0, 0 }),
 };
 
 /// The x86-64 part of kwemu's private area in struct kw_cpu. Everything

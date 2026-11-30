@@ -82,7 +82,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 5
+#define KW_ABI_VERSION 6
 
 /*
  * The register state of one task depends on the guest ISA the emulator was
@@ -139,6 +139,10 @@ struct kw_regs {
 	uint64_t x87[8][2] __attribute__((aligned(16)));
 	uint16_t fcw, fsw, ftw, fop;
 	uint64_t fip, fdp;
+	/* AVX upper 128 bits of YMM0..YMM15 (appended; existing offsets are
+	 * stable). Legacy SSE preserves the upper half, VEX.128 zeroes it and
+	 * VEX.256 writes both halves. */
+	uint64_t ymm_hi[16][2] __attribute__((aligned(16)));
 } __attribute__((aligned(16)));
 #endif
 

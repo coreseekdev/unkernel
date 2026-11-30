@@ -123,9 +123,36 @@ pub const Op = enum(u8) {
     fpu,
     crc32,
     bmi,
+    avx,
 };
 
 /// BMI1/BMI2 sub-ops (VEX-encoded; see vexOp).
+/// AVX/AVX2 subset (VEX-encoded; see vexOp).
+pub const Avx = enum(u8) {
+    vzeroupper,
+    vzeroall,
+    vmovups_load,
+    vmovups_store,
+    vmovaps_load,
+    vmovaps_store,
+    vmovdqu_load,
+    vmovdqu_store,
+    vmovdqa_load,
+    vmovdqa_store,
+    vaddps,
+    vsubps,
+    vmulps,
+    vdivps,
+    vandps,
+    vorps,
+    vxorps,
+    vpxor,
+    vpaddd,
+    vshufps,
+    vbroadcastss,
+    vperm2f128,
+};
+
 pub const Bmi = enum(u8) {
     andn,
     bextr,
@@ -546,6 +573,8 @@ pub const Insn = struct {
     aux: u8 = 0,
     /// VEX.vvvv (the non-destructive source/destination register).
     vvvv: u4 = 0,
+    /// VEX.L: false = 128-bit, true = 256-bit.
+    vex_l: bool = false,
     /// First eight bytes of the instruction, little-endian.
     raw: u64 = 0,
 };
@@ -1007,52 +1036,188 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
         l = b2 & 4 != 0;
         pp = @intCast(b2 & 3);
     }
-    if (l) return common.invalid(d.s, d.raw);
     const op = try d.byte();
     ins.pfx.rex = (if (w) @as(u8, 8) else 0) | (@as(u8, r) << 2) | (@as(u8, x) << 1) | b;
     ins.opsz = if (w) 8 else 4;
     ins.vvvv = vvvv;
-    ins.op = .bmi;
+    ins.vex_l = l;
+    // VZEROUPPER / VZEROALL (C5 F8/F C 77): no ModRM, vvvv reserved.
+    if (map == 1 and pp == 0 and !w and op == 0x77) {
+        if (vvvv != 0) return common.invalid(d.s, d.raw);
+        ins.op = .avx;
+        ins.aux = @intFromEnum(if (l) Avx.vzeroall else Avx.vzeroupper);
+        return;
+    }
     try d.modrm();
-    switch (map) {
-        2 => switch (op) {
+    if (map == 2) {
+        switch (op) {
             0xf2 => if (pp == 0) {
+                ins.op = .bmi;
                 ins.aux = @intFromEnum(Bmi.andn);
-            } else return common.invalid(d.s, d.raw),
-            0xf7 => ins.aux = switch (pp) {
-                0 => @intFromEnum(Bmi.bextr),
-                1 => @intFromEnum(Bmi.shlx),
-                2 => @intFromEnum(Bmi.sarx),
-                else => @intFromEnum(Bmi.shrx),
+                return;
             },
-            0xf3 => {
-                if (pp != 0) return common.invalid(d.s, d.raw);
+            0xf7 => if (!l) {
+                ins.op = .bmi;
+                ins.aux = switch (pp) {
+                    0 => @intFromEnum(Bmi.bextr),
+                    1 => @intFromEnum(Bmi.shlx),
+                    2 => @intFromEnum(Bmi.sarx),
+                    else => @intFromEnum(Bmi.shrx),
+                };
+                return;
+            },
+            0xf3 => if (!l and pp == 0) {
+                ins.op = .bmi;
                 ins.aux = switch (ins.opx) {
                     1 => @intFromEnum(Bmi.blsr),
                     2 => @intFromEnum(Bmi.blsmsk),
                     3 => @intFromEnum(Bmi.blsi),
                     else => return common.invalid(d.s, d.raw),
                 };
+                return;
             },
-            0xf5 => ins.aux = switch (pp) {
-                0 => @intFromEnum(Bmi.bzhi),
-                2 => @intFromEnum(Bmi.pext),
-                3 => @intFromEnum(Bmi.pdep),
-                else => return common.invalid(d.s, d.raw),
+            0xf5 => if (!l) {
+                ins.op = .bmi;
+                ins.aux = switch (pp) {
+                    0 => @intFromEnum(Bmi.bzhi),
+                    2 => @intFromEnum(Bmi.pext),
+                    3 => @intFromEnum(Bmi.pdep),
+                    else => return common.invalid(d.s, d.raw),
+                };
+                return;
             },
-            0xf6 => {
-                if (pp != 3) return common.invalid(d.s, d.raw);
+            0xf6 => if (!l and pp == 3) {
+                ins.op = .bmi;
                 ins.aux = @intFromEnum(Bmi.mulx);
+                return;
             },
-            else => return common.invalid(d.s, d.raw),
-        },
-        3 => {
-            if (op != 0xf0 or pp != 3) return common.invalid(d.s, d.raw);
-            ins.aux = @intFromEnum(Bmi.rorx);
-            ins.imm = try d.immN(1);
-        },
-        else => return common.invalid(d.s, d.raw),
+            // AVX: VBROADCASTSS (VEX.128/256.66.0F38.W0 18).
+            0x18 => if (pp == 1 and !w) {
+                if (vvvv != 0) return common.invalid(d.s, d.raw);
+                ins.op = .avx;
+                ins.aux = @intFromEnum(Avx.vbroadcastss);
+                return;
+            },
+            else => {},
+        }
+    } else if (map == 3) {
+        switch (op) {
+            0xf0 => if (!l and pp == 3) {
+                ins.op = .bmi;
+                ins.aux = @intFromEnum(Bmi.rorx);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            // AVX: VPERM2F128 (VEX.256.66.0F3A.W0 06).
+            0x06 => if (l and pp == 1 and !w) {
+                ins.op = .avx;
+                ins.aux = @intFromEnum(Avx.vperm2f128);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            else => {},
+        }
+    } else if (map == 1) {
+        if (pp == 0) {
+            switch (op) {
+                0x10 => {
+                    avxMove(ins, .vmovups_load, vvvv);
+                    return;
+                },
+                0x11 => {
+                    avxMove(ins, .vmovups_store, vvvv);
+                    return;
+                },
+                0x28 => {
+                    avxMove(ins, .vmovaps_load, vvvv);
+                    return;
+                },
+                0x29 => {
+                    avxMove(ins, .vmovaps_store, vvvv);
+                    return;
+                },
+                0x58 => {
+                    avxNds(ins, .vaddps);
+                    return;
+                },
+                0x59 => {
+                    avxNds(ins, .vmulps);
+                    return;
+                },
+                0x5c => {
+                    avxNds(ins, .vsubps);
+                    return;
+                },
+                0x5e => {
+                    avxNds(ins, .vdivps);
+                    return;
+                },
+                0x54 => {
+                    avxNds(ins, .vandps);
+                    return;
+                },
+                0x56 => {
+                    avxNds(ins, .vorps);
+                    return;
+                },
+                0x57 => {
+                    avxNds(ins, .vxorps);
+                    return;
+                },
+                0xc6 => {
+                    avxNds(ins, .vshufps);
+                    ins.imm = try d.immN(1);
+                    return;
+                },
+                else => {},
+            }
+        } else if (pp == 1) {
+            switch (op) {
+                0x6f => {
+                    avxMove(ins, .vmovdqa_load, vvvv);
+                    return;
+                },
+                0x7f => {
+                    avxMove(ins, .vmovdqa_store, vvvv);
+                    return;
+                },
+                0xef => {
+                    avxNds(ins, .vpxor);
+                    return;
+                },
+                0xfe => {
+                    avxNds(ins, .vpaddd);
+                    return;
+                },
+                else => {},
+            }
+        } else if (pp == 2) {
+            switch (op) {
+                0x6f => {
+                    avxMove(ins, .vmovdqu_load, vvvv);
+                    return;
+                },
+                0x7f => {
+                    avxMove(ins, .vmovdqu_store, vvvv);
+                    return;
+                },
+                else => {},
+            }
+        }
     }
+    return common.invalid(d.s, d.raw);
+}
+
+inline fn avxMove(ins: *Insn, sub: Avx, vvvv: u4) void {
+    // Reserved VEX.vvvv is encoded as 1111 (the logical field is 0).
+    if (vvvv != 0) return;
+    ins.op = .avx;
+    ins.aux = @intFromEnum(sub);
+}
+
+inline fn avxNds(ins: *Insn, sub: Avx) void {
+    ins.op = .avx;
+    ins.aux = @intFromEnum(sub);
 }
 
 fn aluOp(grp: u3) Op {

@@ -166,6 +166,7 @@ pub inline fn one(s: St, ins: *const Insn) Error!Exit {
         .fxsave, .xsave => try fxsave(s, ins),
         .fxrstor, .xrstor => try fxrstor(s, ins),
         .bmi => try bmiOp(s, ins),
+        .avx => try avxOp(s, ins),
         .sse => try sseOp(s, ins),
         .fpu => try fpuOp(s, ins),
         .crc32 => try crc32Op(s, ins),
@@ -1798,6 +1799,195 @@ fn bmiOp(s: St, ins: *const Insn) Error!Exit {
                 },
             };
             common.regWrite(r, ins.reg, sz, true, v);
+        },
+    }
+    return .next;
+}
+
+// ---- AVX / AVX2 subset ----------------------------------------------------------
+//
+// A YMM register is the low 128 bits in r.xmm[i] and the upper 128 bits in
+// r.ymm_hi[i]. Legacy SSE writes only r.xmm (upper preserved); a VEX.128
+// instruction writes r.xmm and zeroes r.ymm_hi; VEX.256 writes both.
+
+const Ymm = [4]u64;
+
+inline fn ymmGet(r: *Regs, i: u4) Ymm {
+    return .{ r.xmm[i][0], r.xmm[i][1], r.ymm_hi[i][0], r.ymm_hi[i][1] };
+}
+inline fn ymmPut(r: *Regs, i: u4, v: Ymm, hi: bool) void {
+    r.xmm[i] = .{ v[0], v[1] };
+    r.ymm_hi[i] = if (hi) .{ v[2], v[3] } else .{ 0, 0 };
+}
+
+fn avxReadMem(s: St, ins: *const Insn) Error!Ymm {
+    const ea = eaOf(s, ins);
+    const seg = ins.pfx.seg;
+    const lo = try common.readMem128(s, ea, seg);
+    if (!ins.vex_l) return .{ lo[0], lo[1], 0, 0 };
+    const hi = try common.readMem128(s, ea + 16, seg);
+    return .{ lo[0], lo[1], hi[0], hi[1] };
+}
+
+fn avxWriteMem(s: St, ins: *const Insn, v: Ymm) Error!void {
+    const ea = eaOf(s, ins);
+    const seg = ins.pfx.seg;
+    if (!ins.vex_l) {
+        try common.writeMem128(s, ea, seg, .{ v[0], v[1] });
+        return;
+    }
+    // Probe all 32 bytes before the first store so a fault leaves memory
+    // unchanged (writeMem128 would probe each half separately).
+    const va = ea +% common.segBase(s.r, seg);
+    var off: u64 = 0;
+    while (off < 32) : (off += 8) try s.m.probe(va + off, .write);
+    try common.writeMem128(s, ea, seg, .{ v[0], v[1] });
+    try common.writeMem128(s, ea + 16, seg, .{ v[2], v[3] });
+}
+
+fn psBin(sub: decode.Avx, x: Vec, y: Vec) Vec {
+    const a = f32s(x);
+    const b = f32s(y);
+    var out: [4]u32 = undefined;
+    inline for (0..4) |i| {
+        const v: f32 = switch (sub) {
+            .vaddps => a[i] + b[i],
+            .vsubps => a[i] - b[i],
+            .vmulps => a[i] * b[i],
+            else => a[i] / b[i],
+        };
+        out[i] = @bitCast(v);
+    }
+    return fromU32s(out);
+}
+
+fn pdAdd(x: Vec, y: Vec) Vec {
+    const a = u32s(x);
+    const b = u32s(y);
+    var out: [4]u32 = undefined;
+    inline for (0..4) |i| out[i] = a[i] +% b[i];
+    return fromU32s(out);
+}
+
+fn shufps(x: Vec, y: Vec, imm: u8) Vec {
+    const a = u32s(x);
+    const b = u32s(y);
+    return fromU32s(.{ a[imm & 3], a[(imm >> 2) & 3], b[(imm >> 4) & 3], b[(imm >> 6) & 3] });
+}
+
+fn avxOp(s: St, ins: *const Insn) Error!Exit {
+    const r = s.r;
+    const sub: decode.Avx = @enumFromInt(ins.aux);
+    const hi = ins.vex_l;
+    switch (sub) {
+        .vzeroupper => {
+            for (&r.ymm_hi) |*p| p.* = .{ 0, 0 };
+        },
+        .vzeroall => {
+            for (&r.ymm_hi) |*p| p.* = .{ 0, 0 };
+            for (&r.xmm) |*p| p.* = .{ 0, 0 };
+        },
+        .vmovups_load, .vmovdqu_load => {
+            const v = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            ymmPut(r, ins.reg, v, hi);
+        },
+        .vmovaps_load, .vmovdqa_load => {
+            if (ins.mem and eaOf(s, ins) & @as(u64, if (hi) 31 else 15) != 0)
+                return common.misaligned(s, eaOf(s, ins));
+            const v = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            ymmPut(r, ins.reg, v, hi);
+        },
+        .vmovups_store, .vmovdqu_store => {
+            const v = ymmGet(r, ins.reg);
+            if (ins.mem) try avxWriteMem(s, ins, v) else ymmPut(r, ins.rm, v, hi);
+        },
+        .vmovaps_store, .vmovdqa_store => {
+            if (ins.mem and eaOf(s, ins) & @as(u64, if (hi) 31 else 15) != 0)
+                return common.misaligned(s, eaOf(s, ins));
+            const v = ymmGet(r, ins.reg);
+            if (ins.mem) try avxWriteMem(s, ins, v) else ymmPut(r, ins.rm, v, hi);
+        },
+        .vaddps, .vsubps, .vmulps, .vdivps => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const lo = psBin(sub, .{ a[0], a[1] }, .{ b[0], b[1] });
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = psBin(sub, .{ a[2], a[3] }, .{ b[2], b[3] });
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vxorps, .vandps, .vorps => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const op = struct {
+                fn f(kind: decode.Avx, x: u64, y: u64) u64 {
+                    return switch (kind) {
+                        .vxorps => x ^ y,
+                        .vandps => x & y,
+                        else => x | y,
+                    };
+                }
+            }.f;
+            var out: Ymm = .{ op(sub, a[0], b[0]), op(sub, a[1], b[1]), 0, 0 };
+            if (hi) {
+                out[2] = op(sub, a[2], b[2]);
+                out[3] = op(sub, a[3], b[3]);
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vpxor, .vpaddd => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const lo = if (sub == .vpaddd) pdAdd(.{ a[0], a[1] }, .{ b[0], b[1] }) else Vec{ a[0] ^ b[0], a[1] ^ b[1] };
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = if (sub == .vpaddd) pdAdd(.{ a[2], a[3] }, .{ b[2], b[3] }) else Vec{ a[2] ^ b[2], a[3] ^ b[3] };
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vshufps => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const lo = shufps(.{ a[0], a[1] }, .{ b[0], b[1] }, imm);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = shufps(.{ a[2], a[3] }, .{ b[2], b[3] }, imm);
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vbroadcastss => {
+            const bits: u32 = if (ins.mem)
+                @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg))
+            else
+                @truncate(s.r.xmm[ins.rm][0]);
+            const b64: u64 = @as(u64, bits) | (@as(u64, bits) << 32);
+            ymmPut(r, ins.reg, .{ b64, b64, if (hi) b64 else 0, if (hi) b64 else 0 }, hi);
+        },
+        .vperm2f128 => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const pick = struct {
+                fn f(x: Ymm, y: Ymm, sel: u2) Vec {
+                    return switch (sel) {
+                        0 => .{ x[0], x[1] },
+                        1 => .{ x[2], x[3] },
+                        2 => .{ y[0], y[1] },
+                        else => .{ y[2], y[3] },
+                    };
+                }
+            }.f;
+            const lo = if (imm & 0x08 != 0) Vec{ 0, 0 } else pick(a, b, @intCast(imm & 3));
+            const h = if (imm & 0x80 != 0) Vec{ 0, 0 } else pick(a, b, @intCast((imm >> 4) & 3));
+            ymmPut(r, ins.reg, .{ lo[0], lo[1], h[0], h[1] }, true);
         },
     }
     return .next;
