@@ -65,6 +65,8 @@ async function runWasm(elf, { jit, flags = 0, eager = jit } = {}) {
 const statNames = [
   "modules", "compile_fails", "translated_insns", "entries", "compiled_insns", "interpreted_insns",
   "hb_prefix", "hb_read", "hb_write", "hb_code", "stops_irq", "stops_budget", "links",
+  "sample_blocks", "sample_hits", "sample_exits", "edge2_sample_exits",
+  "edge2_ge32", "edge2_half", "edge2_80", "sample_done",
 ];
 function readStats(ex, mem) {
   if (!ex.x86_jit_stats) return null;
