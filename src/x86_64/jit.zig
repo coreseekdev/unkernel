@@ -108,6 +108,15 @@ fn f32MaxNarrow(a: f32, b: f32) f32 {
     return if (a > b) a else b;
 }
 
+fn roundRmN(x: f64, rm: u32) f64 {
+    return switch (rm) {
+        fpu.RNE => roundEvenN(x),
+        fpu.RDN => @floor(x),
+        fpu.RUP => @ceil(x),
+        else => @trunc(x),
+    };
+}
+
 fn roundEvenN(x: f64) f64 {
     const fl = @floor(x);
     const d = x - fl;
@@ -151,7 +160,7 @@ pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
                 iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);
                 r.mxcsr |= 0x01;
             } else {
-                const rv = if (trunc) @trunc(f) else roundEvenN(f);
+                const rv = if (trunc) @trunc(f) else roundRmN(f, rm);
                 const limit: f64 = if (wide) 9.2233720368547758e18 else 2147483648.0;
                 if (rv >= limit or rv < -limit) {
                     iv = if (wide) std.math.minInt(i64) else std.math.minInt(i32);

@@ -439,14 +439,22 @@ reads are over-marked). Deterministic Callgrind Ir (main b2d200d,
 noise. The fix is unconditional: correctness is not a benchmark
 decision.
 
+### Stage 4h: CVTSS2SI/CVTSD2SI MXCSR.RC (2026-11-30)
+
+The non-truncating CVT-to-int forms rounded even regardless of MXCSR.RC.
+`exec.zig` now uses `roundRm` (RNE roundEven, RDN floor, RUP ceil, RTZ
+trunc) and the narrow helper mirrors it; the truncating CVTT forms stay
+RTZ. Native vs tier now matches on all 16 test values x 4 RC modes
+(results and PE flags), and `cvtss2si-rdn` pins RDN(-2.5) = -3 (old tier
+returned -2). The scalar battery still compares interp == JIT across all
+modes. Remaining decoded-tier gaps: DE sticky bit, NaN payloads, packed
+float flags/rounding.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
-- **CVTSS2SI/CVTSD2SI non-truncating rounding:** *small and exact.* The
-  tier rounds even regardless of MXCSR.RC. Implement with
-  `roundEven`/floor/ceil/trunc from `mxcsrRm` in `exec.zig` and mirror it
-  in the narrow helper; the scalar battery already covers all four
-  modes. This is a decoded-tier semantic change, so land it deliberately
-  with a native cross-check.
+- **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
+  `roundRm` from MXCSR.RC in `exec.zig` and the narrow helper; CVTT stays
+  RTZ; native cross-check matches all modes.
 - **DE (denormal-operand) sticky bit:** `fpu.F32/F64` tracks
   NV/DZ/OF/UF/NX but has no DE flag. Adding it means detecting denormal
   inputs in every arithmetic op and the x87 paths, and deciding what the
@@ -631,10 +639,11 @@ rather than deepen chaining or chase per-op bytes.
 - **Stage 4g (done):** shared-epilogue register-liveness fix; the old
   "MXCSR RC loop counter" symptom was an untaken write-only XMM load.
   Deterministic `sseuntakenxmm` regression; exact.
-- **Stage 4h:** CVTSS2SI/CVTSD2SI MXCSR.RC rounding (small, exact) with
-  a native cross-check; then DE/NaN-payload and hardware-exact packed
-  flags as decoded-tier projects. More packed ops only with a workload.
-  Integer per-op tuning stays frozen.
+- **Stage 4h (done):** CVTSS2SI/CVTSD2SI MXCSR.RC rounding, mirrored in
+  the narrow helper; native-checked, `cvtss2si-rdn` regression.
+- **Stage 4i:** DE sticky bit, NaN payloads and hardware-exact packed
+  flags/rounding as decoded-tier projects; more packed ops only with a
+  workload. Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 

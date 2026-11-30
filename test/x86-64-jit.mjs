@@ -1354,6 +1354,24 @@ await measure("sseuntakenxmm", sseUntakenXmmCode(), 0xc0, null, {
   printStats: true,
 });
 
+// Non-truncating CVTSS2SI must use MXCSR.RC. RDN(-2.5) is -3; the old
+// tier used roundEven and returned -2, so this pinpoints the rounding.
+function cvtRdnCode() {
+  const { b, u8, movabs } = codeBuilder();
+  u8(0x48); u8(0x83); u8(0xec); u8(0x10); // sub rsp,16
+  movabs(0, 0xc0200000n); // rax = -2.5f
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0xf8); // mov [rsp-8],rax
+  u8(0xf3); u8(0x0f); u8(0x10); u8(0x44); u8(0x24); u8(0xf8); // movss xmm0,[rsp-8]
+  u8(0xc7); u8(0x44); u8(0x24); u8(0xf4); u8(0x80); u8(0x3f); u8(0x00); u8(0x00); // [rsp-12]=0x3f80 (RDN)
+  u8(0x0f); u8(0xae); u8(0x54); u8(0x24); u8(0xf4); // ldmxcsr [rsp-12]
+  u8(0xf3); u8(0x0f); u8(0x2d); u8(0xc0); // cvtss2si eax,xmm0
+  u8(0x89); u8(0xc7); // mov edi,eax
+  u8(0xb8); u8(60); u8(0); u8(0); u8(0); // mov eax,60
+  u8(0x0f); u8(0x05); // syscall
+  return b;
+}
+await measure("cvtss2si-rdn", cvtRdnCode(), 0xfd, null, { printStats: true });
+
 // Real SSE2 workload (test/x86-64-ssebench.c), compiled here so the e2e
 // exercises the full JIT path with exact retired counts and status.
 async function measureElf(name, elfPath, opts = {}) {
