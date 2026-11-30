@@ -1456,3 +1456,99 @@ test "x86_64: cpuid advertises only complete user-mode features" {
     try t.expect(edx & (1 << 11) == 0); // SEP: no SYSENTER/SYSEXIT
     try t.expect(edx & (1 << 5) == 0); // MSR: no RDMSR/WRMSR
 }
+
+test "x86_64: every x87 encoding decodes and executes (no #UD)" {
+    // One representative encoding per x87 family, including the environment,
+    // BCD, remainder, transcendental and stack/control instructions. A valid
+    // x87 encoding must never be reported as illegal.
+    const x87 = [_][]const u8{
+        &.{ 0xd8, 0xc1 }, // fadd st0,st1
+        &.{ 0xd9, 0xc1 }, // fld st1
+        &.{ 0xd9, 0xc9 }, // fxch st1
+        &.{ 0xd9, 0xd0 }, // fnop
+        &.{ 0xd9, 0xe0 }, // fchs
+        &.{ 0xd9, 0xe1 }, // fabs
+        &.{ 0xd9, 0xe4 }, // ftst
+        &.{ 0xd9, 0xe5 }, // fxam
+        &.{ 0xd9, 0xe8 }, // fld1
+        &.{ 0xd9, 0xee }, // fldz
+        &.{ 0xd9, 0xf0 }, // f2xm1
+        &.{ 0xd9, 0xf1 }, // fyl2x
+        &.{ 0xd9, 0xf2 }, // fptan
+        &.{ 0xd9, 0xf3 }, // fpatan
+        &.{ 0xd9, 0xf4 }, // fxtract
+        &.{ 0xd9, 0xf5 }, // fprem1
+        &.{ 0xd9, 0xf6 }, // fdecstp
+        &.{ 0xd9, 0xf7 }, // fincstp
+        &.{ 0xd9, 0xf8 }, // fprem
+        &.{ 0xd9, 0xf9 }, // fyl2xp1
+        &.{ 0xd9, 0xfa }, // fsqrt
+        &.{ 0xd9, 0xfb }, // fsincos
+        &.{ 0xd9, 0xfc }, // frndint
+        &.{ 0xd9, 0xfd }, // fscale
+        &.{ 0xd9, 0xfe }, // fsin
+        &.{ 0xd9, 0xff }, // fcos
+        &.{ 0xda, 0xc0 }, // fcmovb
+        &.{ 0xda, 0xe9 }, // fucompp
+        &.{ 0xdb, 0xe2 }, // fnclex
+        &.{ 0xdb, 0xe3 }, // fninit
+        &.{ 0xdb, 0xe8 }, // fucomi
+        &.{ 0xdb, 0xf0 }, // fcomi
+        &.{ 0xdc, 0xc1 }, // fadd st1,st0
+        &.{ 0xdc, 0xe9 }, // fsubr st1,st0
+        &.{ 0xdd, 0xc0 }, // ffree st0
+        &.{ 0xdd, 0xc9 }, // fxch st1
+        &.{ 0xdd, 0xd1 }, // fst st1
+        &.{ 0xdd, 0xd9 }, // fstp st1
+        &.{ 0xdd, 0xe1 }, // fucom st1
+        &.{ 0xdd, 0xe9 }, // fucomp st1
+        &.{ 0xde, 0xc1 }, // faddp
+        &.{ 0xde, 0xd9 }, // fcompp
+        &.{ 0xdf, 0xe0 }, // fnstsw ax
+        &.{ 0xdf, 0xe8 }, // fucomip
+        &.{ 0xdf, 0xf0 }, // fcomip
+        // memory forms (base rcx = 0x20000, mapped below)
+        &.{ 0xd8, 0x01 }, // fadd m32
+        &.{ 0xd9, 0x01 }, // fld m32
+        &.{ 0xd9, 0x11 }, // fst m32
+        &.{ 0xd9, 0x19 }, // fstp m32
+        &.{ 0xd9, 0x21 }, // fldenv
+        &.{ 0xd9, 0x29 }, // fldcw
+        &.{ 0xd9, 0x31 }, // fnstenv
+        &.{ 0xd9, 0x39 }, // fnstcw
+        &.{ 0xda, 0x01 }, // fiadd m32
+        &.{ 0xdb, 0x01 }, // fild m32
+        &.{ 0xdb, 0x09 }, // fisttp m32
+        &.{ 0xdb, 0x11 }, // fist m32
+        &.{ 0xdb, 0x19 }, // fistp m32
+        &.{ 0xdb, 0x29 }, // fld m80
+        &.{ 0xdb, 0x39 }, // fstp m80
+        &.{ 0xdc, 0x01 }, // fadd m64
+        &.{ 0xdd, 0x01 }, // fld m64
+        &.{ 0xdd, 0x09 }, // fisttp m64
+        &.{ 0xdd, 0x11 }, // fst m64
+        &.{ 0xdd, 0x19 }, // fstp m64
+        &.{ 0xdd, 0x21 }, // frstor
+        &.{ 0xdd, 0x31 }, // fnsave
+        &.{ 0xdd, 0x39 }, // fnstsw m16
+        &.{ 0xde, 0x01 }, // fiadd m16
+        &.{ 0xdf, 0x01 }, // fild m16
+        &.{ 0xdf, 0x09 }, // fisttp m16
+        &.{ 0xdf, 0x19 }, // fistp m16
+        &.{ 0xdf, 0x21 }, // fbld
+        &.{ 0xdf, 0x29 }, // fild m64
+        &.{ 0xdf, 0x31 }, // fbstp
+        &.{ 0xdf, 0x39 }, // fistp m64
+    };
+    for (x87, 0..) |bytes, i| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rcx = 0x20000;
+        m.code(0x1000, bytes);
+        if (m.run(1) == EV_ILLEGAL) {
+            std.debug.print("x87 encoding {d} reported illegal\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+}

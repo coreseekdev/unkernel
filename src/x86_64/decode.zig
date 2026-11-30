@@ -411,6 +411,29 @@ pub const Fpu = enum(u8) {
     fscale,
     fprem,
     fucompp,
+    // remainder / environment / BCD / transcendental completeness
+    ffree,
+    fnop,
+    fnclex,
+    fldenv,
+    fnstenv,
+    fsave,
+    frstor,
+    fbld,
+    fbstp,
+    fisttp,
+    fxtract,
+    fprem1,
+    fdecstp,
+    fincstp,
+    f2xm1,
+    fyl2x,
+    fyl2xp1,
+    fsin,
+    fcos,
+    fsincos,
+    fptan,
+    fpatan,
 };
 
 /// Prefixes that change how the rest of the instruction decodes.
@@ -1562,57 +1585,92 @@ fn fpuOp(d: *Dec, op: u8) common.DecodeError!void {
     ins.op = .fpu;
     try d.modrm();
     const m = ins.md != 3;
-    // Memory operand classes and register-form direction live in ins.aux:
-    // 0 = st(0) = st(0) op st(i), 1 = st(i) = st(i) op st(0),
-    // 2 = the pop forms (DE C0..), 3.. = memory operand classes.
+    // Operand classes and register-form direction live in ins.aux:
+    //   0  ST(0) = ST(0) op ST(i)      (D8/DC register, comparisons)
+    //   1  ST(i) = ST(i) op ST(0)      (DC register)
+    //   2  the pop forms               (DE C0..)
+    //   3  real memory, opsz 4/8/10    (m32fp/m64fp/m80fp ALU)
+    //   4  integer memory, opsz 2/4    (FI*)
+    //   5  integer memory, opsz 2/4/8  (FILD/FIST/FISTP/FISTTP)
+    //   6  2-byte control/status word
+    //   7  m80fp (FLD/FSTP)
+    //   8  m80 BCD (FBLD/FBSTP)
+    //   9  environment/state, opsz 28 or 14
+    //  10  FNSTSW AX
+    //  11  no operands (FNOP/FNCLEX/FNINIT/FDECSTP/FINCSTP)
+    //  12  FXCH ST(i)   13 FFREE ST(i)   14 FLD ST(i)
+    //  15  FST ST(i)    16 FSTP ST(i)    17 FUCOM ST(i) 18 FUCOMP ST(i)
+    const alu: [8]Fpu = .{ .fadd, .fmul, .fcom, .fcomp, .fsub, .fsubr, .fdiv, .fdivr };
+    const ialu: [8]Fpu = .{ .fiadd, .fimul, .fcom, .fcomp, .fisub, .fisubr, .fidiv, .fidivr };
     switch (op) {
         0xd8 => {
-            const float: Fpu = switch (ins.opx) {
-                0 => .fadd,
-                1 => .fmul,
-                2 => .fcom,
-                3 => .fcomp,
-                4 => .fsub,
-                5 => .fsubr,
-                6 => .fdiv,
-                7 => .fdivr,
-            };
-            ins.fpu = float;
+            ins.fpu = alu[ins.opx];
             if (m) {
                 ins.opsz = 4;
                 ins.aux = 3; // m32fp
-            } else {
-                ins.aux = 0;
-            }
+            } else ins.aux = 0;
         },
         0xd9 => {
             if (m) {
-                ins.fpu = switch (ins.opx) {
-                    0 => .fld,
-                    2 => .fst,
-                    3 => .fstp,
-                    5 => .fldcw,
-                    7 => .fnstcw,
+                switch (ins.opx) {
+                    0 => {
+                        ins.fpu = .fld;
+                        ins.opsz = 4;
+                        ins.aux = 3;
+                    },
+                    2 => {
+                        ins.fpu = .fst;
+                        ins.opsz = 4;
+                        ins.aux = 3;
+                    },
+                    3 => {
+                        ins.fpu = .fstp;
+                        ins.opsz = 4;
+                        ins.aux = 3;
+                    },
+                    4 => {
+                        ins.fpu = .fldenv;
+                        ins.opsz = if (ins.pfx.opsz16) 14 else 28;
+                        ins.aux = 9;
+                    },
+                    5 => {
+                        ins.fpu = .fldcw;
+                        ins.opsz = 2;
+                        ins.aux = 6;
+                    },
+                    6 => {
+                        ins.fpu = .fnstenv;
+                        ins.opsz = if (ins.pfx.opsz16) 14 else 28;
+                        ins.aux = 9;
+                    },
+                    7 => {
+                        ins.fpu = .fnstcw;
+                        ins.opsz = 2;
+                        ins.aux = 6;
+                    },
                     else => return common.invalid(d.s, d.raw),
-                };
-                ins.opsz = if (ins.opx == 0 or ins.opx == 2 or ins.opx == 3) 4 else 2;
-                ins.aux = if (ins.opx == 0 or ins.opx == 2 or ins.opx == 3) 3 else 6;
+                }
             } else {
                 ins.aux = 0;
-                if (ins.opx == 0) {
-                    ins.fpu = .fld;
-                } else if (ins.opx == 1) {
-                    ins.fpu = .fxch;
-                } else if (ins.opx == 4) {
-                    ins.fpu = switch (ins.rm) {
+                switch (ins.opx) {
+                    0 => ins.fpu = .fld, // FLD ST(i)
+                    1 => {
+                        ins.fpu = .fxch;
+                        ins.aux = 12;
+                    },
+                    2 => if (ins.rm & 7 == 0) {
+                        ins.fpu = .fnop;
+                        ins.aux = 11;
+                    } else return common.invalid(d.s, d.raw),
+                    3 => return common.invalid(d.s, d.raw),
+                    4 => ins.fpu = switch (ins.rm & 7) {
                         0 => .fchs,
                         1 => .fabs,
                         4 => .ftst,
                         5 => .fxam,
                         else => return common.invalid(d.s, d.raw),
-                    };
-                } else if (ins.opx == 5) {
-                    ins.fpu = switch (ins.rm) {
+                    },
+                    5 => ins.fpu = switch (ins.rm & 7) {
                         0 => .fld1,
                         1 => .fldl2t,
                         2 => .fldl2e,
@@ -1621,56 +1679,86 @@ fn fpuOp(d: *Dec, op: u8) common.DecodeError!void {
                         5 => .fldln2,
                         6 => .fldz,
                         else => return common.invalid(d.s, d.raw),
-                    };
-                } else if (ins.opx == 7) {
-                    ins.fpu = switch (ins.rm) {
+                    },
+                    6 => ins.fpu = switch (ins.rm & 7) {
+                        0 => .f2xm1,
+                        1 => .fyl2x,
+                        2 => .fptan,
+                        3 => .fpatan,
+                        4 => .fxtract,
+                        5 => .fprem1,
+                        6 => .fdecstp,
+                        7 => .fincstp,
+                        else => unreachable,
+                    },
+                    else => ins.fpu = switch (ins.rm & 7) {
+                        0 => .fprem,
+                        1 => .fyl2xp1,
                         2 => .fsqrt,
+                        3 => .fsincos,
                         4 => .frndint,
                         5 => .fscale,
-                        0 => .fprem,
-                        else => return common.invalid(d.s, d.raw),
-                    };
-                } else return common.invalid(d.s, d.raw);
+                        6 => .fsin,
+                        7 => .fcos,
+                        else => unreachable,
+                    },
+                }
             }
         },
         0xda => {
             if (m) {
-                ins.fpu = switch (ins.opx) {
-                    0 => .fiadd,
-                    1 => .fimul,
-                    2 => .fcom,
-                    3 => .fcomp,
-                    4 => .fisub,
-                    5 => .fisubr,
-                    6 => .fidiv,
-                    7 => .fidivr,
-                };
+                ins.fpu = ialu[ins.opx];
                 ins.opsz = 4;
                 ins.aux = 4; // m32int
-            } else {
+            } else if (ins.opx < 4) {
                 ins.aux = 0;
                 ins.fpu = .fcmov;
                 ins.cc = switch (ins.opx) {
                     0 => 2, // fcmovb, CF
                     1 => 4, // fcmove, ZF
                     2 => 6, // fcmovbe, CF|ZF
-                    3 => 8, // fcmovu, PF
-                    else => return common.invalid(d.s, d.raw),
+                    else => 8, // fcmovu, PF
                 };
-            }
+            } else if (ins.opx == 5 and ins.rm & 7 == 1) {
+                ins.aux = 0;
+                ins.fpu = .fucompp;
+            } else return common.invalid(d.s, d.raw);
         },
         0xdb => {
             if (m) {
-                ins.fpu = switch (ins.opx) {
-                    0 => .fild,
-                    2 => .fist,
-                    3 => .fistp,
-                    5 => .fld,
-                    7 => .fstp,
+                switch (ins.opx) {
+                    0 => {
+                        ins.fpu = .fild;
+                        ins.opsz = 4;
+                        ins.aux = 5;
+                    },
+                    1 => {
+                        ins.fpu = .fisttp;
+                        ins.opsz = 4;
+                        ins.aux = 5;
+                    },
+                    2 => {
+                        ins.fpu = .fist;
+                        ins.opsz = 4;
+                        ins.aux = 5;
+                    },
+                    3 => {
+                        ins.fpu = .fistp;
+                        ins.opsz = 4;
+                        ins.aux = 5;
+                    },
+                    5 => {
+                        ins.fpu = .fld;
+                        ins.opsz = 10;
+                        ins.aux = 7;
+                    },
+                    7 => {
+                        ins.fpu = .fstp;
+                        ins.opsz = 10;
+                        ins.aux = 7;
+                    },
                     else => return common.invalid(d.s, d.raw),
-                };
-                ins.opsz = if (ins.opx == 5 or ins.opx == 7) 10 else 4;
-                ins.aux = if (ins.opx == 5 or ins.opx == 7) 7 else 5; // m80fp / m32int
+                }
             } else {
                 ins.aux = 0;
                 if (ins.opx < 4) {
@@ -1679,86 +1767,108 @@ fn fpuOp(d: *Dec, op: u8) common.DecodeError!void {
                         0 => 3, // fcmovnb, !CF
                         1 => 5, // fcmovne, !ZF
                         2 => 7, // fcmovnbe, !CF && !ZF
-                        3 => 9, // fcmovnu, !PF
-                        else => unreachable,
+                        else => 9, // fcmovnu, !PF
                     };
-                } else {
-                    ins.fpu = switch (ins.opx) {
-                        5 => .fucomi,
-                        6 => .fcomi,
+                } else if (ins.opx == 4) {
+                    ins.aux = 11;
+                    ins.fpu = switch (ins.rm & 7) {
+                        2 => .fnclex,
+                        3 => .fninit,
                         else => return common.invalid(d.s, d.raw),
                     };
-                }
+                } else if (ins.opx == 5) {
+                    ins.fpu = .fucomi;
+                } else if (ins.opx == 6) {
+                    ins.fpu = .fcomi;
+                } else return common.invalid(d.s, d.raw);
             }
         },
         0xdc => {
+            ins.fpu = alu[ins.opx];
             if (m) {
-                ins.fpu = switch (ins.opx) {
-                    0 => .fadd,
-                    1 => .fmul,
-                    2 => .fcom,
-                    3 => .fcomp,
-                    4 => .fsub,
-                    5 => .fsubr,
-                    6 => .fdiv,
-                    7 => .fdivr,
-                };
                 ins.opsz = 8;
                 ins.aux = 3; // m64fp
-            } else {
-                ins.aux = 1;
-                ins.fpu = switch (ins.opx) {
-                    0 => .fadd,
-                    1 => .fmul,
-                    2 => .fcom,
-                    3 => .fcomp,
-                    4 => .fsub,
-                    5 => .fsubr,
-                    6 => .fdiv,
-                    7 => .fdivr,
-                };
-            }
+            } else ins.aux = 1;
         },
         0xdd => {
             if (m) {
-                ins.fpu = switch (ins.opx) {
-                    0 => .fld,
-                    2 => .fst,
-                    3 => .fstp,
-                    7 => .fnstsw,
+                switch (ins.opx) {
+                    0 => {
+                        ins.fpu = .fld;
+                        ins.opsz = 8;
+                        ins.aux = 3;
+                    },
+                    1 => {
+                        ins.fpu = .fisttp;
+                        ins.opsz = 8;
+                        ins.aux = 5;
+                    },
+                    2 => {
+                        ins.fpu = .fst;
+                        ins.opsz = 8;
+                        ins.aux = 3;
+                    },
+                    3 => {
+                        ins.fpu = .fstp;
+                        ins.opsz = 8;
+                        ins.aux = 3;
+                    },
+                    4 => {
+                        ins.fpu = .frstor;
+                        ins.opsz = if (ins.pfx.opsz16) 14 else 28;
+                        ins.aux = 9;
+                    },
+                    6 => {
+                        ins.fpu = .fsave;
+                        ins.opsz = if (ins.pfx.opsz16) 14 else 28;
+                        ins.aux = 9;
+                    },
+                    7 => {
+                        ins.fpu = .fnstsw;
+                        ins.opsz = 2;
+                        ins.aux = 6;
+                    },
                     else => return common.invalid(d.s, d.raw),
-                };
-                ins.opsz = if (ins.opx == 7) 2 else 8;
-                ins.aux = if (ins.opx == 7) 6 else 3;
+                }
             } else {
                 ins.aux = 0;
-                ins.fpu = switch (ins.opx) {
-                    0 => .fld,
-                    2 => .fst,
-                    3 => .fstp,
-                    4 => .fucom,
-                    5 => .fucomp,
+                switch (ins.opx) {
+                    0 => {
+                        ins.fpu = .ffree;
+                        ins.aux = 13;
+                    },
+                    1 => {
+                        ins.fpu = .fxch;
+                        ins.aux = 12;
+                    },
+                    2 => {
+                        ins.fpu = .fst;
+                        ins.aux = 15;
+                    },
+                    3 => {
+                        ins.fpu = .fstp;
+                        ins.aux = 16;
+                    },
+                    4 => {
+                        ins.fpu = .fucom;
+                        ins.aux = 17;
+                    },
+                    5 => {
+                        ins.fpu = .fucomp;
+                        ins.aux = 18;
+                    },
                     else => return common.invalid(d.s, d.raw),
-                };
+                }
             }
         },
         0xde => {
             if (m) {
-                ins.fpu = switch (ins.opx) {
-                    0 => .fiadd,
-                    1 => .fimul,
-                    2 => .fcom,
-                    3 => .fcomp,
-                    4 => .fisub,
-                    5 => .fisubr,
-                    6 => .fidiv,
-                    7 => .fidivr,
-                };
+                ins.fpu = ialu[ins.opx];
                 ins.opsz = 2;
                 ins.aux = 4; // m16int
             } else {
                 ins.aux = 2;
-                if (ins.opx == 3 and ins.rm == 1) {
+                if (ins.opx == 3 and ins.rm & 7 == 1) {
                     ins.fpu = .fcompp;
                 } else {
                     ins.fpu = switch (ins.opx) {
@@ -1775,24 +1885,58 @@ fn fpuOp(d: *Dec, op: u8) common.DecodeError!void {
         },
         0xdf => {
             if (m) {
-                ins.fpu = switch (ins.opx) {
-                    0 => .fild,
-                    2 => .fist,
-                    3 => .fistp,
-                    5 => .fild,
-                    7 => .fistp,
-                    else => return common.invalid(d.s, d.raw),
-                };
-                ins.opsz = if (ins.opx == 5 or ins.opx == 7) 8 else 2;
-                ins.aux = 5; // integer
+                switch (ins.opx) {
+                    0 => {
+                        ins.fpu = .fild;
+                        ins.opsz = 2;
+                        ins.aux = 5;
+                    },
+                    1 => {
+                        ins.fpu = .fisttp;
+                        ins.opsz = 2;
+                        ins.aux = 5;
+                    },
+                    2 => {
+                        ins.fpu = .fist;
+                        ins.opsz = 2;
+                        ins.aux = 5;
+                    },
+                    3 => {
+                        ins.fpu = .fistp;
+                        ins.opsz = 2;
+                        ins.aux = 5;
+                    },
+                    4 => {
+                        ins.fpu = .fbld;
+                        ins.opsz = 10;
+                        ins.aux = 8;
+                    },
+                    5 => {
+                        ins.fpu = .fild;
+                        ins.opsz = 8;
+                        ins.aux = 5;
+                    },
+                    6 => {
+                        ins.fpu = .fbstp;
+                        ins.opsz = 10;
+                        ins.aux = 8;
+                    },
+                    7 => {
+                        ins.fpu = .fistp;
+                        ins.opsz = 8;
+                        ins.aux = 5;
+                    },
+                }
             } else {
                 ins.aux = 0;
-                ins.fpu = switch (ins.opx) {
-                    4 => .fnstsw,
-                    5 => .fucomip,
-                    6 => .fcomip,
-                    else => return common.invalid(d.s, d.raw),
-                };
+                if (ins.opx == 4 and ins.rm & 7 == 0) {
+                    ins.fpu = .fnstsw;
+                    ins.aux = 10;
+                } else if (ins.opx == 5) {
+                    ins.fpu = .fucomip;
+                } else if (ins.opx == 6) {
+                    ins.fpu = .fcomip;
+                } else return common.invalid(d.s, d.raw);
             }
         },
         else => return common.invalid(d.s, d.raw),
