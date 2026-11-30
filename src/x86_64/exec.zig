@@ -1310,7 +1310,10 @@ fn cpuid(s: St) Error!Exit {
         1 => {
             a = 0x0006_06a3; // family 6, model 6, stepping 3
             b = 0;
-            c = 0; // baseline only: no SSE3+/SSSE3/SSE4/POPCNT/CX16
+            // SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2 and POPCNT are
+            // implemented for the XMM/GPR forms. (The MMX-register encodings
+            // of SSSE3 are not: MMX itself is not advertised.)
+            c = (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 23);
             // Advertise only what is implemented completely for user mode:
             // TSC, PAE, CX8, PGE, CMOV, CLFSH, FXSR, SSE and SSE2.
             // FPU (x87) now decodes every encoding and is native-exact for
@@ -1902,6 +1905,7 @@ fn packMulhrs(a: Vec, b: Vec) Vec {
 }
 
 fn sseOp(s: St, ins: *const Insn) Error!Exit {
+    @setEvalBranchQuota(100000);
     const dst = &s.r.xmm[ins.reg];
     const imm = @as(u8, @truncate(ins.imm));
     switch (ins.sse) {
@@ -1999,6 +2003,31 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
             } else {
                 dst[1] = try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg);
             }
+        },
+        .addsubps => {
+            const b = f32s(try sseSrc(s, ins));
+            const a = f32s(dst.*);
+            dst.* = fromF32s(.{ a[0] - b[0], a[1] + b[1], a[2] - b[2], a[3] + b[3] });
+        },
+        .addsubpd => {
+            const b = f64s(try sseSrc(s, ins));
+            const a = f64s(dst.*);
+            dst.* = fromF64s(.{ a[0] - b[0], a[1] + b[1] });
+        },
+        .rcpps, .rsqrtps => {
+            const b = f32s(try sseSrc(s, ins));
+            var r: [4]f32 = undefined;
+            inline for (0..4) |i| {
+                r[i] = if (ins.sse == .rcpps) 1.0 / b[i] else 1.0 / @sqrt(b[i]);
+            }
+            dst.* = fromF32s(r);
+        },
+        .rcpss, .rsqrtss => {
+            const b = try sseSrcSized(s, ins, 4);
+            const x: f32 = @bitCast(@as(u32, @truncate(b[0])));
+            var r = f32s(dst.*);
+            r[0] = if (ins.sse == .rcpss) 1.0 / x else 1.0 / @sqrt(x);
+            dst.* = fromF32s(r);
         },
         .movsldup => {
             const a = u32s(s.r.xmm[ins.rm]);
@@ -2453,6 +2482,144 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
                 if (imm & 1 != 0) b[0] else x[0],
                 if (imm & 2 != 0) b[1] else x[1],
             };
+        },
+        .haddps, .hsubps => {
+            const b = try sseSrc(s, ins);
+            const x = f32s(dst.*);
+            const y = f32s(b);
+            const sub = ins.sse == .hsubps;
+            var r: [4]f32 = undefined;
+            r[0] = if (sub) x[0] - x[1] else x[0] + x[1];
+            r[1] = if (sub) x[2] - x[3] else x[2] + x[3];
+            r[2] = if (sub) y[0] - y[1] else y[0] + y[1];
+            r[3] = if (sub) y[2] - y[3] else y[2] + y[3];
+            dst.* = fromF32s(r);
+        },
+        .haddpd, .hsubpd => {
+            const b = try sseSrc(s, ins);
+            const x = f64s(dst.*);
+            const y = f64s(b);
+            const sub = ins.sse == .hsubpd;
+            dst.* = fromF64s(.{
+                if (sub) x[0] - x[1] else x[0] + x[1],
+                if (sub) y[0] - y[1] else y[0] + y[1],
+            });
+        },
+        .roundps => {
+            const b = u32s(try sseSrc(s, ins));
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = roundssOp(s.r, b[i], imm);
+            dst.* = fromU32s(r);
+        },
+        .roundpd => {
+            const b = try sseSrc(s, ins);
+            dst.* = .{ roundsdOp(s.r, b[0], imm), roundsdOp(s.r, b[1], imm) };
+        },
+        .pextrb => {
+            const v = u8s(s.r.xmm[ins.reg])[imm & 0x0f];
+            if (ins.mem) {
+                try common.writeMem(s, eaOf(s, ins), 1, ins.pfx.seg, v);
+            } else common.regWrite(s.r, ins.rm, 4, ins.pfx.rex != 0, v);
+        },
+        .pextrw4 => {
+            const v = u16s(s.r.xmm[ins.reg])[imm & 7];
+            if (ins.mem) {
+                try common.writeMem(s, eaOf(s, ins), 2, ins.pfx.seg, v);
+            } else common.regWrite(s.r, ins.rm, 4, ins.pfx.rex != 0, v);
+        },
+        .pextrd => {
+            const src = s.r.xmm[ins.reg];
+            if (ins.opsz == 8) {
+                const v = if (imm & 1 != 0) src[1] else src[0];
+                if (ins.mem) {
+                    try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, v);
+                } else common.regWrite(s.r, ins.rm, 8, ins.pfx.rex != 0, v);
+            } else {
+                const v = u32s(src)[imm & 3];
+                if (ins.mem) {
+                    try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, v);
+                } else common.regWrite(s.r, ins.rm, 4, ins.pfx.rex != 0, v);
+            }
+        },
+        .extractps => {
+            const v = u32s(s.r.xmm[ins.reg])[imm & 3];
+            if (ins.mem) {
+                try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, v);
+            } else common.regWrite(s.r, ins.rm, 4, ins.pfx.rex != 0, v);
+        },
+        .pinsrb => {
+            const v = try rmRead(s, ins, 1);
+            const idx: u4 = @intCast(imm & 0x0f);
+            var a = u8s(dst.*);
+            a[idx] = @truncate(v);
+            dst.* = fromU8s(a);
+        },
+        .insertps => {
+            var r = u32s(dst.*);
+            const dl: u2 = @intCast((imm >> 4) & 3);
+            if (ins.mem) {
+                r[dl] = @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg));
+            } else {
+                const src = u32s(s.r.xmm[ins.rm]);
+                const sl: u2 = @intCast((imm >> 6) & 3);
+                r[dl] = src[sl];
+            }
+            const z: u8 = imm & 0x0f;
+            inline for (0..4) |i| {
+                if (z & (@as(u8, 1) << @intCast(i)) != 0) r[i] = 0;
+            }
+            dst.* = fromU32s(r);
+        },
+        .pinsrd => {
+            if (ins.opsz == 8) {
+                const v = try rmRead(s, ins, 8);
+                if (imm & 1 != 0) dst[1] = v else dst[0] = v;
+            } else {
+                const v = try rmRead(s, ins, 4);
+                var a = u32s(dst.*);
+                a[imm & 3] = @truncate(v);
+                dst.* = fromU32s(a);
+            }
+        },
+        .mpsadbw => {
+            const b = u8s(try sseSrc(s, ins));
+            const a = u8s(dst.*);
+            const src_off: u32 = @as(u32, imm & 3) * 4;
+            const dst_off: u32 = @as(u32, (imm >> 2) & 1) * 4;
+            var r: [8]u16 = undefined;
+            inline for (0..8) |i| {
+                var sum: u16 = 0;
+                inline for (0..4) |j| {
+                    const av: i16 = a[dst_off + i + j];
+                    const bv: i16 = b[src_off + j];
+                    sum += @intCast(@abs(av - bv));
+                }
+                r[i] = sum;
+            }
+            dst.* = fromU16s(r);
+        },
+        .dpps => {
+            const b = f32s(try sseSrc(s, ins));
+            const a = f32s(dst.*);
+            var t: [4]f32 = undefined;
+            inline for (0..4) |i| {
+                t[i] = if (imm & (@as(u8, 0x10) << @intCast(i)) != 0) a[i] * b[i] else 0;
+            }
+            const sum: f32 = (t[0] + t[1]) + (t[2] + t[3]);
+            var r: [4]f32 = undefined;
+            inline for (0..4) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) sum else 0;
+            dst.* = fromF32s(r);
+        },
+        .dppd => {
+            const b = f64s(try sseSrc(s, ins));
+            const a = f64s(dst.*);
+            const t0: f64 = if (imm & 0x10 != 0) a[0] * b[0] else 0;
+            const t1: f64 = if (imm & 0x20 != 0) a[1] * b[1] else 0;
+            const sum = t0 + t1;
+            dst.* = fromF64s(.{
+                if (imm & 1 != 0) sum else 0,
+                if (imm & 2 != 0) sum else 0,
+            });
         },
         .pminsb, .pminsd, .pminuw, .pminud, .pmaxsb, .pmaxsd, .pmaxuw, .pmaxud => {
             dst.* = packMinMax(ins.sse, dst.*, try sseSrc(s, ins));
