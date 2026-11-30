@@ -121,6 +121,7 @@ pub const Op = enum(u8) {
     rdssp,
     sse,
     fpu,
+    crc32,
 };
 
 /// SSE/SSE2 sub-ops. `sse` instructions use the ModRM fields of `Insn` too.
@@ -328,6 +329,7 @@ pub const Sse = enum(u8) {
     pmuldq,
     pcmpeqq,
     pcmpgtq,
+    roundss,
 };
 
 /// x87 sub-ops (the small set long double needs; the rest is #UD).
@@ -1131,6 +1133,14 @@ fn twoByte(d: *Dec) common.DecodeError!void {
 fn sseOp38(d: *Dec) common.DecodeError!void {
     const ins = d.ins;
     const op = try d.byte();
+    // CRC32 is F2 0F 38 F0/F1 (r/m8 or r/m16/32/64), not the 66 map.
+    if (ins.pfx.rep == 0xf2 and (op == 0xf0 or op == 0xf1)) {
+        ins.op = .crc32;
+        ins.opsz = if (ins.pfx.w()) 8 else 4;
+        ins.src_sz = if (op == 0xf0) 1 else if (ins.pfx.w()) 8 else if (ins.pfx.opsz16) 2 else 4;
+        try d.modrm();
+        return;
+    }
     if (!ins.pfx.opsz16) return common.invalid(d.s, d.raw);
     ins.op = .sse;
     ins.opsz = 0;
@@ -1218,6 +1228,10 @@ fn sseOp3a(d: *Dec) common.DecodeError!void {
     ins.opsz = 0;
     try d.modrm();
     switch (op) {
+        0x0a => {
+            ins.sse = .roundss;
+            ins.imm = try d.immN(1);
+        },
         0x0e => {
             ins.sse = .pblendw;
             ins.imm = try d.immN(1);

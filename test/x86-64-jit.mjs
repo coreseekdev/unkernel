@@ -1473,5 +1473,7 @@ await buildAndMeasure("ssebench-f32", "x86-64-ssebench-f32.c", ["-msse2"]);
 await buildAndMeasure("ssebench-scalar", "x86-64-ssebench-scalar.c", ["-msse2", "-fno-math-errno"], { scalar: true, compareOut: true });
 await buildAndMeasure("ssebench-denorm", "x86-64-ssebench-denorm.c", ["-msse2", "-fno-math-errno"], { scalar: true, compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-sse4", "x86-64-ssebench-sse4.c", ["-mssse3", "-msse4.2"], { compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-crc32", "x86-64-ssebench-crc32.c", ["-msse4.2"], { compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-round", "x86-64-ssebench-round.c", ["-msse4.1"], { compareOut: true, nativeOracle: true });
 
 process.exit(failed === 0 ? 0 : 1);

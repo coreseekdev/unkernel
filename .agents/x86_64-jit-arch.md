@@ -609,6 +609,44 @@ the deferred packed-flags project; no workload demand), CRC32/PCMPxSTRx
 (SSE4.2 scalar/string ops; integer per-op is frozen), and the existing
 NaN-payload/packed-exactness projects. Packed float was not changed.
 
+### Stage 4l: CRC32 and scalar ROUNDSS (2026-11-30)
+
+**CRC32 (SSE4.2).** Decode `F2 0F 38 F0/F1` (r/m8 and r/m16/32/64,
+destination r32 or r64); the interpreter implements CRC-32C with the
+reflected polynomial `0x82f63b78`, little-endian source bytes and the
+incoming CRC in the low 32 bits of the destination (upper bits zeroed).
+The JIT translates it inline with an unrolled 8-round shift/xor per
+byte (no helper call), exact-size memory reads and the normal GPR
+destination path; the guest ABI/state is unchanged. The workload
+`test/x86-64-ssebench-crc32.c` covers u8/u16/u32/u64 sources, the
+`r64, r/m8` form, the standard CRC-32C check value and a software
+cross-check; native == interpreter == JIT.
+
+Measurements on 225,602,816 instructions: interpreter 6.83 s (33.0
+MIPS), JIT 2.92 s (77.3 MIPS), 100% compiled; Callgrind marginal Ir
+(5M/10M) **344.82 -> 71.47** Ir/guest (0.207, **4.82x**); paired CPU
+time median **B/A 0.420** (0.395-0.427, **2.38x**).
+
+**7-Zip md18.** The workload does not use CRC32/ROUNDSS: old and new
+retire identical 34,629,341,139 guest instructions (99.87% compiled).
+Tot was 180/180 (old) vs 179/179 (new), a timing-score difference; the
+pinned 4G md18 paired run is median **0.975** (0.935-1.024), within
+noise. Labeled host-dependent.
+
+**ROUNDSS (scalar).** Decode `66 0F 3A 0A ib`; imm bits 1:0 select
+RNE/RDN/RUP/RTZ, bit 2 uses MXCSR.RC, bit 3 suppresses PE; qNaN payload
+is preserved, sNaN is quieted with IE, upper lanes are preserved, and
+ROUNDSS does not set DE (native behavior). DAZ substitutes a signed
+zero source. The interpreter and narrow helper implement it; the JIT
+uses the scalar helper emitter. The native-oracle fixture covers all
+imm modes/RC/DAZ, inf/zero/denormal, q/sNaN, high immediate bits and
+upper lanes. ROUNDPS/packed remains deferred.
+
+**PCMPESTRI/PCMPISTRI/PCMPESTRM/PCMPISTRM** are scoped and skipped: no
+real workload demand and complex implicit-length/flag/index semantics;
+the decoder still rejects 0F 3A 60-63. NaN payloads, packed-float
+exactness and integer per-op remain untouched.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -812,10 +850,13 @@ rather than deepen chaining or chase per-op bytes.
   and narrow helper, NaN-payload design/scope; native-oracle fixture.
 - **Stage 4k (done):** SSSE3/SSE4.1/SSE4.2 integer breadth, native-oracle
   workload, JIT translation; 4.29x Callgrind and 3.59x paired.
-- **Stage 4l:** CRC32/scalar ROUNDSS if a workload demands them; then
-  packed-float hardware exactness (flags/RC/DAZ/FTZ), NaN payloads and
-  x87 edge cases as decoded-tier projects. Integer per-op tuning stays
-  frozen.
+- **Stage 4l (done):** CRC32 (inline unrolled JIT) and scalar ROUNDSS,
+  with native-oracle tests; CRC 4.82x Ir / 2.38x paired; 7-Zip md18
+  within noise.
+- **Stage 4m:** PCMPESTRI/PCMPISTRI/PCMPESTRM/PCMPISTRM only if a real
+  workload demands them; then packed-float hardware exactness
+  (flags/RC/DAZ/FTZ), NaN payloads and x87 edge cases as decoded-tier
+  projects. Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 

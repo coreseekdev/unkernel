@@ -167,6 +167,7 @@ pub inline fn one(s: St, ins: *const Insn) Error!Exit {
         .fxrstor, .xrstor => try fxrstor(s, ins),
         .sse => try sseOp(s, ins),
         .fpu => try fpuOp(s, ins),
+        .crc32 => try crc32Op(s, ins),
     };
 }
 
@@ -1480,9 +1481,9 @@ fn roundRm(x: f64, rm: u32) f64 {
 fn roundEven(x: f64) f64 {
     const fl = @floor(x);
     const d = x - fl;
-    if (d < 0.5) return fl;
-    if (d > 0.5) return fl + 1;
-    return if (@mod(fl, 2) == 0) fl else fl + 1;
+    const r = if (d < 0.5) fl else if (d > 0.5) fl + 1 else if (@mod(fl, 2) == 0) fl else fl + 1;
+    if (r == 0 and std.math.signbit(x)) return -0.0;
+    return r;
 }
 
 /// The SSE rounding mode from MXCSR.RC (bits 13:14).
@@ -1568,6 +1569,55 @@ fn mxcsrFlags(r: *Regs, fl: u32) void {
     if (fl & fpu.OF != 0) r.mxcsr |= 0x08;
     if (fl & fpu.UF != 0) r.mxcsr |= 0x10;
     if (fl & fpu.NX != 0) r.mxcsr |= 0x20;
+}
+
+/// CRC32 (SSE4.2) uses the reflected CRC-32C polynomial 0x82f63b78.
+/// The destination register holds the incoming CRC (low 32 bits) and the
+/// source bytes are consumed little-endian.
+fn crc32Op(s: St, ins: *const Insn) Error!Exit {
+    const src_sz = ins.src_sz;
+    const src = try rmRead(s, ins, src_sz);
+    var crc: u32 = @truncate(common.regRead(s.r, ins.reg, 4, ins.pfx.rex != 0));
+    var i: u8 = 0;
+    while (i < src_sz) : (i += 1) {
+        crc ^= @as(u8, @truncate(src >> @intCast(8 * @as(u32, i))));
+        var b: u8 = 0;
+        while (b < 8) : (b += 1) {
+            const mask: u32 = 0 -% (crc & 1);
+            crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+        }
+    }
+    common.regWrite(s.r, ins.reg, ins.opsz, ins.pfx.rex != 0, crc);
+    return .next;
+}
+
+/// ROUNDSS: integral rounding of the source with imm8 bits 1:0
+/// (or MXCSR.RC when bit 2 is set); bit 3 suppresses PE. NaN quieting is
+/// hardware-exact for this new op; existing NaN-payload behavior is
+/// untouched.
+fn roundssOp(r: *Regs, bits: u32, imm8: u8) u32 {
+    const daz = r.mxcsr & 0x40 != 0;
+    const src = if (daz and denormF32(bits)) bits & 0x8000_0000 else bits;
+    const imm: u8 = imm8 & 0x0f;
+    const mode: u32 = if (imm & 4 != 0) mxcsrRm(r) else switch (imm & 3) {
+        0 => fpu.RNE,
+        1 => fpu.RDN,
+        2 => fpu.RUP,
+        else => fpu.RTZ,
+    };
+    const f: f32 = @bitCast(src);
+    var out: u32 = src;
+    if (std.math.isNan(f)) {
+        if (snanF32(src)) {
+            out = src | 0x0040_0000;
+            r.mxcsr |= 0x01;
+        }
+    } else if (!std.math.isInf(f) and f != 0) {
+        const rr = roundRm(@as(f64, f), mode);
+        out = @bitCast(@as(f32, @floatCast(rr)));
+        if (imm & 8 == 0 and rr != @as(f64, f)) r.mxcsr |= 0x20;
+    }
+    return out;
 }
 
 fn sseOp(s: St, ins: *const Insn) Error!Exit {
@@ -2081,6 +2131,12 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
         .pcmpgtq,
         => dst.* = packExtBin(ins.sse, dst.*, try sseSrc(s, ins)),
         .pabsb, .pabsw, .pabsd => dst.* = packExtUn(ins.sse, try sseSrc(s, ins)),
+        .roundss => {
+            const b = try sseSrc(s, ins);
+            var r = f32s(dst.*);
+            r[0] = @bitCast(roundssOp(s.r, @truncate(b[0]), @truncate(ins.imm)));
+            dst.* = fromF32s(r);
+        },
         .pmovsxbw,
         .pmovsxbd,
         .pmovsxbq,

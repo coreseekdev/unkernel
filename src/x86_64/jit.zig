@@ -85,6 +85,7 @@ const NF = struct {
     const ss2si_r64 = 11;
     const ss2sd = 12;
     const sd2ss = 13;
+    const roundss = 14;
 };
 
 fn f32Rm(r: *const Regs) u32 {
@@ -114,6 +115,11 @@ fn nanF64N(bits: u64) bool {
     return (bits & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000;
 }
 
+fn snanF32N(bits: u32) bool {
+    const b = bits & 0x7fff_ffff;
+    return b > 0x7f80_0000 and (b & 0x0040_0000) == 0;
+}
+
 fn f32MinNarrow(a: f32, b: f32) f32 {
     if (std.math.isNan(a) or std.math.isNan(b)) return b;
     if (a == 0 and b == 0) return b;
@@ -138,9 +144,9 @@ fn roundRmN(x: f64, rm: u32) f64 {
 fn roundEvenN(x: f64) f64 {
     const fl = @floor(x);
     const d = x - fl;
-    if (d < 0.5) return fl;
-    if (d > 0.5) return fl + 1;
-    return if (@mod(fl, 2) == 0) fl else fl + 1;
+    const r = if (d < 0.5) fl else if (d > 0.5) fl + 1 else if (@mod(fl, 2) == 0) fl else fl + 1;
+    if (r == 0 and std.math.signbit(x)) return -0.0;
+    return r;
 }
 
 /// Narrow exact scalar-float helper, called through env.table: one softfloat
@@ -217,6 +223,29 @@ inline fn f32opCore(r: *Regs, op: u64, a: u64, b: u64, mx: u32, comptime plain: 
         },
         NF.ss2sd => out = @bitCast(fpu.F64.fromOther(u32, av, rm, &fl)),
         NF.sd2ss => out = @as(u64, @as(u32, @bitCast(fpu.F32.fromOther(u64, a64, rm, &fl)))),
+        NF.roundss => {
+            const imm: u8 = @truncate(bv0);
+            const imm4: u8 = imm & 0x0f;
+            const mode: u32 = if (imm4 & 4 != 0) rm else switch (imm4 & 3) {
+                0 => fpu.RNE,
+                1 => fpu.RDN,
+                2 => fpu.RUP,
+                else => fpu.RTZ,
+            };
+            const x: f32 = @bitCast(av);
+            var rb: u32 = av;
+            if (nanF32N(av)) {
+                if (snanF32N(av)) {
+                    rb = av | 0x0040_0000;
+                    newmx |= 0x01;
+                }
+            } else if (!std.math.isInf(x) and x != 0) {
+                const rr = roundRmN(@as(f64, x), mode);
+                rb = @bitCast(@as(f32, @floatCast(rr)));
+                if (imm4 & 8 == 0 and rr != @as(f64, x)) newmx |= 0x20;
+            }
+            out = rb;
+        },
         else => return 0,
     }
     // FTZ: flush denormal arithmetic results to signed zero and report
@@ -1145,6 +1174,7 @@ pub fn supported(ins: *const Insn) bool {
             else => false,
         },
         .pop => ins.opsz == 8 and ins.form == 0x58 and !ins.mem,
+        .crc32 => true,
         .sse => blk: {
             if (!simd_ok) break :blk false;
             break :blk switch (ins.sse) {
@@ -1184,7 +1214,7 @@ pub fn supported(ins: *const Insn) bool {
                 .pmovzxwq,
                 .pmovzxdq,
                 => true,
-                .addss, .subss, .mulss, .divss, .sqrtss, .minss, .maxss, .cvtsi2ss, .cvttss2si, .cvtss2si, .cvtss2sd, .cvtsd2ss => table_ok and scalar_float_jit,
+                .addss, .subss, .mulss, .divss, .sqrtss, .minss, .maxss, .roundss, .cvtsi2ss, .cvttss2si, .cvtss2si, .cvtss2sd, .cvtsd2ss => table_ok and scalar_float_jit,
                 .andps, .andnps, .orps, .xorps => true,
                 .lddqu => ins.mem,
                 else => false,
@@ -1226,7 +1256,7 @@ fn markWritten(w: *u16, ins: *const Insn) void {
                 mark_rm = true;
             },
         },
-        .movzx, .movsx, .movsxd, .lea => mark_reg = true,
+        .movzx, .movsx, .movsxd, .lea, .crc32 => mark_reg = true,
         .add, .sub, .and_, .or_, .xor_, .adc, .sbb => {
             if (ins.form == 0x11) {
                 mark_rax = true;
@@ -2855,6 +2885,67 @@ fn emitSsePtest(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     updateFlags(e, arith_mask);
 }
 
+/// Inline CRC-32C. The 8-bit table step is unrolled as 8 shift/xor
+/// rounds per source byte; the destination is the running CRC.
+fn emitCrc32(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const rex = ins.pfx.rex != 0;
+    getReg(e, ins.reg, 4, rex);
+    e.k64(0xffff_ffff);
+    e.op(W.i64_and);
+    e.set(l_a);
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, ins.src_sz);
+        memLoad(e, ins.src_sz);
+    } else getReg(e, ins.rm, ins.src_sz, rex);
+    e.set(l_b);
+    var bi: u8 = 0;
+    while (bi < ins.src_sz) : (bi += 1) {
+        e.get(l_a);
+        e.get(l_b);
+        e.k64(8 * @as(u64, bi));
+        e.op(W.i64_shr_u);
+        e.k64(0xff);
+        e.op(W.i64_and);
+        e.op(W.i64_xor);
+        e.k64(0xffff_ffff);
+        e.op(W.i64_and);
+        e.set(l_a);
+        var k: u8 = 0;
+        while (k < 8) : (k += 1) {
+            e.get(l_a);
+            e.k64(1);
+            e.op(W.i64_shr_u);
+            e.get(l_a);
+            e.k64(1);
+            e.op(W.i64_and);
+            e.k64(0x82f6_3b78);
+            e.op(W.i64_mul);
+            e.op(W.i64_xor);
+            e.k64(0xffff_ffff);
+            e.op(W.i64_and);
+            e.set(l_a);
+        }
+    }
+    e.get(l_a);
+    setReg(e, ins.reg, ins.opsz, rex);
+}
+
+fn emitSseRoundSs(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 4);
+        memLoad(e, 4);
+    } else sseLane0(e, ins.rm);
+    e.set(l_a);
+    e.k64(@truncate(ins.imm));
+    e.set(l_b);
+    sseCallF32(e, NF.roundss, l_a, l_b);
+    ssePutLane0(e, ins.reg, l_t0);
+}
+
 fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const dst = ins.reg;
     const src = ins.rm;
@@ -2983,6 +3074,7 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .pcmpeqq => emitSseBinary(e, ins, pc, next, 0xd6),
         .pcmpgtq => emitSseBinary(e, ins, pc, next, 0xd9),
         .ptest => emitSsePtest(e, ins, pc, next),
+        .roundss => emitSseRoundSs(e, ins, pc, next),
         .addss => emitSseScalarBin(e, ins, pc, next, NF.add),
         .subss => emitSseScalarBin(e, ins, pc, next, NF.sub),
         .mulss => emitSseScalarBin(e, ins, pc, next, NF.mul),
@@ -3951,6 +4043,7 @@ fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
         .setcc => emitSetcc(e, ins, pc, next),
         .bswap => emitBswap(e, ins),
         .sse => emitSse(e, ins, pc, next),
+        .crc32 => emitCrc32(e, ins, pc, next),
         .push => emitPush(e, ins, pc),
         .pop => emitPop(e, ins, pc),
         .call => emitCall(e, ins, pc, next),
@@ -4225,6 +4318,12 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                     xmm_r |= @as(u16, 1) << x;
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     flags_write = true;
+                },
+                .roundss => {
+                    uses_helper = true;
+                    xmm_r |= @as(u16, 1) << x; // lane0 preserved
+                    if (!ins.mem) xmm_r |= @as(u16, 1) << y;
+                    xmm_w |= @as(u16, 1) << x;
                 },
                 .cvtsi2ss => {
                     uses_helper = true;
