@@ -915,7 +915,7 @@ pub fn supported(ins: *const Insn) bool {
         .sse => blk: {
             if (!simd_ok) break :blk false;
             break :blk switch (ins.sse) {
-                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw, .pshufb, .pminub, .pmaxub, .pminsw, .pmaxsw, .paddusb, .paddsw, .psubusb, .psubsw, .packsswb, .packuswb, .packssdw, .packusdw, .pmullw, .pmuludq, .pmaddwd => true,
+                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw, .pshufb, .pminub, .pmaxub, .pminsw, .pmaxsw, .paddusb, .paddsw, .psubusb, .psubsw, .packsswb, .packuswb, .packssdw, .packusdw, .pmullw, .pmuludq, .pmaddwd, .addps, .subps, .mulps, .divps, .minps, .maxps, .sqrtps, .shufps => true,
                 .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => true,
                 .lddqu => ins.mem,
                 else => false,
@@ -2121,6 +2121,43 @@ fn emitSsePackUsDw(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.set(xmmLocal(ins.reg));
 }
 
+/// MINPS/MAXPS match the interpreter's minx/maxx (return the source on
+/// NaN or equal zeros); wasm pmin/pmax with the source first do the same.
+fn emitSseMinMax(e: *Emit, ins: *const Insn, pc: u64, next: u64, sub: u32) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.get(xmmLocal(ins.reg));
+    e.op(0xfd);
+    e.uleb(sub);
+    e.set(xmmLocal(ins.reg));
+}
+
+fn emitSseSqrt(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0xe3); // f32x4.sqrt
+    e.set(xmmLocal(ins.reg));
+}
+
+fn shufpsMask(imm: u8) [16]u8 {
+    var m: [16]u8 = undefined;
+    for (0..4) |k| {
+        const sel = (imm >> @intCast(2 * k)) & 3;
+        const base: u8 = if (k < 2) @intCast(4 * sel) else @intCast(16 + 4 * sel);
+        for (0..4) |j| m[4 * k + j] = base + @as(u8, @intCast(j));
+    }
+    return m;
+}
+
 fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const dst = ins.reg;
     const src = ins.rm;
@@ -2208,6 +2245,14 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .packuswb => emitSsePackUsWb(e, ins, pc, next),
         .packssdw => emitSseBinary(e, ins, pc, next, 0x85),
         .packusdw => emitSsePackUsDw(e, ins, pc, next),
+        .addps => emitSseBinary(e, ins, pc, next, 0xe4),
+        .subps => emitSseBinary(e, ins, pc, next, 0xe5),
+        .mulps => emitSseBinary(e, ins, pc, next, 0xe6),
+        .divps => emitSseBinary(e, ins, pc, next, 0xe7),
+        .minps => emitSseMinMax(e, ins, pc, next, 0xea),
+        .maxps => emitSseMinMax(e, ins, pc, next, 0xeb),
+        .sqrtps => emitSseSqrt(e, ins, pc, next),
+        .shufps => emitSseShuffle(e, ins, pc, next, shufpsMask(@truncate(ins.imm))),
         else => unreachable,
     }
 }
@@ -3349,12 +3394,19 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 .pmullw,
                 .pmuludq,
                 .pmaddwd,
+                .addps,
+                .subps,
+                .mulps,
+                .divps,
+                .minps,
+                .maxps,
+                .shufps,
                 => {
                     xmm_r |= @as(u16, 1) << x;
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     xmm_w |= @as(u16, 1) << x;
                 },
-                .pshufd, .pshuflw, .pshufhw => {
+                .pshufd, .pshuflw, .pshufhw, .sqrtps => {
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     xmm_w |= @as(u16, 1) << x;
                 },

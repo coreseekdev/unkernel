@@ -264,6 +264,50 @@ PMULUDQ, PSHUFB high-bit/above-15 indices) and for the full
 exact retired counts/status. 7-Zip 4G md10/18/20 still compile 48 SSE
 instructions, so its Tot cannot attribute the stage.
 
+### Float SIMD addendum (2026-11-30)
+
+**Premise correction:** the interpreter's **packed** float ops are not
+softfloat. `ADDPS/SUBPS/MULPS/DIVPS/SQRTPS/MINPS/MAXPS` in `exec.zig`
+use plain Zig `f32` arithmetic (`a[i] + b[i]`, `@sqrt`) and do not
+touch MXCSR. Only the **scalar** float ops (`ADDSS/MULSS/...`) use
+`fpu.F32` with MXCSR rounding and sticky flags. So packed float can be
+translated inline with wasm `f32x4` and remain exact against the tier,
+without host calls.
+
+Options considered:
+
+| option | exactness | cost |
+|---|---|---|
+| inline wasm `f32x4` (chosen) | exact vs the decoded tier (same wasm f32 semantics); no MXCSR/flags for packed, matching the interpreter | smallest code, no calls |
+| softfloat helper per lane via host table | could be hardware-exact, but the tier's packed path is not; needs a new table ABI and 4 calls/instruction | high call overhead |
+| software softfloat in wasm | hardware-exact possible, no host calls | large code, slow |
+| hybrid | inline packed + interpreter for scalar/MXCSR/unsupported | chosen for now |
+
+**Decision:** inline `f32x4` for packed `ADDPS/SUBPS/MULPS/DIVPS/MINPS/
+MAXPS/SQRTPS` and `SHUFPS`, behind `simd_ok`. MINPS/MAXPS use
+`pmin/pmax` with the source first, which reproduces the interpreter's
+`minx/maxx` (source on NaN or equal zeros). SHUFPS uses a fixed
+`i8x16.shuffle` mask. Scalar float remains interpreted.
+
+**Hardware caveat:** real x86 updates MXCSR flags and applies RC to
+packed ops; the decoded tier does not, so this JIT is exact against the
+tier but **not hardware-exact** for packed flags/rounding/NaN payloads.
+Making packed float hardware-exact is a decoded-tier project
+(softfloat + flags), after which the JIT must follow with host calls or
+software softfloat. This is the next float architecture decision.
+
+Real workload (`test/x86-64-ssebench-f32.c`: packed add/mul/div/sqrt,
+dot, 4x4 matrix, special values, all four MXCSR rounding modes):
+**595,243,184** instructions; interpreter ~36 MIPS; eager JIT 153 MIPS
+(84% compiled), exact. Pinned paired pre-float -> packed-float:
+median **0.396** (0.387-0.405, 2.5x), outside noise. Remaining
+hand-backs are `ldmxcsr/stmxcsr` and still-untranslated SSE
+(`andps`/`orps`/conversions).
+
+E2E: the real fixture (add/mul/div/sqrt/dot/matrix, NaN/inf/denormal/
+max, RNE/RDN/RUP/RTZ and MXCSR flags) plus the integer fixtures, all
+exact.
+
 ## 3. Decisions
 
 ### D1 - Execution model: single-block modules + one direct edge
@@ -424,9 +468,13 @@ rather than deepen chaining or chase per-op bytes.
   MOVSD); exact, paired 0.281 on the real workload.
 - **Stage 4c (done):** minimal 0F 38 decode (PSHUFB/PACKUSDW), the
   demanded SSE2/SSSE3 subset, and the real workload; paired 0.259.
-- **Stage 4d:** only with a real workload that needs them: more SSSE3
-  (PHADD*/PMADDUBSW/PSIGN*) or float FP after an exact softfloat/MXCSR
-  plan. Integer per-op tuning stays frozen.
+- **Stage 4d (done):** packed float inline (`ADDPS/SUBPS/MULPS/DIVPS/
+  MINPS/MAXPS/SQRTPS/SHUFPS`); exact to the tier, paired 0.396.
+- **Stage 4e:** scalar float exactness (`ADDSS/MULSS/...`, MXCSR
+  flags/rounding) via host-table softfloat or wasm softfloat; and/or
+  hardware-exact packed flags/rounding as a decoded-tier change. More
+  packed ops (ANDPS/ORPS/XORPS/CMPPS/conversions) only with a workload.
+  Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 
