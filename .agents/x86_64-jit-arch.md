@@ -676,6 +676,31 @@ and asserts the CPUID advertisement. The top remaining gaps are the x87
 remainder, the SSE4.1 0F 3A extract/insert/packed-float ops, and a future
 VEX/EVEX front end (AVX/AVX2/BMI).
 
+### Stage 4o: x87 completeness (2026-11-30)
+
+Every 0xD8-0xDF x87 encoding now decodes; a valid x87 instruction is no
+longer `#UD`. Added FISTTP, FBLD/FBSTP, FNCLEX/FNINIT, FLDENV/FNSTENV/
+FSAVE/FRSTOR, FDECSTP/FINCSTP/FFREE/FNOP, FXTRACT, FPREM1 and
+F2XM1/FYL2X/FYL2XP1/FSIN/FCOS/FSINCOS/FPTAN/FPATAN, and completed the
+stack/tag-word/exception model (2-bit physical tag word, stack
+overflow/underflow and indefinite results, FCW.RC for FIST/FST/FRNDINT/
+FISTTP, and IE/DE/ZE/OE/UE/PE with inexactness proved from the integer
+significands). FLDENV/FSAVE/FXSAVE now use the logical ST(i) order and
+the abridged tag word; the harness starts with FNINIT state
+(FCW=0x037f, FTW=0xffff).
+
+`test/x86-64-ssebench-x87.c` is a native-oracle fixture for arithmetic,
+conversions in all rounding modes, comparisons, stack/tag/overflow/
+underflow, env/BCD, FXTRACT/FPREM/FPREM1/FSCALE/FRNDINT/FSQRT and
+integer loads; native == interpreter == JIT. `tests.zig` adds a
+decode/execute regression covering one encoding per x87 family.
+
+**CPUID:** FPU stays **clear**. The remaining gaps are bit-exact
+transcendental finite-argument results, FCW.RC for arithmetic (results
+are round-to-nearest-even), f80 denormal arithmetic results (flushed to
+zero by the vendored soft-float), best-effort FIP/FDP and the 14-byte
+env format. These are documented in `.agents/x86_64-isa.md`.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -884,11 +909,15 @@ rather than deepen chaining or chase per-op bytes.
   within noise.
 - **Stage 4n (done):** PCMPxSTRx, ISA coverage matrix and CPUID
   alignment; SSE4.1 integer/bitwise gaps. No performance claims.
-- **Stage 4o:** x87 remainder (environment/BCD/transcendentals) or the
-  SSE4.1 0F 3A extract/insert/packed-float ops, whichever a workload
-  demands first; then a VEX/EVEX front end (AVX/AVX2/BMI) as a separate
-  advertised extension. Packed-float flags/NaN payloads remain
-  decoded-tier projects.
+- **Stage 4o (done):** all x87 encodings decode; core arithmetic,
+  conversions/rounding, comparisons, stack/tag, env/BCD, FPREM/FPREM1,
+  FXTRACT and the transcendental instructions execute; native-oracle
+  fixture. FPU stays clear for the documented bit-exactness gaps.
+- **Stage 4p:** x87 bit-exactness (transcendental hardware polynomials,
+  FCW.RC arithmetic, denormal results) or the SSE4.1 0F 3A extract/
+  insert/packed-float ops, whichever a workload demands first; then a
+  VEX/EVEX front end (AVX/AVX2/BMI). Packed-float flags/NaN payloads
+  remain decoded-tier projects.
 
 ## 7. Consequences and risks
 

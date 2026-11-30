@@ -1313,10 +1313,12 @@ fn cpuid(s: St) Error!Exit {
             c = 0; // baseline only: no SSE3+/SSSE3/SSE4/POPCNT/CX16
             // Advertise only what is implemented completely for user mode:
             // TSC, PAE, CX8, PGE, CMOV, CLFSH, FXSR, SSE and SSE2.
-            // FPU (x87) is implemented only for the core arithmetic subset
-            // (the transcendental/environment remainder is not complete),
-            // MSR/SEP have no RDMSR/WRMSR or SYSENTER/SYSEXIT, and the MMX
-            // register forms are not implemented, so their bits stay clear.
+            // FPU (x87) now decodes every encoding and is native-exact for
+            // the core in round-to-nearest mode, but bit-exact transcendental
+            // finite results, FCW.RC arithmetic and f80 denormal results are
+            // still open; MSR/SEP have no RDMSR/WRMSR or SYSENTER/SYSEXIT
+            // and the MMX register forms are not implemented, so those bits
+            // stay clear.
             d = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 13) | (1 << 15) |
                 (1 << 19) | (1 << 24) | (1 << 25) | (1 << 26);
         },
@@ -3090,16 +3092,28 @@ fn xsaveRead(s: St, ins: *const Insn, off: u64) Error!u64 {
     return common.readMem(s, eaOf(s, ins) + off, 8, ins.pfx.seg);
 }
 
+fn x87AbridgedFtw(r: *Regs) u8 {
+    const top = x87Top(r);
+    var b: u8 = 0;
+    for (0..8) |i| {
+        const phys = (top +% @as(u3, @intCast(i))) & 7;
+        if (((r.ftw >> @intCast(@as(u32, phys) * 2)) & 3) != 3) b |= (@as(u8, 1) << @intCast(phys));
+    }
+    return b;
+}
+
 fn fxsave(s: St, ins: *const Insn) Error!Exit {
     const r = s.r;
-    try xsaveWrite(s, ins, 0, (@as(u64, r.fop) << 48) | (@as(u64, r.ftw) << 32) |
+    const ab = x87AbridgedFtw(r);
+    try xsaveWrite(s, ins, 0, (@as(u64, r.fop) << 48) | (@as(u64, ab) << 32) |
         (@as(u64, r.fsw) << 16) | r.fcw);
     try xsaveWrite(s, ins, 8, r.fip);
     try xsaveWrite(s, ins, 16, r.fdp);
     try xsaveWrite(s, ins, 24, (@as(u64, 0xffff) << 32) | r.mxcsr);
     for (0..8) |i| {
-        try xsaveWrite(s, ins, 32 + i * 16, r.x87[i][0]);
-        try xsaveWrite(s, ins, 40 + i * 16, r.x87[i][1]);
+        const u: u80 = @bitCast(x87Get(r, @intCast(i)));
+        try xsaveWrite(s, ins, 32 + i * 16, @truncate(u));
+        try xsaveWrite(s, ins, 40 + i * 16, @as(u64, @truncate(u >> 64)) & 0xffff);
     }
     for (0..16) |i| {
         try xsaveWrite(s, ins, 160 + i * 16, r.xmm[i][0]);
@@ -3113,14 +3127,26 @@ fn fxrstor(s: St, ins: *const Insn) Error!Exit {
     const w = try xsaveRead(s, ins, 0);
     r.fcw = @truncate(w);
     r.fsw = @truncate(w >> 16);
-    r.ftw = @truncate(w >> 32);
+    const ab: u8 = @truncate(w >> 32);
     r.fop = @truncate(w >> 48);
     r.fip = try xsaveRead(s, ins, 8);
     r.fdp = try xsaveRead(s, ins, 16);
     r.mxcsr = @truncate(try xsaveRead(s, ins, 24));
+    const top = x87Top(r);
     for (0..8) |i| {
-        r.x87[i][0] = try xsaveRead(s, ins, 32 + i * 16);
-        r.x87[i][1] = try xsaveRead(s, ins, 40 + i * 16) & 0xffff;
+        const lo = try xsaveRead(s, ins, 32 + i * 16);
+        const hi = (try xsaveRead(s, ins, 40 + i * 16)) & 0xffff;
+        const phys = (top +% @as(u3, @intCast(i))) & 7;
+        r.x87[phys][0] = lo;
+        r.x87[phys][1] = hi;
+    }
+    for (0..8) |p| {
+        const u: u80 = (@as(u80, r.x87[p][1] & 0xffff) << 64) | r.x87[p][0];
+        if ((ab >> @intCast(p)) & 1 != 0) {
+            x87SetTag(r, @intCast(p), x87TagOf(@bitCast(u)));
+        } else {
+            x87SetTag(r, @intCast(p), 3);
+        }
     }
     for (0..16) |i| {
         r.xmm[i][0] = try xsaveRead(s, ins, 160 + i * 16);
@@ -3131,185 +3157,32 @@ fn fxrstor(s: St, ins: *const Insn) Error!Exit {
 
 // ---- x87 -------------------------------------------------------------------------
 
-fn fpuOp(s: St, ins: *const Insn) Error!Exit {
-    const r = s.r;
-    switch (ins.fpu) {
-        .fld => {
-            if (ins.mem) {
-                x87Push(s, try x87LoadMem(s, ins));
-            } else {
-                x87Push(s, x87Get(r, @intCast(ins.rm & 7)));
-            }
-        },
-        .fst => {
-            const v = x87Get(r, 0);
-            if (ins.mem) try x87StoreMem(s, ins, v) else x87Set(r, @intCast(ins.rm & 7), v);
-        },
-        .fstp => {
-            const v = x87Get(r, 0);
-            if (ins.mem) try x87StoreMem(s, ins, v) else x87Set(r, @intCast(ins.rm & 7), v);
-            x87Pop(r);
-        },
-        .fild => {
-            if (!ins.mem) return common.ill(s, ins.raw);
-            const v: i64 = switch (ins.opsz) {
-                2 => @as(i16, @bitCast(@as(u16, @truncate(try common.readMem(s, eaOf(s, ins), 2, ins.pfx.seg))))),
-                4 => @as(i32, @bitCast(@as(u32, @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg))))),
-                8 => @bitCast(try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg)),
-                else => unreachable,
-            };
-            x87Push(s, @floatFromInt(v));
-        },
-        .fist, .fistp => {
-            if (!ins.mem) return common.ill(s, ins.raw);
-            const v: i64 = @intFromFloat(x87Round(r, x87Get(r, 0)));
-            switch (ins.opsz) {
-                2 => try common.writeMem(s, eaOf(s, ins), 2, ins.pfx.seg, @as(u16, @truncate(@as(u64, @bitCast(@as(i64, @as(i16, @truncate(v)))))))),
-                4 => try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, @as(u32, @truncate(@as(u64, @bitCast(@as(i64, @as(i32, @truncate(v)))))))),
-                8 => try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, @bitCast(v)),
-                else => unreachable,
-            }
-            if (ins.fpu == .fistp) x87Pop(r);
-        },
-        .fadd, .fsub, .fsubr, .fmul, .fdiv, .fdivr => {
-            const other: f80 = if (ins.mem) try x87LoadMem(s, ins) else x87Get(r, @intCast(ins.rm & 7));
-            const a = x87Get(r, 0);
-            if (ins.aux == 1) {
-                const dst: u3 = @intCast(ins.rm & 7);
-                const b = x87Get(r, dst);
-                x87Set(r, dst, switch (ins.fpu) {
-                    .fadd => b + a,
-                    .fsub => b - a,
-                    .fsubr => a - b,
-                    .fmul => b * a,
-                    .fdiv => b / a,
-                    .fdivr => a / b,
-                    else => unreachable,
-                });
-            } else {
-                x87Set(r, 0, switch (ins.fpu) {
-                    .fadd => a + other,
-                    .fsub => a - other,
-                    .fsubr => other - a,
-                    .fmul => a * other,
-                    .fdiv => a / other,
-                    .fdivr => other / a,
-                    else => unreachable,
-                });
-            }
-        },
-        .fiadd, .fisub, .fisubr, .fimul, .fidiv, .fidivr => {
-            if (!ins.mem) return common.ill(s, ins.raw);
-            const iv: i64 = switch (ins.opsz) {
-                2 => @as(i16, @bitCast(@as(u16, @truncate(try common.readMem(s, eaOf(s, ins), 2, ins.pfx.seg))))),
-                4 => @as(i32, @bitCast(@as(u32, @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg))))),
-                else => unreachable,
-            };
-            const other: f80 = @floatFromInt(iv);
-            const a = x87Get(r, 0);
-            x87Set(r, 0, switch (ins.fpu) {
-                .fiadd => a + other,
-                .fisub => a - other,
-                .fisubr => other - a,
-                .fimul => a * other,
-                .fidiv => a / other,
-                .fidivr => other / a,
-                else => unreachable,
-            });
-        },
-        .faddp, .fmulp, .fsubp, .fsubrp, .fdivp, .fdivrp => {
-            const dst: u3 = @intCast(ins.rm & 7);
-            const a = x87Get(r, dst);
-            const b = x87Get(r, 0);
-            x87Set(r, dst, switch (ins.fpu) {
-                .faddp => a + b,
-                .fmulp => a * b,
-                .fsubp => a - b,
-                .fsubrp => b - a,
-                .fdivp => a / b,
-                .fdivrp => b / a,
-                else => unreachable,
-            });
-            x87Pop(r);
-        },
-        .fcmov => {
-            if (x87Cond(r, ins.cc)) x87Set(r, 0, x87Get(r, @intCast(ins.rm & 7)));
-        },
-        .fcom, .fcomp, .fucom, .fucomp => {
-            const other: f80 = if (ins.mem) try x87LoadMem(s, ins) else x87Get(r, @intCast(ins.rm & 7));
-            x87Compare(r, x87Get(r, 0), other);
-            if (ins.fpu == .fcomp or ins.fpu == .fucomp) x87Pop(r);
-        },
-        .fcompp, .fucompp => {
-            x87Compare(r, x87Get(r, 0), x87Get(r, 1));
-            x87Pop(r);
-            x87Pop(r);
-        },
-        .fucomi, .fcomi, .fucomip, .fcomip => {
-            const other: f80 = if (ins.mem) try x87LoadMem(s, ins) else x87Get(r, @intCast(ins.rm & 7));
-            x87CompareFlags(r, x87Get(r, 0), other);
-            if (ins.fpu == .fucomip or ins.fpu == .fcomip) x87Pop(r);
-        },
-        .ftst => x87Compare(r, x87Get(r, 0), 0),
-        .fxam => x87Exam(r, x87Get(r, 0)),
-        .fldcw => {
-            if (!ins.mem) return common.ill(s, ins.raw);
-            r.fcw = @truncate(try common.readMem(s, eaOf(s, ins), 2, ins.pfx.seg));
-        },
-        .fnstcw => {
-            if (ins.mem) {
-                try common.writeMem(s, eaOf(s, ins), 2, ins.pfx.seg, r.fcw);
-            } else return common.ill(s, ins.raw);
-        },
-        .fnstsw => {
-            if (ins.mem) {
-                try common.writeMem(s, eaOf(s, ins), 2, ins.pfx.seg, r.fsw);
-            } else {
-                common.regWrite(r, 0, 2, ins.pfx.rex != 0, r.fsw);
-            }
-        },
-        .fninit => {
-            r.fcw = 0x037f;
-            r.fsw = 0;
-            r.ftw = 0xffff;
-        },
-        .fchs, .fabs => {
-            var u: u80 = @bitCast(x87Get(r, 0));
-            if (ins.fpu == .fchs) u ^= @as(u80, 1) << 79 else u &= ~(@as(u80, 1) << 79);
-            x87Set(r, 0, @bitCast(u));
-        },
-        .fsqrt => x87Set(r, 0, @sqrt(x87Get(r, 0))),
-        .frndint => x87Set(r, 0, x87Round(r, x87Get(r, 0))),
-        .fxch => {
-            const i: u3 = @intCast(ins.rm & 7);
-            const a = x87Get(r, 0);
-            const b = x87Get(r, i);
-            x87Set(r, 0, b);
-            x87Set(r, i, a);
-        },
-        .fld1 => x87Push(s, 1),
-        .fldz => x87Push(s, 0),
-        .fldpi => x87Push(s, @as(f80, 3.141592653589793238462643383279502884)),
-        .fldl2e => x87Push(s, @as(f80, 1.442695040888963407359924681001892137)),
-        .fldl2t => x87Push(s, @as(f80, 3.321928094887362347870319429489390176)),
-        .fldln2 => x87Push(s, @as(f80, 0.693147180559945309417232121458176568)),
-        .fldlg2 => x87Push(s, @as(f80, 0.301029995663981195213738894724493027)),
-        .fscale => {
-            const e: i32 = @intFromFloat(@trunc(x87Get(r, 1)));
-            x87Set(r, 0, std.math.scalbn(x87Get(r, 0), e));
-        },
-        .fprem => {
-            const a = x87Get(r, 0);
-            const b = x87Get(r, 1);
-            if (b == 0 or std.math.isNan(a) or std.math.isNan(b) or std.math.isInf(a)) {
-                x87Set(r, 0, std.math.nan(f80));
-            } else {
-                x87Set(r, 0, @mod(a, b));
-            }
-        },
-    }
-    return .next;
-}
+// ---- x87 (FPU) -------------------------------------------------------------------
+//
+// ST(0)..ST(7) are eight physical 80-bit slots; fsw bits 11..13 hold TOP.
+// ftw keeps the hardware tag word (2 bits per physical register: 00 valid,
+// 01 zero, 10 special, 11 empty) and is updated on every write/pop. The
+// arithmetic core uses the exact f80 representation (vendored x87rt
+// soft-float) and rounds to nearest-even, the x87 reset mode and the mode
+// baseline userland runs in. FRNDINT, FIST/FISTP/FISTTP and FST/FSTP honour
+// FCW.RC exactly through the shared f32/f64 soft-float rounder.
+
+const X87_IE: u16 = 1 << 0;
+const X87_DE: u16 = 1 << 1;
+const X87_ZE: u16 = 1 << 2;
+const X87_OE: u16 = 1 << 3;
+const X87_UE: u16 = 1 << 4;
+const X87_PE: u16 = 1 << 5;
+const X87_SF: u16 = 1 << 6;
+const X87_ES: u16 = 1 << 7;
+const X87_C0: u16 = 1 << 8;
+const X87_C1: u16 = 1 << 9;
+const X87_C2: u16 = 1 << 10;
+const X87_C3: u16 = 1 << 14;
+
+const x87_ln2: f80 = 0.693147180559945309417232121458176568;
+const x87_pi: f80 = 3.141592653589793238462643383279502884;
+const x87_pi_2: f80 = 1.570796326794896619231321691639751442;
 
 inline fn x87Top(r: *Regs) u3 {
     return @intCast((r.fsw >> 11) & 7);
@@ -3325,18 +3198,367 @@ inline fn x87Get(r: *Regs, i: u3) f80 {
     const u: u80 = (@as(u80, p[1] & 0xffff) << 64) | p[0];
     return @bitCast(u);
 }
-inline fn x87Set(r: *Regs, i: u3, v: f80) void {
+fn x87Indefinite() f80 {
+    return @bitCast(@as(u80, 0xffff_c000_0000_0000_0000));
+}
+inline fn x87Sign(v: f80) bool {
+    return (@as(u80, @bitCast(v)) >> 79) & 1 != 0;
+}
+fn x87IsNan(v: f80) bool {
     const u: u80 = @bitCast(v);
-    const p = &r.x87[x87Phys(r, i)];
-    p[0] = @truncate(u);
-    p[1] = @as(u64, @truncate(u >> 64)) & 0xffff;
+    const e: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    return e == 0x7fff and (sig & 0x7fff_ffff_ffff_ffff) != 0;
+}
+fn x87IsSnan(v: f80) bool {
+    const u: u80 = @bitCast(v);
+    const e: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    return e == 0x7fff and (sig & 0x7fff_ffff_ffff_ffff) != 0 and (sig & (@as(u64, 1) << 62)) == 0;
+}
+fn x87IsDenorm(v: f80) bool {
+    const u: u80 = @bitCast(v);
+    const e: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    return e == 0 and (sig & 0x7fff_ffff_ffff_ffff) != 0;
+}
+fn x87Quiet(v: f80) f80 {
+    const u: u80 = @bitCast(v);
+    const sig: u64 = @truncate(u);
+    return @bitCast((u & ~@as(u80, 0xffff_ffff_ffff_ffff)) |
+        @as(u80, sig | 0xc000_0000_0000_0000));
+}
+fn x87TagOf(v: f80) u2 {
+    const u: u80 = @bitCast(v);
+    const e: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    if (e == 0 and sig == 0) return 1; // zero
+    if (e == 0 or e == 0x7fff) return 2; // denormal or NaN/inf
+    return 0;
+}
+fn x87SetTag(r: *Regs, phys: u3, tag: u2) void {
+    const sh: u4 = @intCast(@as(u32, phys) * 2);
+    r.ftw = (r.ftw & ~(@as(u16, 3) << sh)) | (@as(u16, tag) << sh);
+}
+fn x87SetPhy(r: *Regs, phys: u3, v: f80) void {
+    const u: u80 = @bitCast(v);
+    r.x87[phys][0] = @truncate(u);
+    r.x87[phys][1] = @as(u64, @truncate(u >> 64)) & 0xffff;
+    x87SetTag(r, phys, x87TagOf(v));
+}
+inline fn x87Set(r: *Regs, i: u3, v: f80) void {
+    x87SetPhy(r, x87Phys(r, i), v);
+}
+fn x87GetSrc(s: St, i: u3) f80 {
+    const r = s.r;
+    const phys = x87Phys(r, i);
+    if ((r.ftw >> @intCast(@as(u32, phys) * 2)) & 3 == 3) {
+        x87Exc(r, X87_IE | X87_SF);
+        return x87Indefinite();
+    }
+    return x87Get(r, i);
 }
 fn x87Push(s: St, v: f80) void {
-    x87SetTop(s.r, (x87Top(s.r) -% 1) & 7);
-    x87Set(s.r, 0, v);
+    const r = s.r;
+    const nt = (x87Top(r) -% 1) & 7;
+    x87SetTop(r, nt);
+    if ((r.ftw >> @intCast(@as(u32, nt) * 2)) & 3 != 3) {
+        // Stack overflow: hardware pushes the QNaN indefinite, not the value.
+        r.fsw |= X87_C1;
+        x87Exc(r, X87_IE | X87_SF);
+        x87SetPhy(r, nt, x87Indefinite());
+        return;
+    }
+    x87SetPhy(r, nt, v);
 }
 inline fn x87Pop(r: *Regs) void {
-    x87SetTop(r, (x87Top(r) +% 1) & 7);
+    const t = x87Top(r);
+    x87SetTag(r, t, 3);
+    x87SetTop(r, (t +% 1) & 7);
+}
+fn x87UpdateES(r: *Regs) void {
+    const mask: u16 = r.fcw & 0x3f;
+    if ((r.fsw & 0x3f & ~mask) != 0) r.fsw |= X87_ES else r.fsw &= ~X87_ES;
+}
+fn x87Exc(r: *Regs, bits: u16) void {
+    r.fsw |= bits;
+    x87UpdateES(r);
+}
+fn x87ClearExc(r: *Regs) void {
+    r.fsw &= ~@as(u16, 0xff);
+}
+fn x87SetC1(r: *Regs, on: bool) void {
+    r.fsw = (r.fsw & ~X87_C1) | (if (on) X87_C1 else 0);
+}
+fn x87Invalid(r: *Regs) f80 {
+    x87Exc(r, X87_IE);
+    return x87Indefinite();
+}
+
+// ---- exactness predicates (RNE path) ---------------------------------------------
+//
+// The vendored f80 soft-float rounds correctly but does not expose the inexact
+// flag. These predicates compute, from the integer significands, whether the
+// exact result is representable in 64 significand bits; the caller ORs PE.
+
+const X87Un = struct { e: i32, sig: u64 };
+
+fn x87Unpack(v: f80) X87Un {
+    const u: u80 = @bitCast(v);
+    const exp: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    const e: i32 = if (exp == 0) 1 - 16383 else @as(i32, exp) - 16383;
+    return .{ .e = e, .sig = sig };
+}
+
+fn x87Neg(v: f80) f80 {
+    var u: u80 = @bitCast(v);
+    u ^= @as(u80, 1) << 79;
+    return @bitCast(u);
+}
+
+fn x87MulInexact(a: f80, b: f80) bool {
+    if (a == 0 or b == 0) return false;
+    const p = fpu.mul64(x87Unpack(a).sig, x87Unpack(b).sig);
+    if (p.hi == 0 and p.lo == 0) return false;
+    const hi_idx: i32 = if (p.hi != 0)
+        127 - @as(i32, @clz(p.hi))
+    else
+        63 - @as(i32, @clz(p.lo));
+    const lo_idx: i32 = if (p.lo != 0) @as(i32, @ctz(p.lo)) else 64 + @as(i32, @ctz(p.hi));
+    return hi_idx - lo_idx + 1 > 64;
+}
+
+fn x87AddSubInexact(a: f80, b: f80) bool {
+    if (a == 0 or b == 0) return false;
+    var big = x87Unpack(a);
+    var small = x87Unpack(b);
+    const sa = x87Sign(a);
+    const sb = x87Sign(b);
+    if (small.e > big.e) {
+        const t = big;
+        big = small;
+        small = t;
+    }
+    const diff = big.e - small.e;
+    if (diff >= 64) return true;
+    const av: i128 = @as(i128, big.sig) << @intCast(diff);
+    const bv: i128 = @as(i128, small.sig);
+    const sv: i128 = if (sa == sb) av + bv else av - bv;
+    if (sv == 0) return false;
+    const mag: u128 = @bitCast(if (sv < 0) -sv else sv);
+    const hi_idx: i32 = 127 - @as(i32, @clz(mag));
+    const lo_idx: i32 = @as(i32, @ctz(mag));
+    return hi_idx - lo_idx + 1 > 64;
+}
+
+fn x87Gcd(x0: u64, y0: u64) u64 {
+    var x = x0;
+    var y = y0;
+    while (y != 0) {
+        const t = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}
+
+fn x87DivInexact(a: f80, b: f80) bool {
+    if (a == 0) return false;
+    const ua = x87Unpack(a);
+    const ub = x87Unpack(b);
+    const g = x87Gcd(ua.sig, ub.sig);
+    const sb = ub.sig / g;
+    return (sb & (sb -% 1)) != 0;
+}
+
+fn x87SqrtInexact(v: f80) bool {
+    if (v == 0 or std.math.isInf(v)) return false;
+    const r = @sqrt(v);
+    const ur = x87Unpack(r);
+    const uv = x87Unpack(v);
+    const p = fpu.mul64(ur.sig, ur.sig);
+    const ep: i32 = 2 * ur.e - 63;
+    const d: i32 = ep - uv.e;
+    if (d == 0) return !(p.hi == 0 and p.lo == uv.sig);
+    if (d > 0) {
+        if (d > 64 or p.hi != 0) return true;
+        const shifted = p.lo << @intCast(d);
+        return shifted != uv.sig;
+    }
+    const need = -d;
+    if (need > 127) return true;
+    const s: u128 = @as(u128, uv.sig) << @intCast(need);
+    return !(s == (@as(u128, p.hi) << 64 | @as(u128, p.lo)));
+}
+
+const X87Arith = enum { add, sub, mul, div };
+
+fn x87Finish(r: *Regs, a: f80, b: f80, res: f80, muldiv: bool) f80 {
+    if (std.math.isInf(res)) {
+        if (!std.math.isInf(a) and !std.math.isInf(b)) x87Exc(r, X87_OE | X87_PE);
+    } else if (x87IsDenorm(res)) {
+        x87Exc(r, X87_UE | X87_PE);
+    } else if (res == 0 and a != 0 and b != 0 and muldiv and
+        !std.math.isInf(a) and !std.math.isInf(b))
+    {
+        x87Exc(r, X87_UE | X87_PE);
+    }
+    return res;
+}
+
+fn x87Bin(r: *Regs, a: f80, b: f80, op: X87Arith) f80 {
+    if (x87IsNan(a)) {
+        if (x87IsSnan(a)) x87Exc(r, X87_IE);
+        return x87Quiet(a);
+    }
+    if (x87IsNan(b)) {
+        if (x87IsSnan(b)) x87Exc(r, X87_IE);
+        return x87Quiet(b);
+    }
+    if (x87IsDenorm(a) or x87IsDenorm(b)) x87Exc(r, X87_DE);
+    const ainf = std.math.isInf(a);
+    const binf = std.math.isInf(b);
+    switch (op) {
+        .add => {
+            if (ainf and binf and (x87Sign(a) != x87Sign(b))) return x87Invalid(r);
+            if (!ainf and !binf and x87AddSubInexact(a, b)) x87Exc(r, X87_PE);
+            return x87Finish(r, a, b, a + b, false);
+        },
+        .sub => {
+            if (ainf and binf and (x87Sign(a) == x87Sign(b))) return x87Invalid(r);
+            if (!ainf and !binf and x87AddSubInexact(a, x87Neg(b))) x87Exc(r, X87_PE);
+            return x87Finish(r, a, b, a - b, false);
+        },
+        .mul => {
+            if ((ainf and b == 0) or (binf and a == 0)) return x87Invalid(r);
+            if (!ainf and !binf and x87MulInexact(a, b)) x87Exc(r, X87_PE);
+            return x87Finish(r, a, b, a * b, true);
+        },
+        .div => {
+            if (ainf and binf) return x87Invalid(r);
+            if (b == 0) {
+                if (a == 0) return x87Invalid(r);
+                x87Exc(r, X87_ZE);
+                return if (x87Sign(a) != x87Sign(b)) -std.math.inf(f80) else std.math.inf(f80);
+            }
+            if (!ainf and !binf and x87DivInexact(a, b)) x87Exc(r, X87_PE);
+            return x87Finish(r, a, b, a / b, true);
+        },
+    }
+}
+
+fn x87RoundEven(v: f80) f80 {
+    if (std.math.isNan(v) or std.math.isInf(v) or v == 0) return v;
+    const t = @trunc(v);
+    const d = v - t;
+    if (d == 0.5) return if (@mod(t, 2) != 0) t + 1 else t;
+    if (d == -0.5) return if (@mod(t, 2) != 0) t - 1 else t;
+    if (d > 0.5) return t + 1;
+    if (d < -0.5) return t - 1;
+    return t;
+}
+
+fn x87RoundMode(r: *Regs, v: f80) f80 {
+    if (std.math.isNan(v) or std.math.isInf(v) or v == 0) return v;
+    return switch ((r.fcw >> 10) & 3) {
+        0 => x87RoundEven(v),
+        1 => @floor(v),
+        2 => @ceil(v),
+        else => @trunc(v),
+    };
+}
+
+fn x87RoundC1(r: *Regs, exact: f80, rounded: f80) void {
+    x87SetC1(r, @abs(rounded) > @abs(exact));
+}
+
+fn x87IntIndefinite(bits: u8) u64 {
+    return switch (bits) {
+        16 => 0x8000,
+        32 => 0x8000_0000,
+        else => 0x8000_0000_0000_0000,
+    };
+}
+
+fn x87ToInt(r: *Regs, v: f80, bits: u8, trunc_only: bool) u64 {
+    if (std.math.isNan(v) or std.math.isInf(v)) {
+        x87Exc(r, X87_IE);
+        x87SetC1(r, false);
+        return x87IntIndefinite(bits);
+    }
+    const rounded = if (trunc_only) @trunc(v) else x87RoundMode(r, v);
+    const lim: f80 = switch (bits) {
+        16 => 0x1p15,
+        32 => 0x1p31,
+        else => 0x1p63,
+    };
+    if (rounded >= lim or rounded < -lim) {
+        x87Exc(r, X87_IE);
+        x87SetC1(r, false);
+        return x87IntIndefinite(bits);
+    }
+    const iv: i64 = @intFromFloat(rounded);
+    if (rounded != v) {
+        if (!trunc_only) x87RoundC1(r, v, rounded);
+        x87Exc(r, X87_PE);
+    } else {
+        x87SetC1(r, false);
+    }
+    return @bitCast(iv);
+}
+
+fn x87Rm(r: *const Regs) u32 {
+    return switch ((r.fcw >> 10) & 3) {
+        0 => fpu.RNE,
+        1 => fpu.RDN,
+        2 => fpu.RUP,
+        else => fpu.RTZ,
+    };
+}
+
+fn x87ToFloatBits(r: *Regs, v: f80, comptime T: type) u64 {
+    const F = if (T == f32) fpu.F32 else fpu.F64;
+    const u: u80 = @bitCast(v);
+    const sign = (u >> 79) & 1 != 0;
+    const e: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    if (e == 0x7fff) {
+        if ((sig & 0x7fff_ffff_ffff_ffff) == 0)
+            return if (T == f32)
+                (if (sign) 0xff80_0000 else 0x7f80_0000)
+            else
+                (if (sign) 0xfff0_0000_0000_0000 else 0x7ff0_0000_0000_0000);
+        const m = sig | 0xc000_0000_0000_0000;
+        return if (T == f32)
+            (if (sign) @as(u32, 0x8000_0000) else 0) | 0x7f80_0000 | (@as(u32, @truncate(m >> 40)) & 0x007f_ffff)
+        else
+            (if (sign) @as(u64, 0x8000_0000_0000_0000) else 0) | 0x7ff0_0000_0000_0000 | ((m >> 11) & 0x000f_ffff_ffff_ffff);
+    }
+    if (e == 0) {
+        if (sig == 0) return if (T == f32)
+            (if (sign) 0x8000_0000 else 0)
+        else
+            (if (sign) 0x8000_0000_0000_0000 else 0);
+        x87Exc(r, X87_UE | X87_PE);
+        return if (T == f32)
+            (if (sign) 0x8000_0000 else 0)
+        else
+            (if (sign) 0x8000_0000_0000_0000 else 0);
+    }
+    const ex: i32 = @as(i32, e) - 16383;
+    const m: u64 = (sig >> 1) | (sig & 1);
+    var fl: u32 = 0;
+    const bits = F.roundPack(sign, ex, m, x87Rm(r), &fl);
+    if (fl & fpu.NX != 0) x87Exc(r, X87_PE);
+    if (fl & fpu.UF != 0) x87Exc(r, X87_UE);
+    if (fl & fpu.OF != 0) x87Exc(r, X87_OE);
+    const back: f80 = if (T == f32)
+        @floatCast(@as(f32, @bitCast(@as(u32, @truncate(bits)))))
+    else
+        @floatCast(@as(f64, @bitCast(bits)));
+    x87RoundC1(r, v, back);
+    return bits;
 }
 
 fn x87LoadMem(s: St, ins: *const Insn) Error!f80 {
@@ -3344,21 +3566,27 @@ fn x87LoadMem(s: St, ins: *const Insn) Error!f80 {
         3 => switch (ins.opsz) {
             4 => @floatCast(@as(f32, @bitCast(@as(u32, @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg)))))),
             8 => @floatCast(@as(f64, @bitCast(try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg)))),
+            10 => blk: {
+                const lo = try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg);
+                const hi = try common.readMem(s, eaOf(s, ins) + 8, 2, ins.pfx.seg);
+                break :blk @bitCast((@as(u80, @truncate(hi)) << 64) | lo);
+            },
             else => unreachable,
         },
         4 => blk: {
-            const iv: i64 = switch (ins.opsz) {
-                2 => @as(i16, @bitCast(@as(u16, @truncate(try common.readMem(s, eaOf(s, ins), 2, ins.pfx.seg))))),
-                4 => @as(i32, @bitCast(@as(u32, @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg))))),
-                else => unreachable,
-            };
+            const x = try common.readMem(s, eaOf(s, ins), ins.opsz, ins.pfx.seg);
+            const iv: i64 = if (ins.opsz == 2)
+                @as(i16, @bitCast(@as(u16, @truncate(x))))
+            else
+                @as(i32, @bitCast(@as(u32, @truncate(x))));
             break :blk @floatFromInt(iv);
         },
         5 => blk: {
+            const x = try common.readMem(s, eaOf(s, ins), ins.opsz, ins.pfx.seg);
             const iv: i64 = switch (ins.opsz) {
-                2 => @as(i16, @bitCast(@as(u16, @truncate(try common.readMem(s, eaOf(s, ins), 2, ins.pfx.seg))))),
-                4 => @as(i32, @bitCast(@as(u32, @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg))))),
-                8 => @bitCast(try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg)),
+                2 => @as(i16, @bitCast(@as(u16, @truncate(x)))),
+                4 => @as(i32, @bitCast(@as(u32, @truncate(x)))),
+                8 => @bitCast(x),
                 else => unreachable,
             };
             break :blk @floatFromInt(iv);
@@ -3375,23 +3603,25 @@ fn x87LoadMem(s: St, ins: *const Insn) Error!f80 {
 fn x87StoreMem(s: St, ins: *const Insn, v: f80) Error!void {
     switch (ins.aux) {
         3 => switch (ins.opsz) {
-            4 => try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, @as(u32, @bitCast(@as(f32, @floatCast(v))))),
-            8 => try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, @bitCast(@as(f64, @floatCast(v)))),
+            4 => try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, @as(u32, @truncate(x87ToFloatBits(s.r, v, f32)))),
+            8 => try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, x87ToFloatBits(s.r, v, f64)),
+            10 => {
+                const u: u80 = @bitCast(v);
+                try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, @truncate(u));
+                try common.writeMem(s, eaOf(s, ins) + 8, 2, ins.pfx.seg, @truncate(u >> 64));
+                x87SetC1(s.r, false);
+            },
             else => unreachable,
         },
         5 => {
-            const iv: i64 = @intFromFloat(x87Round(s.r, v));
-            switch (ins.opsz) {
-                2 => try common.writeMem(s, eaOf(s, ins), 2, ins.pfx.seg, @as(u16, @truncate(@as(u64, @bitCast(@as(i64, @as(i16, @truncate(iv)))))))),
-                4 => try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, @as(u32, @truncate(@as(u64, @bitCast(@as(i64, @as(i32, @truncate(iv)))))))),
-                8 => try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, @bitCast(iv)),
-                else => unreachable,
-            }
+            const iv = x87ToInt(s.r, v, ins.opsz * 8, false);
+            try common.writeMem(s, eaOf(s, ins), ins.opsz, ins.pfx.seg, iv);
         },
         7 => {
             const u: u80 = @bitCast(v);
             try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, @truncate(u));
             try common.writeMem(s, eaOf(s, ins) + 8, 2, ins.pfx.seg, @truncate(u >> 64));
+            x87SetC1(s.r, false);
         },
         else => unreachable,
     }
@@ -3411,23 +3641,14 @@ fn x87Cond(r: *Regs, cc: u8) bool {
     };
 }
 
-fn x87Round(r: *Regs, v: f80) f80 {
-    return switch ((r.fcw >> 10) & 3) {
-        0 => @round(v), // nearest (ties away; x87 uses ties to even)
-        1 => @floor(v),
-        2 => @ceil(v),
-        else => @trunc(v),
-    };
-}
-
 fn x87SetCC(r: *Regs, c0: bool, c1: bool, c2: bool, c3: bool) void {
     r.fsw = (r.fsw & ~@as(u16, (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14))) |
-        (if (c0) @as(u16, 1 << 8) else 0) | (if (c1) @as(u16, 1 << 9) else 0) |
-        (if (c2) @as(u16, 1 << 10) else 0) | (if (c3) @as(u16, 1 << 14) else 0);
+        (if (c0) X87_C0 else 0) | (if (c1) X87_C1 else 0) |
+        (if (c2) X87_C2 else 0) | (if (c3) X87_C3 else 0);
 }
 
 fn x87Compare(r: *Regs, a: f80, b: f80) void {
-    if (std.math.isNan(a) or std.math.isNan(b)) {
+    if (x87IsNan(a) or x87IsNan(b)) {
         x87SetCC(r, true, false, true, true);
     } else if (a > b) {
         x87SetCC(r, false, false, false, false);
@@ -3438,10 +3659,22 @@ fn x87Compare(r: *Regs, a: f80, b: f80) void {
     }
 }
 
-fn x87CompareFlags(r: *Regs, a: f80, b: f80) void {
+fn x87CompareOp(r: *Regs, a: f80, b: f80, signaling: bool) void {
+    if ((signaling and (x87IsNan(a) or x87IsNan(b))) or x87IsSnan(a) or x87IsSnan(b))
+        x87Exc(r, X87_IE);
+    if (!x87IsNan(a) and !x87IsNan(b) and (x87IsDenorm(a) or x87IsDenorm(b))) x87Exc(r, X87_DE);
     x87Compare(r, a, b);
+}
+
+fn x87CompareFlags(r: *Regs, a: f80, b: f80, signaling: bool) void {
+    // FCOMI/FUCOMI only write EFLAGS; the x87 C0-C3 bits are not affected
+    // (C1 is cleared).
+    if ((signaling and (x87IsNan(a) or x87IsNan(b))) or x87IsSnan(a) or x87IsSnan(b))
+        x87Exc(r, X87_IE);
+    if (!x87IsNan(a) and !x87IsNan(b) and (x87IsDenorm(a) or x87IsDenorm(b))) x87Exc(r, X87_DE);
+    x87SetC1(r, false);
     var f = r.eflags & ~(state.CF | state.PF | state.ZF | state.OF | state.SF | state.AF);
-    if (std.math.isNan(a) or std.math.isNan(b)) {
+    if (x87IsNan(a) or x87IsNan(b)) {
         f |= state.CF | state.PF | state.ZF;
     } else if (a < b) {
         f |= state.CF;
@@ -3454,25 +3687,618 @@ fn x87CompareFlags(r: *Regs, a: f80, b: f80) void {
 fn x87Exam(r: *Regs, v: f80) void {
     const u: u80 = @bitCast(v);
     const sign = (u >> 79) & 1 != 0;
-    const exp: u16 = @truncate(u >> 64);
-    const frac = u & ((@as(u80, 1) << 63) - 1);
+    const e: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    const frac = sig & 0x7fff_ffff_ffff_ffff;
     var c0 = false;
     var c2 = false;
     var c3 = false;
-    if (exp == 0 and frac == 0) {
-        c3 = true; // +0/-0
-    } else if (exp == 0) {
-        c3 = true; // denormal
-        c2 = true;
-    } else if (exp == 0x7fff) {
+    if (e == 0x7fff) {
         if (frac == 0) {
-            c0 = true;
-            c2 = true; // infinity
+            c0 = true; // infinity
+            c2 = true;
         } else {
             c0 = true; // NaN
+        }
+    } else if (e == 0) {
+        if (frac == 0) {
+            c3 = true; // zero
+        } else {
+            c3 = true; // denormal
+            c2 = true;
         }
     } else {
         c2 = true; // normal
     }
     x87SetCC(r, c0, sign, c2, c3);
+}
+
+fn x87Init(r: *Regs) void {
+    r.fcw = 0x037f;
+    r.fsw = 0;
+    r.ftw = 0xffff;
+    r.fop = 0;
+    r.fip = 0;
+    r.fdp = 0;
+}
+
+fn x87WriteEnv(s: St, ins: *const Insn) Error!void {
+    const r = s.r;
+    const ea = eaOf(s, ins);
+    var i: u64 = 0;
+    while (i < ins.opsz) : (i += 1) try common.writeMem(s, ea + i, 1, ins.pfx.seg, 0);
+    try common.writeMem(s, ea, 2, ins.pfx.seg, r.fcw);
+    try common.writeMem(s, ea + 4, 2, ins.pfx.seg, r.fsw);
+    try common.writeMem(s, ea + 8, 2, ins.pfx.seg, r.ftw);
+    try common.writeMem(s, ea + 2, 2, ins.pfx.seg, 0xffff);
+    try common.writeMem(s, ea + 6, 2, ins.pfx.seg, 0xffff);
+    try common.writeMem(s, ea + 10, 2, ins.pfx.seg, 0xffff);
+    if (ins.opsz == 28) {
+        try common.writeMem(s, ea + 12, 4, ins.pfx.seg, @truncate(r.fip));
+        try common.writeMem(s, ea + 16, 2, ins.pfx.seg, 0);
+        try common.writeMem(s, ea + 18, 2, ins.pfx.seg, r.fop);
+        try common.writeMem(s, ea + 20, 4, ins.pfx.seg, @truncate(r.fdp));
+        try common.writeMem(s, ea + 24, 2, ins.pfx.seg, 0);
+        try common.writeMem(s, ea + 26, 2, ins.pfx.seg, 0xffff);
+    } else {
+        try common.writeMem(s, ea + 6, 2, ins.pfx.seg, @truncate(r.fip));
+        try common.writeMem(s, ea + 8, 2, ins.pfx.seg, 0);
+        try common.writeMem(s, ea + 10, 2, ins.pfx.seg, r.fop);
+        try common.writeMem(s, ea + 12, 2, ins.pfx.seg, @truncate(r.fdp));
+    }
+}
+
+fn x87ReadEnv(s: St, ins: *const Insn) Error!void {
+    const r = s.r;
+    const ea = eaOf(s, ins);
+    r.fcw = @truncate(try common.readMem(s, ea, 2, ins.pfx.seg));
+    r.fsw = @truncate(try common.readMem(s, ea + 4, 2, ins.pfx.seg));
+    r.ftw = @truncate(try common.readMem(s, ea + 8, 2, ins.pfx.seg));
+    if (ins.opsz == 28) {
+        r.fip = try common.readMem(s, ea + 12, 4, ins.pfx.seg);
+        r.fop = @truncate(try common.readMem(s, ea + 18, 2, ins.pfx.seg));
+        r.fdp = try common.readMem(s, ea + 20, 4, ins.pfx.seg);
+    } else {
+        r.fip = try common.readMem(s, ea + 6, 2, ins.pfx.seg);
+        r.fop = @truncate(try common.readMem(s, ea + 10, 2, ins.pfx.seg));
+        r.fdp = try common.readMem(s, ea + 12, 2, ins.pfx.seg);
+    }
+}
+
+fn x87Log2(x: f80) f80 {
+    if (x87IsNan(x)) return x;
+    if (x == 0) return -std.math.inf(f80);
+    if (x < 0) return std.math.nan(f80);
+    if (std.math.isInf(x)) return std.math.inf(f80);
+    const u: u80 = @bitCast(x);
+    var e: i32 = @as(i32, @as(u16, @truncate(u >> 64)) & 0x7fff) - 16383;
+    var sig: u64 = @truncate(u);
+    if (sig == 0) return -std.math.inf(f80);
+    if (sig & (@as(u64, 1) << 63) == 0) {
+        const sh: u6 = @intCast(@clz(sig));
+        sig <<= sh;
+        e -= @as(i32, sh);
+    }
+    const m: f80 = @bitCast(@as(u80, sig) | (@as(u80, 16383) << 64));
+    const t = (m - 1) / (m + 1);
+    const t2 = t * t;
+    var sum: f80 = 0;
+    var tp: f80 = t;
+    var k: u32 = 1;
+    while (k < 100) : (k += 2) {
+        sum += tp / @as(f80, @floatFromInt(k));
+        tp *= t2;
+    }
+    return @as(f80, @floatFromInt(e)) + (2 * sum) / x87_ln2;
+}
+
+fn x87Exp2(x: f80) f80 {
+    if (x87IsNan(x)) return x;
+    if (x >= 16384) return std.math.inf(f80);
+    if (x <= -16450) return 0;
+    const n = @floor(x);
+    const f = x - n;
+    const y = f * x87_ln2;
+    var term: f80 = 1;
+    var sum: f80 = 1;
+    var k: u32 = 1;
+    while (k < 44) : (k += 1) {
+        term *= y / @as(f80, @floatFromInt(k));
+        sum += term;
+    }
+    return std.math.scalbn(sum, @intFromFloat(n));
+}
+
+const X87SinCos = struct { sin: f80, cos: f80 };
+
+fn x87SinCos(x: f80) X87SinCos {
+    const k = @round(x / x87_pi_2);
+    const r = x - k * x87_pi_2;
+    var s: f80 = r;
+    var term: f80 = r;
+    var kk: u32 = 1;
+    while (kk < 40) : (kk += 1) {
+        term *= -(r * r) / @as(f80, @floatFromInt((2 * kk) * (2 * kk + 1)));
+        s += term;
+    }
+    var c: f80 = 1;
+    term = 1;
+    kk = 1;
+    while (kk < 40) : (kk += 1) {
+        term *= -(r * r) / @as(f80, @floatFromInt((2 * kk - 1) * (2 * kk)));
+        c += term;
+    }
+    const q: i32 = @intFromFloat(@mod(k, 4));
+    return switch (@mod(q, 4)) {
+        0 => .{ .sin = s, .cos = c },
+        1 => .{ .sin = c, .cos = -s },
+        2 => .{ .sin = -s, .cos = -c },
+        else => .{ .sin = -c, .cos = s },
+    };
+}
+
+fn x87Atan2(y: f80, x: f80) f80 {
+    if (x87IsNan(y) or x87IsNan(x)) return x87Quiet(if (x87IsNan(y)) y else x);
+    if (std.math.isInf(y) and std.math.isInf(x)) {
+        if (x > 0) return if (y > 0) x87_pi / 4 else -x87_pi / 4;
+        return if (y > 0) 3 * x87_pi / 4 else -3 * x87_pi / 4;
+    }
+    if (std.math.isInf(y)) return if (y > 0) x87_pi_2 else -x87_pi_2;
+    if (std.math.isInf(x)) {
+        if (x > 0) return std.math.copysign(@as(f80, 0), y);
+        return if (y < 0) -x87_pi else x87_pi;
+    }
+    if (x > 0) return std.math.atan(y / x);
+    if (x < 0) return std.math.atan(y / x) + (if (y < 0) -x87_pi else x87_pi);
+    if (y > 0) return x87_pi_2;
+    if (y < 0) return -x87_pi_2;
+    return y;
+}
+
+fn x87BcdToF80(s: St, ins: *const Insn) Error!f80 {
+    const ea = eaOf(s, ins);
+    var v: u64 = 0;
+    var mul: u64 = 1;
+    for (0..9) |bi| {
+        const b = try common.readMem(s, ea + bi, 1, ins.pfx.seg);
+        v +%= (@as(u64, b & 0xf)) *% mul;
+        mul *%= 10;
+        v +%= (@as(u64, b >> 4)) *% mul;
+        mul *%= 10;
+    }
+    const sign = try common.readMem(s, ea + 9, 1, ins.pfx.seg);
+    const f: f80 = @floatFromInt(v);
+    return if (sign & 0x80 != 0) -f else f;
+}
+
+fn x87F80ToBcd(s: St, ins: *const Insn) Error!void {
+    const r = s.r;
+    const v = x87GetSrc(s, 0);
+    const ea = eaOf(s, ins);
+    var out: [10]u8 = @splat(0);
+    if (std.math.isNan(v) or std.math.isInf(v)) {
+        x87Exc(r, X87_IE);
+        out = .{ 0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff }; // indefinite (QNaN pattern)
+    } else {
+        const rv = x87RoundMode(r, v);
+        if (@abs(rv) >= 1e18) {
+            x87Exc(r, X87_IE);
+            out = .{ 0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff };
+        } else {
+            var iv: u64 = @intFromFloat(@abs(rv));
+            for (0..9) |bi| {
+                const lo: u8 = @intCast(iv % 10);
+                iv /= 10;
+                const hi: u8 = @intCast(iv % 10);
+                iv /= 10;
+                out[bi] = lo | (hi << 4);
+            }
+            if (x87Sign(v)) out[9] = 0x80;
+            if (rv != v) {
+                x87RoundC1(r, v, rv);
+                x87Exc(r, X87_PE);
+            }
+        }
+    }
+    for (0..10) |i| try common.writeMem(s, ea + i, 1, ins.pfx.seg, out[i]);
+    x87Pop(s.r);
+}
+
+fn x87Fprem(s: St, ieee: bool) void {
+    const r = s.r;
+    const a = x87GetSrc(s, 0);
+    const b = x87GetSrc(s, 1);
+    if (x87IsNan(a) or x87IsNan(b)) {
+        if (x87IsSnan(a) or x87IsSnan(b)) x87Exc(r, X87_IE);
+        x87Set(r, 0, x87Indefinite());
+        return;
+    }
+    if (b == 0 or std.math.isInf(a) or std.math.isInf(b)) {
+        x87Set(r, 0, x87Invalid(r));
+        return;
+    }
+    if (if (ieee) @abs(a) < @abs(b) / 2 else @abs(a) < @abs(b)) {
+        x87SetCC(r, false, false, false, false);
+        x87Set(r, 0, a);
+        return;
+    }
+    const q = if (ieee) x87RoundEven(a / b) else @trunc(a / b);
+    if (@abs(q) >= 0x1p63) {
+        // Incomplete reduction: C2=1, leave the dividend unchanged.
+        x87SetCC(r, false, false, true, false);
+        return;
+    }
+    const qf: f80 = q;
+    const res = a - qf * b;
+    const qi: i64 = @intFromFloat(q);
+    const aq: u64 = @bitCast(if (qi < 0) -qi else qi);
+    x87SetCC(r, (aq & 4) != 0, (aq & 1) != 0, false, (aq & 2) != 0);
+    x87Set(r, 0, res);
+}
+
+fn x87Fxtract(s: St) void {
+    const r = s.r;
+    const v = x87GetSrc(s, 0);
+    if (x87IsNan(v) or std.math.isInf(v)) {
+        x87Push(s, v);
+        x87Set(r, 1, v);
+        return;
+    }
+    if (v == 0) {
+        x87Exc(r, X87_ZE);
+        x87Push(s, v);
+        x87Set(r, 1, -std.math.inf(f80));
+        return;
+    }
+    const u: u80 = @bitCast(v);
+    var e: i32 = @as(i32, @as(u16, @truncate(u >> 64)) & 0x7fff) - 16383;
+    var sig: u64 = @as(u64, @truncate(u));
+    if (sig & (@as(u64, 1) << 63) == 0) {
+        const sh: u6 = @intCast(@clz(sig));
+        sig <<= sh;
+        e -= @as(i32, sh);
+    }
+    const frac_bits = u & (@as(u80, 1) << 79);
+    const mant: f80 = @bitCast(frac_bits | @as(u80, 16383) << 64 | @as(u80, sig));
+    x87Push(s, mant);
+    x87Set(r, 1, @floatFromInt(e));
+}
+
+fn fpuOp(s: St, ins: *const Insn) Error!Exit {
+    const r = s.r;
+    // Instruction/data pointers for FNSTENV/FSAVE (best effort: the exact
+    // values are addresses, so tests do not compare them across hosts).
+    r.fip = (s.r.rip -% ins.len) & 0xffff_ffff;
+    r.fop = @truncate(ins.raw & 0x7ff);
+    r.fdp = if (ins.mem) eaOf(s, ins) & 0xffff_ffff else 0;
+    switch (ins.fpu) {
+        .fld => {
+            const v = if (ins.mem) try x87LoadMem(s, ins) else x87GetSrc(s, @intCast(ins.rm & 7));
+            x87Push(s, v);
+        },
+        .fst => {
+            const v = x87GetSrc(s, 0);
+            if (ins.mem) try x87StoreMem(s, ins, v) else x87Set(r, @intCast(ins.rm & 7), v);
+        },
+        .fstp => {
+            const v = x87GetSrc(s, 0);
+            if (ins.mem) try x87StoreMem(s, ins, v) else x87Set(r, @intCast(ins.rm & 7), v);
+            x87Pop(r);
+        },
+        .fild => {
+            const v = try x87LoadMem(s, ins);
+            x87Push(s, v);
+        },
+        .fist, .fistp, .fisttp => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            const v = x87GetSrc(s, 0);
+            const iv = x87ToInt(r, v, ins.opsz * 8, ins.fpu == .fisttp);
+            try common.writeMem(s, eaOf(s, ins), ins.opsz, ins.pfx.seg, iv);
+            if (ins.fpu != .fist) x87Pop(r);
+        },
+        .fadd, .fsub, .fsubr, .fmul, .fdiv, .fdivr => {
+            const other = if (ins.mem) try x87LoadMem(s, ins) else x87GetSrc(s, @intCast(ins.rm & 7));
+            const a = x87GetSrc(s, 0);
+            if (ins.aux == 1) {
+                const dst: u3 = @intCast(ins.rm & 7);
+                const b = x87GetSrc(s, dst);
+                const z = switch (ins.fpu) {
+                    .fadd => x87Bin(r, b, a, .add),
+                    .fsub => x87Bin(r, b, a, .sub),
+                    .fsubr => x87Bin(r, a, b, .sub),
+                    .fmul => x87Bin(r, b, a, .mul),
+                    .fdiv => x87Bin(r, b, a, .div),
+                    .fdivr => x87Bin(r, a, b, .div),
+                    else => unreachable,
+                };
+                x87Set(r, dst, z);
+            } else {
+                const z = switch (ins.fpu) {
+                    .fadd => x87Bin(r, a, other, .add),
+                    .fsub => x87Bin(r, a, other, .sub),
+                    .fsubr => x87Bin(r, other, a, .sub),
+                    .fmul => x87Bin(r, a, other, .mul),
+                    .fdiv => x87Bin(r, a, other, .div),
+                    .fdivr => x87Bin(r, other, a, .div),
+                    else => unreachable,
+                };
+                x87Set(r, 0, z);
+            }
+        },
+        .fiadd, .fisub, .fisubr, .fimul, .fidiv, .fidivr => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            const other = try x87LoadMem(s, ins);
+            const a = x87GetSrc(s, 0);
+            const z = switch (ins.fpu) {
+                .fiadd => x87Bin(r, a, other, .add),
+                .fisub => x87Bin(r, a, other, .sub),
+                .fisubr => x87Bin(r, other, a, .sub),
+                .fimul => x87Bin(r, a, other, .mul),
+                .fidiv => x87Bin(r, a, other, .div),
+                .fidivr => x87Bin(r, other, a, .div),
+                else => unreachable,
+            };
+            x87Set(r, 0, z);
+        },
+        .faddp, .fmulp, .fsubp, .fsubrp, .fdivp, .fdivrp => {
+            const dst: u3 = @intCast(ins.rm & 7);
+            const b = x87GetSrc(s, dst);
+            const a = x87GetSrc(s, 0);
+            const z = switch (ins.fpu) {
+                .faddp => x87Bin(r, b, a, .add),
+                .fmulp => x87Bin(r, b, a, .mul),
+                .fsubp => x87Bin(r, b, a, .sub),
+                .fsubrp => x87Bin(r, a, b, .sub),
+                .fdivp => x87Bin(r, b, a, .div),
+                .fdivrp => x87Bin(r, a, b, .div),
+                else => unreachable,
+            };
+            x87Set(r, dst, z);
+            x87Pop(r);
+        },
+        .fcmov => {
+            if (x87Cond(r, ins.cc)) x87Set(r, 0, x87GetSrc(s, @intCast(ins.rm & 7)));
+        },
+        .fcom, .fcomp, .fucom, .fucomp => {
+            const other = if (ins.mem) try x87LoadMem(s, ins) else x87GetSrc(s, @intCast(ins.rm & 7));
+            const a = x87GetSrc(s, 0);
+            x87CompareOp(r, a, other, ins.fpu == .fcom or ins.fpu == .fcomp);
+            if (ins.fpu == .fcomp or ins.fpu == .fucomp) x87Pop(r);
+        },
+        .fcompp, .fucompp => {
+            const a = x87GetSrc(s, 0);
+            const b = x87GetSrc(s, 1);
+            x87CompareOp(r, a, b, ins.fpu == .fcompp);
+            x87Pop(r);
+            x87Pop(r);
+        },
+        .fucomi, .fcomi, .fucomip, .fcomip => {
+            const other = if (ins.mem) try x87LoadMem(s, ins) else x87GetSrc(s, @intCast(ins.rm & 7));
+            const a = x87GetSrc(s, 0);
+            x87CompareFlags(r, a, other, ins.fpu == .fcomi or ins.fpu == .fcomip);
+            if (ins.fpu == .fucomip or ins.fpu == .fcomip) x87Pop(r);
+        },
+        .ftst => x87CompareOp(r, x87GetSrc(s, 0), 0, true),
+        .fxam => {
+            if ((r.ftw >> @intCast(@as(u32, x87Phys(r, 0)) * 2)) & 3 == 3)
+                x87SetCC(r, false, false, false, true)
+            else
+                x87Exam(r, x87Get(r, 0));
+        },
+        .fldcw => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            r.fcw = @truncate(try common.readMem(s, eaOf(s, ins), 2, ins.pfx.seg));
+            x87UpdateES(r);
+        },
+        .fnstcw => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            try common.writeMem(s, eaOf(s, ins), 2, ins.pfx.seg, r.fcw);
+        },
+        .fnstsw => {
+            if (ins.mem) {
+                try common.writeMem(s, eaOf(s, ins), 2, ins.pfx.seg, r.fsw);
+            } else {
+                common.regWrite(r, 0, 2, ins.pfx.rex != 0, r.fsw);
+            }
+        },
+        .fninit => x87Init(r),
+        .fnclex => x87ClearExc(r),
+        .fchs, .fabs => {
+            var u: u80 = @bitCast(x87GetSrc(s, 0));
+            if (ins.fpu == .fchs) u ^= @as(u80, 1) << 79 else u &= ~(@as(u80, 1) << 79);
+            x87SetPhy(r, x87Phys(r, 0), @bitCast(u));
+        },
+        .fsqrt => {
+            const v = x87GetSrc(s, 0);
+            var res: f80 = undefined;
+            if (x87IsNan(v)) {
+                if (x87IsSnan(v)) x87Exc(r, X87_IE);
+                res = x87Quiet(v);
+            } else if (v < 0) {
+                res = x87Invalid(r);
+            } else {
+                if (x87IsDenorm(v)) x87Exc(r, X87_DE);
+                res = @sqrt(v);
+                x87SetC1(r, false);
+                if (x87SqrtInexact(v)) x87Exc(r, X87_PE);
+            }
+            x87Set(r, 0, res);
+        },
+        .frndint => {
+            const v = x87GetSrc(s, 0);
+            if (x87IsDenorm(v)) x87Exc(r, X87_DE);
+            const res = x87RoundMode(r, v);
+            if (!std.math.isNan(v) and !std.math.isInf(v)) {
+                x87SetC1(r, @abs(res) > @abs(v));
+                if (res != v) x87Exc(r, X87_PE);
+            }
+            x87Set(r, 0, res);
+        },
+        .fscale => {
+            const v = x87GetSrc(s, 0);
+            const e = x87GetSrc(s, 1);
+            var n: i32 = 0;
+            if (!std.math.isNan(e) and !std.math.isInf(e)) {
+                const t = @trunc(e);
+                if (t > 32767) n = 32767 else if (t < -32768) n = -32768 else n = @intFromFloat(t);
+            }
+            const res = std.math.scalbn(v, n);
+            if (std.math.isInf(res) and !std.math.isInf(v)) {
+                x87Exc(r, X87_OE | X87_PE);
+                x87SetC1(r, true);
+            } else if (x87IsDenorm(res)) {
+                x87Exc(r, X87_UE | X87_PE);
+                x87SetC1(r, true);
+            }
+            x87Set(r, 0, res);
+        },
+        .fxch => {
+            const i: u3 = @intCast(ins.rm & 7);
+            const a = x87GetSrc(s, 0);
+            const b = x87GetSrc(s, i);
+            x87Set(r, 0, b);
+            x87Set(r, i, a);
+        },
+        .ffree => x87SetTag(r, x87Phys(r, @intCast(ins.rm & 7)), 3),
+        .fnop => {},
+        .fdecstp => x87SetTop(r, (x87Top(r) -% 1) & 7),
+        .fincstp => x87SetTop(r, (x87Top(r) +% 1) & 7),
+        .fld1 => x87Push(s, 1),
+        .fldz => x87Push(s, 0),
+        .fldpi => x87Push(s, x87_pi),
+        .fldl2e => x87Push(s, @as(f80, 1.442695040888963407359924681001892137)),
+        .fldl2t => x87Push(s, @as(f80, 3.321928094887362347870319429489390176)),
+        .fldln2 => x87Push(s, x87_ln2),
+        .fldlg2 => x87Push(s, @as(f80, 0.301029995663981195213738894724493027)),
+        .fprem => x87Fprem(s, false),
+        .fprem1 => x87Fprem(s, true),
+        .fxtract => x87Fxtract(s),
+        .fbld => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            x87Push(s, try x87BcdToF80(s, ins));
+        },
+        .fbstp => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            try x87F80ToBcd(s, ins);
+        },
+        .fldenv => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            try x87ReadEnv(s, ins);
+        },
+        .fnstenv => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            try x87WriteEnv(s, ins);
+        },
+        .fsave => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            try x87WriteEnv(s, ins);
+            const base = eaOf(s, ins) + ins.opsz;
+            for (0..8) |i| {
+                const u: u80 = @bitCast(x87Get(r, @intCast(i)));
+                try common.writeMem(s, base + i * 10, 8, ins.pfx.seg, @truncate(u));
+                try common.writeMem(s, base + i * 10 + 8, 2, ins.pfx.seg, @truncate(u >> 64));
+            }
+            x87Init(r);
+        },
+        .frstor => {
+            if (!ins.mem) return common.ill(s, ins.raw);
+            try x87ReadEnv(s, ins);
+            const base = eaOf(s, ins) + ins.opsz;
+            const top = x87Top(r);
+            for (0..8) |i| {
+                const phys = (top +% @as(u3, @intCast(i))) & 7;
+                r.x87[phys][0] = try common.readMem(s, base + i * 10, 8, ins.pfx.seg);
+                r.x87[phys][1] = (try common.readMem(s, base + i * 10 + 8, 2, ins.pfx.seg)) & 0xffff;
+            }
+            r.ftw = @truncate(try common.readMem(s, eaOf(s, ins) + 8, 2, ins.pfx.seg));
+        },
+        .f2xm1 => {
+            const v = x87GetSrc(s, 0);
+            if (x87IsNan(v)) {
+                if (x87IsSnan(v)) x87Exc(r, X87_IE);
+                x87Set(r, 0, x87Quiet(v));
+            } else if (std.math.isInf(v)) {
+                x87Set(r, 0, x87Invalid(r));
+            } else {
+                const res = x87Exp2(v) - 1;
+                if (res != 0 and @abs(v) <= 1 and x87Exp2(v) != 1) x87Exc(r, X87_PE);
+                x87Set(r, 0, res);
+            }
+        },
+        .fyl2x, .fyl2xp1 => {
+            const y = x87GetSrc(s, 1);
+            const x = x87GetSrc(s, 0);
+            const arg = if (ins.fpu == .fyl2xp1) 1 + x else x;
+            var res: f80 = undefined;
+            if (x87IsNan(y) or x87IsNan(arg)) {
+                if (x87IsSnan(y) or x87IsSnan(arg)) x87Exc(r, X87_IE);
+                res = x87Quiet(if (x87IsNan(y)) y else arg);
+            } else if (arg < 0) {
+                res = x87Invalid(r);
+            } else if (arg == 0) {
+                res = if (y == 0) x87Invalid(r) else if (x87Sign(y)) std.math.inf(f80) else -std.math.inf(f80);
+            } else {
+                res = y * x87Log2(arg);
+                x87Exc(r, X87_PE);
+            }
+            x87Set(r, 1, res);
+            x87Pop(r);
+        },
+        .fsin, .fcos, .fsincos => {
+            const v = x87GetSrc(s, 0);
+            if (std.math.isInf(v)) {
+                x87Set(r, 0, x87Invalid(r));
+                return .next;
+            }
+            if (x87IsNan(v)) {
+                if (x87IsSnan(v)) x87Exc(r, X87_IE);
+                x87Set(r, 0, x87Quiet(v));
+                return .next;
+            }
+            const sc = x87SinCos(v);
+            x87Exc(r, X87_PE);
+            if (ins.fpu == .fsin) {
+                x87Set(r, 0, sc.sin);
+                x87SetC1(r, v != 0);
+            } else if (ins.fpu == .fcos) {
+                x87Set(r, 0, sc.cos);
+                x87SetC1(r, v != 0);
+            } else {
+                x87Push(s, sc.cos);
+                x87Set(r, 1, sc.sin);
+                x87SetC1(r, false);
+            }
+        },
+        .fptan => {
+            const v = x87GetSrc(s, 0);
+            if (std.math.isInf(v)) {
+                x87Set(r, 0, x87Invalid(r));
+                return .next;
+            }
+            if (x87IsNan(v)) {
+                if (x87IsSnan(v)) x87Exc(r, X87_IE);
+                x87Set(r, 0, x87Quiet(v));
+                return .next;
+            }
+            const sc = x87SinCos(v);
+            const t = sc.sin / sc.cos;
+            x87Exc(r, X87_PE);
+            x87Push(s, 1);
+            x87Set(r, 1, t);
+            x87SetC1(r, false);
+        },
+        .fpatan => {
+            const y = x87GetSrc(s, 1);
+            const x = x87GetSrc(s, 0);
+            if (x87IsNan(y) or x87IsNan(x) or std.math.isInf(y) or std.math.isInf(x)) {
+                if (x87IsSnan(y) or x87IsSnan(x)) x87Exc(r, X87_IE);
+            }
+            const res = x87Atan2(y, x);
+            x87Set(r, 1, res);
+            x87Pop(r);
+            x87SetC1(r, true);
+            x87Exc(r, X87_PE);
+        },
+    }
+    return .next;
 }

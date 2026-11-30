@@ -59,6 +59,8 @@ pub const Machine = struct {
         m.regs.ss = 0x2b;
         m.regs.eflags = 0x202;
         m.regs.mxcsr = 0x1f80;
+        m.regs.fcw = 0x037f;
+        m.regs.ftw = 0xffff;
         return m;
     }
     pub fn deinit(m: *Machine) void {
