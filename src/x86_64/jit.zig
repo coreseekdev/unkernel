@@ -96,6 +96,24 @@ fn f32Rm(r: *const Regs) u32 {
     };
 }
 
+fn denormF32N(bits: u32) bool {
+    const b = bits & 0x7fff_ffff;
+    return b -% 1 < 0x007f_ffff;
+}
+
+fn denormF64N(bits: u64) bool {
+    const b = bits & 0x7fff_ffff_ffff_ffff;
+    return b -% 1 < 0x000f_ffff_ffff_ffff;
+}
+
+fn nanF32N(bits: u32) bool {
+    return (bits & 0x7fff_ffff) > 0x7f80_0000;
+}
+
+fn nanF64N(bits: u64) bool {
+    return (bits & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000;
+}
+
 fn f32MinNarrow(a: f32, b: f32) f32 {
     if (std.math.isNan(a) or std.math.isNan(b)) return b;
     if (a == 0 and b == 0) return b;
@@ -139,14 +157,32 @@ pub export fn kw_x86_f32op(x: u64, op: u64, a: u64, b: u64) callconv(.c) u64 {
     const av: u32 = @truncate(a);
     const bv: u32 = @truncate(b);
     var out: u64 = 0;
+    // x86-only input-denormal sticky bit; the shared fpu has no DE flag.
+    const de = switch (op) {
+        NF.add, NF.sub, NF.mul, NF.min, NF.max => (denormF32N(av) or denormF32N(bv)) and !nanF32N(av) and !nanF32N(bv),
+        NF.div => (denormF32N(av) or denormF32N(bv)) and (bv & 0x7fff_ffff) != 0 and
+            !nanF32N(av) and !nanF32N(bv),
+        NF.sqrt, NF.ss2sd => denormF32N(av),
+        NF.sd2ss => denormF64N(a),
+        else => false,
+    };
+    if (de) r.mxcsr |= 0x02;
     switch (op) {
         NF.add => out = @as(u64, @as(u32, @bitCast(fpu.F32.add(@bitCast(av), @bitCast(bv), rm, &fl)))),
         NF.sub => out = @as(u64, @as(u32, @bitCast(fpu.F32.sub(@bitCast(av), @bitCast(bv), rm, &fl)))),
         NF.mul => out = @as(u64, @as(u32, @bitCast(fpu.F32.mul(@bitCast(av), @bitCast(bv), rm, &fl)))),
         NF.div => out = @as(u64, @as(u32, @bitCast(fpu.F32.div(@bitCast(av), @bitCast(bv), rm, &fl)))),
         NF.sqrt => out = @as(u64, @as(u32, @bitCast(fpu.F32.sqrt(@bitCast(av), rm, &fl)))),
-        NF.min => out = @as(u64, @as(u32, @bitCast(f32MinNarrow(@bitCast(av), @bitCast(bv))))),
-        NF.max => out = @as(u64, @as(u32, @bitCast(f32MaxNarrow(@bitCast(av), @bitCast(bv))))),
+        NF.min => {
+            out = @as(u64, @as(u32, @bitCast(f32MinNarrow(@bitCast(av), @bitCast(bv)))));
+            if (std.math.isNan(@as(f32, @bitCast(av))) or std.math.isNan(@as(f32, @bitCast(bv))))
+                r.mxcsr |= 0x01;
+        },
+        NF.max => {
+            out = @as(u64, @as(u32, @bitCast(f32MaxNarrow(@bitCast(av), @bitCast(bv)))));
+            if (std.math.isNan(@as(f32, @bitCast(av))) or std.math.isNan(@as(f32, @bitCast(bv))))
+                r.mxcsr |= 0x01;
+        },
         NF.si2ss => {
             const sv = a;
             out = @as(u64, @as(u32, @bitCast(fpu.F32.fromInt(sv >> 63 != 0, if (sv >> 63 != 0) 0 -% sv else sv, rm, &fl))));
