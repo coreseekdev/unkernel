@@ -303,10 +303,9 @@ fn blockDecode(s: c.St, pc: u64, host: u64, gen: u64) ?*BEntry {
     return e;
 }
 
-/// If `be` ends in a direct call, find the cached target block and ask the
-/// JIT whether it is a straight-line leaf ending in `ret`. Fills the
-/// BEntry's link candidate for the next compile; never decodes a block (so
-/// it cannot evict `be`).
+/// If `be` ends in a direct call or jmp, find the cached target block and
+/// ask the JIT for a supported prefix. Fills the BEntry's link candidate
+/// for the next compile; never decodes a block (so it cannot evict `be`).
 fn prepareLink(cpu: *Cpu, be: *BEntry) void {
     be.link = 0;
     be.link_jid = 0;
