@@ -496,11 +496,77 @@ re-measured). Correctness is not a benchmark decision; an
 fpu-integrated DE would remove duplicate exponent work but would touch
 the shared A64 path.
 
+### Stage 4j: compare IE, DAZ/FTZ, NaN scope (2026-11-30)
+
+**COMISS/UCOMISS/CMPSS IE.** Native matrix (all eight predicates, both
+operand orders, qNaN/sNaN, SS and SD):
+- COMISS/COMISD (signaling) set IE for any NaN; UCOMISS/UCOMISD (quiet)
+  set it only for sNaN.
+- CMPSS/CMPSD set IE for sNaN on every predicate and for qNaN only on
+  the signaling predicates 1,2,5,6 (0,3,4,7 are quiet). Legacy SSE
+  ignores imm8 bits 3/4.
+Implemented in `exec.zig`; the JIT does not translate compares. The
+denorm fixture's `cmpnan` covers all predicates/orders/SS+SD and matches
+the native oracle.
+
+**DAZ/FTZ.** Both are x86-only MXCSR modes; model them in `exec.zig` and
+the narrow helper, leaving `fpu.zig`/A64 untouched.
+- DAZ (bit 6): denormal source operands of arithmetic, compares and CVT
+  are replaced by signed zero; DE is suppressed; flags/results are those
+  of the zeroed operation (so 0/0 and 0*inf become invalid).
+- FTZ (bit 15): a denormal result of ADD/SUB/MUL/DIV/SQRT or CVTSD2SS
+  is flushed to signed zero and UE|PE are set, even for an exact
+  denormal. MIN/MAX do not flush (they select an operand); CVTSS2SD
+  produces a normal f64; CVT-to-int and compares have no float result.
+- FTZ keeps DE from a denormal input (DAZ=0); DAZ+FTZ zeroes inputs and
+  flushes normal-input denormal results.
+The native-oracle matrix covers both formats, all RC, DAZ/FTZ/both,
+zero/+-inf/NaN, sticky/clearing; native == interpreter == JIT.
+
+**Cost.** Callgrind scalar microbenchmark (5M/10M): pre-round 70.92,
+DAZ/FTZ 75.30 Ir/guest, **B/A 1.062** with the monomorphised
+DAZ=FTZ=0 fast path (the initial always-dynamic path was 1.159; moving
+the slow path out of line reduced it to 1.062). The residual is the
+per-call mode branch; the dynamic path runs only when a guest sets
+DAZ/FTZ. Cumulative DE+DAZ/FTZ over pre-DE is 65.13 -> 75.30 (1.156).
+This is the scalar worst case (7z's scalar share is tiny and was not
+separately re-measured); correctness is not a benchmark decision.
+
+**Packed.** Packed float remains inline wasm f32x4 (RNE, no MXCSR
+flags/RC/DAZ/FTZ). Exact packed behavior stays a decoded-tier project;
+this round does not change the packed JIT.
+
+**NaN payload scope.** In the qNaN/sNaN payload matrix (both operand
+orders, ADD/SUB/MUL/DIV/SQRT/MIN/MAX/CVT) the tier differs only in NaN
+payload/sign bits; flags and non-NaN results match, and MIN/MAX now set
+IE. An x86-only post-op wrapper is feasible: when the shared op returns
+a canonical NaN and a source is NaN, replace it with the quieted source
+payload according to the measured operand-order rules. It would add a
+per-op payload fix to the scalar hot path, needs a complete
+operand-order/both-NaN matrix, and would leave packed canonical, so it
+is scoped as a decoded-tier change rather than implemented this round.
+The denorm fixture canonicalizes NaN result payloads to keep the native
+oracle meaningful on everything else. Measured matrix (p = payload,
+q = quiet bit):
+
+| inputs | native result (ADD/MUL) | tier result | flags |
+|---|---|---|---|
+| qNaN(p), 1 | qNaN(p) | qNaN(0) | same (none) |
+| 1, qNaN(p) | qNaN(p) | qNaN(0) | same (none) |
+| sNaN(p), 1 | qNaN(p\|q) | qNaN(0) | IE both |
+| 1, sNaN(p) | qNaN(p\|q) | qNaN(0) | IE both |
+| MIN/MAX(qNaN,1) | 1 | 1 | IE both (fixed) |
+| MIN/MAX(1,qNaN) | qNaN(p) | qNaN(p) | IE both (fixed) |
+
+Both-NaN operand order still needs the full matrix before a wrapper is
+landed.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
 - **DE (input-denormal) sticky bit:** *done (Stage 4i)* with the x86-only
-  wrapper; fpu/A64 unchanged. DAZ/FTZ remain unmodeled.
+  wrapper; fpu/A64 unchanged. DAZ/FTZ are handled in Stage 4j for the
+  scalar tier (packed remains unmodeled).
 - **NaN payloads:** the tier canonicalizes NaNs to 0x7fc00000; hardware
   propagates the qNaN operand's payload (both orders) and quiets sNaN
   payloads. Measured: only the payload bits differ for ADD/SUB/MUL/DIV/
@@ -509,13 +575,15 @@ the shared A64 path.
   packed op to be consistent), so it is a deliberate large change; the
   denorm fixture canonicalizes payloads to keep the native oracle
   meaningful.
-- **COMISS/UCOMISS and CMPSS NaN flags:** COMISS (signaling) and CMPSS
-  predicate variants can set MXCSR.IE for qNaN/sNaN; the tier only sets
-  EFLAGS. Small but predicate-dependent; separate increment.
-- **Packed-float flags/rounding:** the tier uses plain wasm f32x4 (RNE,
-  no MXCSR flags) for ADDPS/...; hardware uses MXCSR.RC and sets sticky
-  flags. Exactness needs per-lane softfloat or a vector softfloat path,
-  which would erase the packed-float win. Decoded-tier project.
+- **COMISS/UCOMISS and CMPSS NaN flags:** *done (Stage 4j)* for the
+  scalar tier.
+- **DAZ/FTZ:** *done for the scalar tier and narrow helper (Stage 4j)*;
+  packed remains unmodeled with the packed-float project.
+- **Packed-float flags/rounding/DAZ/FTZ:** the tier uses plain wasm
+  f32x4 (RNE, no MXCSR flags/RC/DAZ/FTZ) for ADDPS/...; hardware uses
+  MXCSR.RC/flags/modes. Exactness needs per-lane softfloat or a vector
+  softfloat path, which would erase the packed-float win. Decoded-tier
+  project.
 
 ## 3. Decisions
 
@@ -692,10 +760,12 @@ rather than deepen chaining or chase per-op bytes.
   the narrow helper; native-checked, `cvtss2si-rdn` regression.
 - **Stage 4i (done):** x86-only DE sticky bit + scalar MIN/MAX NaN IE;
   native-oracle denormal fixture; A64/fpu untouched.
-- **Stage 4j:** NaN payload propagation (large, fpu-wide), COMISS/CMPSS
-  NaN flags (small/predicate), DAZ/FTZ modeling, and hardware-exact
-  packed flags as decoded-tier projects; more packed ops only with a
-  workload. Integer per-op tuning stays frozen.
+- **Stage 4j (done):** compare predicate IE, DAZ/FTZ for the scalar tier
+  and narrow helper, NaN-payload design/scope; native-oracle fixture.
+- **Stage 4k:** NaN payload propagation (x86-only post-op wrapper or an
+  fpu-wide change), packed-float flags/RC/DAZ/FTZ, and x87 edge cases as
+  decoded-tier projects; more packed ops only with a workload. Integer
+  per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 
