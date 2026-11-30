@@ -292,6 +292,8 @@ pub const Sse = enum(u8) {
     pextrw,
     pslldq,
     psrldq,
+    pshufb,
+    packusdw,
 };
 
 /// x87 sub-ops (the small set long double needs; the rest is #UD).
@@ -1083,9 +1085,26 @@ fn twoByte(d: *Dec) common.DecodeError!void {
             ins.op = .bswap;
             ins.rm = @as(u4, @intCast(op & 7)) | (ins.pfx.rexB() << 3);
         },
-        0x38, 0x3a => return common.invalid(d.s, d.raw),
+        0x38 => try sseOp38(d),
+        0x3a => return common.invalid(d.s, d.raw),
         0x10...0x17, 0x28...0x2f, 0x50...0x76, 0x7e, 0x7f, 0xc2, 0xc4...0xc6, 0xd0...0xff => try sseOp(d, op),
         else => {},
+    }
+}
+
+/// Minimal 0F 38 (SSSE3/SSE4) map: only the ops the x86-64 JIT/workload
+/// needs. The 66 prefix is mandatory for these forms.
+fn sseOp38(d: *Dec) common.DecodeError!void {
+    const ins = d.ins;
+    const op = try d.byte();
+    if (!ins.pfx.opsz16) return common.invalid(d.s, d.raw);
+    ins.op = .sse;
+    ins.opsz = 0;
+    try d.modrm();
+    switch (op) {
+        0x00 => ins.sse = .pshufb,
+        0x2b => ins.sse = .packusdw,
+        else => return common.invalid(d.s, d.raw),
     }
 }
 
