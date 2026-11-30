@@ -231,6 +231,39 @@ at stage 1; +1,757 instructions move from interpreted to compiled), so
 the real-workload Tot cannot attribute the change. The SSE2 workload is
 the driver; the synthetic gap is real (3.6x paired, 18.6x eager).
 
+### Stage 4c: 0F 38 decode + demanded SSE2/SSSE3 (2026-11-30)
+
+The real SSE workload was extended with register-count shifts,
+PMINUB/PMAXUB/PMINSW/PMAXSW, PADDUSB/PADDSW/PSUBUSB/PSUBSW,
+PACKSSWB/PACKUSWB/PACKSSDW/PACKUSDW, PMULLW/PMULUDQ/PMADDWD, and
+PSHUFB. It retires **339,994,557** instructions. Interpreter 9.1s
+(37.4 MIPS); eager stage-3 JIT 0.59s (**572 MIPS, ~15x**), 100%
+compiled, exact. Pinned paired stage-2 -> stage-3: median **0.259**
+(0.252-0.278, 3.9x), outside noise.
+
+The decoded tier gained a **minimal 0F 38 map**: PSHUFB (0x00) and
+PACKUSDW (0x2B), with interpreter semantics. PSHUFB was previously
+unrunnable because the whole 0F 38 map was rejected; it is now
+available. Two interpreter exactness fixes came with it: PACKUSWB /
+PACKUSDW clamp the signed input to [0, 255/65535] (wasm `narrow_u`
+takes unsigned input), and PMADDWD uses wrapping 32-bit addition.
+
+JIT behind `simd_ok`: register-count shifts (count = low 32 bits,
+zero/sign fill at or above the lane width); min/max; saturating
+add/sub; all four packs (unsigned packs pre-clamp with `max_s 0`);
+PMULLW (`i16x8.mul`), PMADDWD (`i32x4.dot_i16x8_s`, 0xBA), PMULUDQ
+(scalar lane-0/lane-2 64-bit products); PSHUFB (`i8x16.swizzle` with
+the source masked by 0x8f, giving x86's high-bit zero rule). Float FP
+(ADDPS/MULPS/DIVPS) remains out: the interpreter's softfloat/MXCSR
+rounding, exception and NaN semantics are not reproduced.
+
+E2E is exact for each family (register shifts including above-width
+counts, min/max, saturation edges, pack sign/zero, PMADDWD overflow,
+PMULUDQ, PSHUFB high-bit/above-15 indices) and for the full
+`test/x86-64-ssebench.c` fixture, which the e2e compiles and runs with
+exact retired counts/status. 7-Zip 4G md10/18/20 still compile 48 SSE
+instructions, so its Tot cannot attribute the stage.
+
 ## 3. Decisions
 
 ### D1 - Execution model: single-block modules + one direct edge
@@ -389,9 +422,11 @@ rather than deepen chaining or chase per-op bytes.
 - **Stage 4b (done):** real SSE2 workload drove the second subset
   (packed ALU/compare, immediate shifts, unpack, PSHUFD/LW/HW, MOVSS/
   MOVSD); exact, paired 0.281 on the real workload.
-- **Stage 4c:** register-count shifts and a second real workload (float)
-  only after an exact softfloat/MXCSR plan; PSHUFB only after the
-  decoded tier supports `0F 38`. Integer per-op tuning stays frozen.
+- **Stage 4c (done):** minimal 0F 38 decode (PSHUFB/PACKUSDW), the
+  demanded SSE2/SSSE3 subset, and the real workload; paired 0.259.
+- **Stage 4d:** only with a real workload that needs them: more SSSE3
+  (PHADD*/PMADDUBSW/PSIGN*) or float FP after an exact softfloat/MXCSR
+  plan. Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 

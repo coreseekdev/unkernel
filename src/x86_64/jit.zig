@@ -915,10 +915,8 @@ pub fn supported(ins: *const Insn) bool {
         .sse => blk: {
             if (!simd_ok) break :blk false;
             break :blk switch (ins.sse) {
-                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw => true,
-                // Only the immediate-count forms (aux = 2); register-count
-                // shifts hand back for now.
-                .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => ins.aux == 2,
+                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw, .pshufb, .pminub, .pmaxub, .pminsw, .pmaxsw, .paddusb, .paddsw, .psubusb, .psubsw, .packsswb, .packuswb, .packssdw, .packusdw, .pmullw, .pmuludq, .pmaddwd => true,
+                .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => true,
                 .lddqu => ins.mem,
                 else => false,
             };
@@ -1961,6 +1959,168 @@ fn emitSseMovScalar(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     }
 }
 
+const mask8f = [16]u8{ 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f, 0x8f };
+
+fn emitSsePshufb(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const dst = ins.reg;
+    e.get(xmmLocal(dst));
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&mask8f);
+    e.op(0xfd);
+    e.uleb(0x4e); // v128.and
+    e.op(0xfd);
+    e.uleb(0x0e); // i8x16.swizzle
+    e.set(xmmLocal(dst));
+}
+
+fn emitSsePmuludq(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const dst = ins.reg;
+    const src = ins.rm;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+        e.set(l_vtmp);
+    }
+    // prod0 = (u64)(u32)dst[0] * (u64)(u32)src[0]
+    e.get(xmmLocal(dst));
+    e.op(0xfd);
+    e.uleb(0x1b); // i32x4.extract_lane
+    e.op(0);
+    e.op(W.i64_ext_u);
+    e.set(l_t0);
+    if (ins.mem) e.get(l_vtmp) else e.get(xmmLocal(src));
+    e.op(0xfd);
+    e.uleb(0x1b);
+    e.op(0);
+    e.op(W.i64_ext_u);
+    e.get(l_t0);
+    e.op(W.i64_mul);
+    e.set(l_t1);
+    // prod1 = dst[2] * src[2]
+    e.get(xmmLocal(dst));
+    e.op(0xfd);
+    e.uleb(0x1b);
+    e.op(2);
+    e.op(W.i64_ext_u);
+    e.set(l_t0);
+    if (ins.mem) e.get(l_vtmp) else e.get(xmmLocal(src));
+    e.op(0xfd);
+    e.uleb(0x1b);
+    e.op(2);
+    e.op(W.i64_ext_u);
+    e.get(l_t0);
+    e.op(W.i64_mul);
+    e.set(l_t0);
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.get(l_t1);
+    e.op(0xfd);
+    e.uleb(0x1e); // i64x2.replace_lane
+    e.op(0);
+    e.get(l_t0);
+    e.op(0xfd);
+    e.uleb(0x1e);
+    e.op(1);
+    e.set(xmmLocal(dst));
+}
+
+fn emitSseShiftReg(e: *Emit, ins: *const Insn, pc: u64, next: u64, width: u8, sub: u32, sar_sub: u32, sar: bool) void {
+    const dst = ins.reg;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0x1b); // i32x4.extract_lane 0 (interpreter truncates b[0] to u32)
+    e.op(0);
+    e.op(W.i64_ext_u);
+    e.set(l_t0);
+    e.get(l_t0);
+    e.k64(width);
+    e.op(W.i64_lt_u);
+    e.open(W.@"if", W.void_t);
+    e.get(xmmLocal(dst));
+    e.get(l_t0);
+    e.op(W.i32_wrap);
+    e.op(0xfd);
+    e.uleb(if (sar) sar_sub else sub);
+    e.set(xmmLocal(dst));
+    e.op(W.@"else");
+    if (sar) {
+        e.get(xmmLocal(dst));
+        e.k32(@intCast(width - 1));
+        e.op(0xfd);
+        e.uleb(sar_sub);
+    } else {
+        e.op(0xfd);
+        e.uleb(0x0c);
+        e.ops(&zero16);
+    }
+    e.set(xmmLocal(dst));
+    e.close();
+}
+
+/// PACKUSWB: x86 clamps the signed words to [0,255]; wasm narrow_u is
+/// unsigned, so clamp negatives to zero first.
+fn emitSsePackUsWb(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    e.get(xmmLocal(ins.reg));
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.op(0xfd);
+    e.uleb(0x98); // i16x8.max_s
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.op(0xfd);
+    e.uleb(0x98);
+    e.op(0xfd);
+    e.uleb(0x66); // i8x16.narrow_i16x8_u
+    e.set(xmmLocal(ins.reg));
+}
+
+/// PACKUSDW: signed dwords clamp to [0,65535] before the unsigned narrow.
+fn emitSsePackUsDw(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    e.get(xmmLocal(ins.reg));
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.op(0xfd);
+    e.uleb(0xb8); // i32x4.max_s
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.op(0xfd);
+    e.uleb(0xb8);
+    e.op(0xfd);
+    e.uleb(0x86); // i16x8.narrow_i32x4_u
+    e.set(xmmLocal(ins.reg));
+}
+
 fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const dst = ins.reg;
     const src = ins.rm;
@@ -2024,14 +2184,30 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .pshufd => emitSseShuffleSelf(e, ins, pc, next, pshufdMask(@truncate(ins.imm))),
         .pshuflw => emitSseShuffleSelf(e, ins, pc, next, pshuflwMask(@truncate(ins.imm))),
         .pshufhw => emitSseShuffleSelf(e, ins, pc, next, pshufhwMask(@truncate(ins.imm))),
-        .psllw => emitSseShiftImm(e, ins, 16, 0x8b, 0, false),
-        .psrlw => emitSseShiftImm(e, ins, 16, 0x8d, 0, false),
-        .psraw => emitSseShiftImm(e, ins, 16, 0, 0x8c, true),
-        .pslld => emitSseShiftImm(e, ins, 32, 0xab, 0, false),
-        .psrld => emitSseShiftImm(e, ins, 32, 0xad, 0, false),
-        .psrad => emitSseShiftImm(e, ins, 32, 0, 0xac, true),
-        .psllq => emitSseShiftImm(e, ins, 64, 0xcb, 0, false),
-        .psrlq => emitSseShiftImm(e, ins, 64, 0xcd, 0, false),
+        .psllw => if (ins.aux == 2) emitSseShiftImm(e, ins, 16, 0x8b, 0, false) else emitSseShiftReg(e, ins, pc, next, 16, 0x8b, 0, false),
+        .psrlw => if (ins.aux == 2) emitSseShiftImm(e, ins, 16, 0x8d, 0, false) else emitSseShiftReg(e, ins, pc, next, 16, 0x8d, 0, false),
+        .psraw => if (ins.aux == 2) emitSseShiftImm(e, ins, 16, 0, 0x8c, true) else emitSseShiftReg(e, ins, pc, next, 16, 0, 0x8c, true),
+        .pslld => if (ins.aux == 2) emitSseShiftImm(e, ins, 32, 0xab, 0, false) else emitSseShiftReg(e, ins, pc, next, 32, 0xab, 0, false),
+        .psrld => if (ins.aux == 2) emitSseShiftImm(e, ins, 32, 0xad, 0, false) else emitSseShiftReg(e, ins, pc, next, 32, 0xad, 0, false),
+        .psrad => if (ins.aux == 2) emitSseShiftImm(e, ins, 32, 0, 0xac, true) else emitSseShiftReg(e, ins, pc, next, 32, 0, 0xac, true),
+        .psllq => if (ins.aux == 2) emitSseShiftImm(e, ins, 64, 0xcb, 0, false) else emitSseShiftReg(e, ins, pc, next, 64, 0xcb, 0, false),
+        .psrlq => if (ins.aux == 2) emitSseShiftImm(e, ins, 64, 0xcd, 0, false) else emitSseShiftReg(e, ins, pc, next, 64, 0xcd, 0, false),
+        .pshufb => emitSsePshufb(e, ins, pc, next),
+        .pmuludq => emitSsePmuludq(e, ins, pc, next),
+        .pminub => emitSseBinary(e, ins, pc, next, 0x77),
+        .pmaxub => emitSseBinary(e, ins, pc, next, 0x79),
+        .pminsw => emitSseBinary(e, ins, pc, next, 0x96),
+        .pmaxsw => emitSseBinary(e, ins, pc, next, 0x98),
+        .paddusb => emitSseBinary(e, ins, pc, next, 0x70),
+        .paddsw => emitSseBinary(e, ins, pc, next, 0x8f),
+        .psubusb => emitSseBinary(e, ins, pc, next, 0x73),
+        .psubsw => emitSseBinary(e, ins, pc, next, 0x92),
+        .pmullw => emitSseBinary(e, ins, pc, next, 0x95),
+        .pmaddwd => emitSseBinary(e, ins, pc, next, 0xba),
+        .packsswb => emitSseBinary(e, ins, pc, next, 0x65),
+        .packuswb => emitSsePackUsWb(e, ins, pc, next),
+        .packssdw => emitSseBinary(e, ins, pc, next, 0x85),
+        .packusdw => emitSsePackUsDw(e, ins, pc, next),
         else => unreachable,
     }
 }
@@ -3157,6 +3333,22 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 .punpckhwd,
                 .punpckhdq,
                 .punpckhqdq,
+                .pshufb,
+                .pminub,
+                .pmaxub,
+                .pminsw,
+                .pmaxsw,
+                .paddusb,
+                .paddsw,
+                .psubusb,
+                .psubsw,
+                .packsswb,
+                .packuswb,
+                .packssdw,
+                .packusdw,
+                .pmullw,
+                .pmuludq,
+                .pmaddwd,
                 => {
                     xmm_r |= @as(u16, 1) << x;
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
@@ -3170,6 +3362,10 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                     if (ins.aux == 2) {
                         xmm_r |= @as(u16, 1) << y; // destination is ModRM.rm
                         xmm_w |= @as(u16, 1) << y;
+                    } else {
+                        xmm_r |= @as(u16, 1) << x;
+                        xmm_w |= @as(u16, 1) << x;
+                        if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     }
                 },
                 else => {},

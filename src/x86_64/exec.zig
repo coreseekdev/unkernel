@@ -1049,7 +1049,6 @@ fn stringOp(s: St, ins: *const Insn) Error!Exit {
     return .next;
 }
 
-
 /// A REP MOVS fast step copies up to one page (a multiple of eight bytes and
 /// of the element size). The whole step is inside pages the TLBs already map
 /// and no store in it can hit decoded code, so it cannot fault and it keeps
@@ -1975,12 +1974,19 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
         .pcmpgtb, .pcmpgtw, .pcmpgtd => {
             dst.* = packCompare(ins.sse, dst.*, try sseSrc(s, ins), true);
         },
-        .pmullw, .pmulhw, .pmulhuw, .pmuludq, .pmaddwd, .psadbw, .pavgb, .pavgw, .pminub, .pminsw, .pmaxub, .pmaxsw, .packsswb, .packssdw, .packuswb, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => {
+        .pmullw, .pmulhw, .pmulhuw, .pmuludq, .pmaddwd, .psadbw, .pavgb, .pavgw, .pminub, .pminsw, .pmaxub, .pmaxsw, .packsswb, .packssdw, .packuswb, .packusdw, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => {
             const v = try packMisc(s, ins, dst.*);
             // The shift-by-immediate forms (0x71..0x73) name their register
             // in ModRM.rm and use reg as the opcode extension: packMisc has
             // written it already, and writing reg here would clobber it.
             if (ins.aux != 2) dst.* = v;
+        },
+        .pshufb => {
+            const a = u8s(dst.*);
+            const b = u8s(try sseSrc(s, ins));
+            var r: [16]u8 = undefined;
+            inline for (0..16) |i| r[i] = if (b[i] & 0x80 != 0) 0 else a[b[i] & 0x0f];
+            dst.* = fromU8s(r);
         },
         .pand => {
             const b = try sseSrc(s, ins);
@@ -2200,7 +2206,7 @@ fn packMisc(s: St, ins: *const Insn, a: Vec) Error!Vec {
             const x: [8]i16 = @bitCast(a);
             const y: [8]i16 = @bitCast(b);
             var r: [4]i32 = undefined;
-            inline for (0..4) |i| r[i] = @as(i32, x[2 * i]) * y[2 * i] + @as(i32, x[2 * i + 1]) * y[2 * i + 1];
+            inline for (0..4) |i| r[i] = @as(i32, x[2 * i]) *% y[2 * i] +% @as(i32, x[2 * i + 1]) *% y[2 * i + 1];
             return @bitCast(r);
         },
         .psadbw => {
@@ -2255,6 +2261,16 @@ fn packMisc(s: St, ins: *const Insn, a: Vec) Error!Vec {
             inline for (0..4) |i| r[i] = satI16(x[i]);
             inline for (0..4) |i| r[4 + i] = satI16(y[i]);
             return @bitCast(r);
+        },
+        .packusdw => {
+            const x: [4]i32 = @bitCast(a);
+            const y: [4]i32 = @bitCast(b);
+            var r: [8]u16 = undefined;
+            inline for (0..4) |i| {
+                r[i] = @intCast(std.math.clamp(x[i], 0, 65535));
+                r[4 + i] = @intCast(std.math.clamp(y[i], 0, 65535));
+            }
+            return fromU16s(r);
         },
         .packuswb => {
             const x: [8]i16 = @bitCast(a);

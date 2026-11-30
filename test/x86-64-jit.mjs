@@ -870,6 +870,147 @@ function sseScalarCode() {
   return b;
 }
 
+// Register-count shifts, including counts at/above the lane width.
+function sseRShiftCode(n) {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(8, 0); movabs(15, n);
+  u8(0x48); u8(0x83); u8(0xec); u8(0x80);
+  u8(0x48); u8(0x83); u8(0xe4); u8(0xf0);
+  movabs(0, 0x1122334455667788n);
+  u8(0x48); u8(0x89); u8(0x04); u8(0x24);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x08);
+  for (const [off, v] of [[16, 3], [32, 17], [48, 33], [64, 65]]) {
+    movabs(0, BigInt(v)); u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(off);
+  }
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x04); u8(0x24);
+  const loop = b.length;
+  const sh = (a) => { for (const v of a) u8(v); };
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x4c); u8(0x24); u8(0x10); // xmm1 = count 3
+  sh([0x66,0x0f,0xf1,0xc1]); sh([0x66,0x0f,0xd2,0xc1]); sh([0x66,0x0f,0xe1,0xc1]);
+  sh([0x66,0x0f,0xf3,0xc1]); sh([0x66,0x0f,0xd1,0xc1]); sh([0x66,0x0f,0xe2,0xc1]);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x4c); u8(0x24); u8(0x20); // count 17
+  sh([0x66,0x0f,0xf1,0xc1]); sh([0x66,0x0f,0xe1,0xc1]); sh([0x66,0x0f,0xd1,0xc1]);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x4c); u8(0x24); u8(0x30); // count 33
+  sh([0x66,0x0f,0xd2,0xc1]); sh([0x66,0x0f,0xe2,0xc1]);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x4c); u8(0x24); u8(0x40); // count 65
+  sh([0x66,0x0f,0xf3,0xc1]);
+  u8(0xf3); u8(0x0f); u8(0x7f); u8(0x44); u8(0x24); u8(0x50);
+  u8(0x48); u8(0x8b); u8(0x44); u8(0x24); u8(0x50);
+  u8(0x49); u8(0x01); u8(0xc0);
+  u8(0x49); u8(0x83); u8(0xef); u8(1);
+  u8(0x49); u8(0x83); u8(0xff); u8(0);
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loop - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60); u8(0x0f); u8(0x05);
+  return b;
+}
+
+// Min/max and saturating packed add/sub, register and m128.
+function sseAluExtCode(n) {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(8, 0); movabs(15, n);
+  u8(0x48); u8(0x83); u8(0xec); u8(0x80);
+  u8(0x48); u8(0x83); u8(0xe4); u8(0xf0);
+  movabs(0, 0x80007fff80007fffn);
+  u8(0x48); u8(0x89); u8(0x04); u8(0x24);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x08);
+  movabs(0, 0x7f0180fe7f0280fdn);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x10);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x18);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x04); u8(0x24);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x4c); u8(0x24); u8(0x10);
+  const loop = b.length;
+  const sh = (a) => { for (const v of a) u8(v); };
+  sh([0x66,0x0f,0xda,0xc1]); sh([0x66,0x0f,0xde,0xc1]);
+  sh([0x66,0x0f,0xea,0xc1]); sh([0x66,0x0f,0xee,0xc1]);
+  sh([0x66,0x0f,0xdc,0xc1]); sh([0x66,0x0f,0xed,0xc1]);
+  sh([0x66,0x0f,0xd8,0xc1]); sh([0x66,0x0f,0xe9,0xc1]);
+  sh([0x66,0x0f,0xda,0x44,0x24,0x10]); sh([0x66,0x0f,0xed,0x44,0x24,0x10]);
+  u8(0xf3); u8(0x0f); u8(0x7f); u8(0x44); u8(0x24); u8(0x20);
+  u8(0x48); u8(0x8b); u8(0x44); u8(0x24); u8(0x20);
+  u8(0x49); u8(0x01); u8(0xc0);
+  u8(0x49); u8(0x83); u8(0xef); u8(1);
+  u8(0x49); u8(0x83); u8(0xff); u8(0);
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loop - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60); u8(0x0f); u8(0x05);
+  return b;
+}
+
+// PACK and multiply families (including pmaddwd overflow and pmuludq).
+function ssePackMulCode(n, kind = 0) {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(8, 0); movabs(15, n);
+  u8(0x48); u8(0x83); u8(0xec); u8(0x80);
+  u8(0x48); u8(0x83); u8(0xe4); u8(0xf0);
+  movabs(0, 0x80007fff80007fffn);
+  u8(0x48); u8(0x89); u8(0x04); u8(0x24);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x08);
+  movabs(0, 0x0002000100040003n);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x10);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x18);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x04); u8(0x24);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x4c); u8(0x24); u8(0x10);
+  const loop = b.length;
+  const sh = (a) => { for (const v of a) u8(v); };
+  if (kind === 0 || kind === 1 || kind === 3) sh([0x66,0x0f,0x63,0xc1]); // packsswb
+  if (kind === 0 || kind === 1 || kind === 4) sh([0x66,0x0f,0x67,0xc1]); // packuswb
+  if (kind === 0 || kind === 1 || kind === 5) sh([0x66,0x0f,0x6b,0xc1]); // packssdw
+  if (kind === 0 || kind === 1 || kind === 6) sh([0x66,0x0f,0x38,0x2b,0xc1]); // packusdw
+  if (kind === 0 || kind === 2) {
+    sh([0x66,0x0f,0xd5,0xc1]); // pmullw
+    sh([0x66,0x0f,0xf4,0xc1]); // pmuludq
+    sh([0x66,0x0f,0xf5,0xc1]); // pmaddwd
+  }
+  u8(0xf3); u8(0x0f); u8(0x7f); u8(0x44); u8(0x24); u8(0x20);
+  u8(0x48); u8(0x8b); u8(0x44); u8(0x24); u8(0x20);
+  u8(0x49); u8(0x01); u8(0xc0);
+  u8(0x49); u8(0x83); u8(0xef); u8(1);
+  u8(0x49); u8(0x83); u8(0xff); u8(0);
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loop - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60); u8(0x0f); u8(0x05);
+  return b;
+}
+
+// PSHUFB with high-bit zeroing and indices above 15.
+function ssePshufbCode(n) {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(8, 0); movabs(15, n);
+  u8(0x48); u8(0x83); u8(0xec); u8(0x80);
+  u8(0x48); u8(0x83); u8(0xe4); u8(0xf0);
+  movabs(0, 0x1122334455667788n);
+  u8(0x48); u8(0x89); u8(0x04); u8(0x24);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x08);
+  // mask bytes: 03 02 01 00 80 84 8f 0f 10 1f 20 7f 05 06 07 08
+  movabs(0, 0x0f8f848000010203n);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x10);
+  movabs(0, 0x080706057f201f10n);
+  u8(0x48); u8(0x89); u8(0x44); u8(0x24); u8(0x18);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x04); u8(0x24);
+  u8(0xf3); u8(0x0f); u8(0x6f); u8(0x4c); u8(0x24); u8(0x10);
+  const loop = b.length;
+  u8(0x66); u8(0x0f); u8(0x38); u8(0x00); u8(0xc1); // pshufb xmm0,xmm1
+  u8(0x66); u8(0x0f); u8(0x38); u8(0x00); u8(0x44); u8(0x24); u8(0x10); // pshufb xmm0,[rsp+16]
+  u8(0xf3); u8(0x0f); u8(0x7f); u8(0x44); u8(0x24); u8(0x20);
+  u8(0x48); u8(0x8b); u8(0x44); u8(0x24); u8(0x20);
+  u8(0x49); u8(0x01); u8(0xc0);
+  u8(0x49); u8(0x83); u8(0xef); u8(1);
+  u8(0x49); u8(0x83); u8(0xff); u8(0);
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loop - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7);
+  movabs(0, 60); u8(0x0f); u8(0x05);
+  return b;
+}
+
 // Predicate-only flag cases: SETcc/CMOVcc followed by a full flag writer,
 // and a forward JZ whose both successors begin with full flag writers.
 function flagSafeCode(n) {
@@ -1108,6 +1249,14 @@ await measure("ssealu", sseIntAluCode(200_001), null, null, { printStats: true }
 await measure("sseshift", sseShiftCode(200_001), null, null, { printStats: true });
 await measure("sseshuf", sseShuffleCode(200_001), null, null, { printStats: true });
 await measure("ssescalar", sseScalarCode(), null, null, { printStats: true });
+await measure("ssershift", sseRShiftCode(200_001), null, null, { printStats: true });
+await measure("ssealuext", sseAluExtCode(200_001), null, null, { printStats: true });
+await measure("ssemulonly", ssePackMulCode(200_001, 2), null, null, { printStats: true });
+await measure("ssepacksswb", ssePackMulCode(200_001, 3), null, null, { printStats: true });
+await measure("ssepackuswb", ssePackMulCode(200_001, 4), null, null, { printStats: true });
+await measure("ssepackssdw", ssePackMulCode(200_001, 5), null, null, { printStats: true });
+await measure("ssepackusdw", ssePackMulCode(200_001, 6), null, null, { printStats: true });
+await measure("ssepshufb", ssePshufbCode(200_001), null, null, { printStats: true });
 
 // Stage 3 readiness: a self-contained v128 module compiled through the same
 // host path. It declares one v128 local and uses v128.const/xor/extract.
@@ -1132,6 +1281,40 @@ if (sp === null) {
 } else {
   console.error(`x86_64-jit simd probe: FAILED (0x${sp.toString(16)})`);
   failed++;
+}
+
+// Real SSE2 workload (test/x86-64-ssebench.c), compiled here so the e2e
+// exercises the full JIT path with exact retired counts and status.
+async function measureElf(name, elfPath) {
+  const interp = await runWasm(elfPath, { jit: false, flags: 1 });
+  const jitted = await runWasm(elfPath, { jit: true, flags: 1, eager: true });
+  const stat = (s, key) => {
+    const m = s.match(new RegExp(`${key}=([0-9]+)`));
+    return m ? Number(m[1]) : 0;
+  };
+  const ii = stat(interp.err, "instret");
+  const ji = stat(jitted.err, "instret");
+  const share = jitted.stats
+    ? (100 * Number(jitted.stats.compiled_insns) / Number(jitted.stats.compiled_insns + jitted.stats.interpreted_insns)).toFixed(1)
+    : "?";
+  console.log(`${name}: interpreter status=${interp.status} insns=${ii.toLocaleString()} (${(ii / interp.ms / 1000).toFixed(1)} MIPS)`);
+  console.log(`  jit: status=${jitted.status} insns=${ji.toLocaleString()} (${(ji / jitted.ms / 1000).toFixed(1)} MIPS), ${share}% compiled`);
+  const ok = jitted.status === interp.status && ji === ii && jitted.jit.errors.length === 0 && jitted.jit.compiles > 0;
+  if (ok) console.log(`x86_64-jit ${name}: ok`);
+  else {
+    console.error(`x86_64-jit ${name}: FAILED (interp status=${interp.status}, jit status=${jitted.status}, interp insns=${ii}, jit insns=${ji}, errors=${jitted.jit.errors.join("; ")})`);
+    failed++;
+  }
+}
+const benchSrc = join(import.meta.dirname, "x86-64-ssebench.c");
+const benchOut = join(prefix, "x86_64", "ssebench");
+const cc = spawnSync("zig-0.16", ["cc", "-target", "x86_64-linux-musl", "-static", "-O2", "-msse4.1",
+  "-fno-tree-vectorize", "-fno-slp-vectorize", "-DROUNDS=500", benchSrc, "-o", benchOut], { encoding: "utf8" });
+if (cc.status !== 0) {
+  console.error(`x86_64-jit ssebench: build FAILED\n${cc.stderr ?? ""}`);
+  failed++;
+} else {
+  await measureElf("ssebench", benchOut);
 }
 
 process.exit(failed === 0 ? 0 : 1);
