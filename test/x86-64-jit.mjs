@@ -513,6 +513,30 @@ function shiftFlagsCode(n) {
   return b;
 }
 
+// SHL by CL with CL == 0: the flags (here ZF from CMP) must be unchanged.
+function shiftZeroCode(n) {
+  const { b, u8, u32, movabs } = codeBuilder();
+  movabs(0, 0);
+  movabs(15, n);
+  u8(0x31); u8(0xc9); // xor ecx,ecx
+  const loopAt = b.length;
+  u8(0xb8); u32(0x1234); // mov eax,0x1234
+  u8(0x3d); u32(0x1234); // cmp eax,0x1234
+  u8(0xd3); u8(0xe0); // shl eax,cl
+  u8(0x0f); u8(0x94); u8(0xc2); // setz dl
+  u8(0x44); u8(0x0f); u8(0xb6); u8(0xca); // movzx r9d,dl
+  u8(0x4d); u8(0x01); u8(0xc8); // add r8,r9
+  u8(0x49); u8(0x83); u8(0xef); u8(1); // sub r15,1
+  u8(0x49); u8(0x83); u8(0xff); u8(0); // cmp r15,0
+  u8(0x0f); u8(0x85); const jp = b.length; u8(0); u8(0); u8(0); u8(0);
+  const d = loopAt - (jp + 4);
+  for (let i = 0; i < 4; i++) b[jp + i] = (d >> (8 * i)) & 0xff;
+  u8(0x4c); u8(0x89); u8(0xc7); // mov rdi,r8
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+
 // A direct jmp whose target block is hot: the jmp falls through into the
 // checked linked successor, so the two-block loop runs in one module.
 function jmpChainCode(n) {
@@ -665,6 +689,7 @@ await measure("call", callCode(5_000_001), 5_000_001 & 0xff, 5 + callPerIter * 5
 await measure("imul", imulCode(), null, null, { printStats: true });
 await measure("bits", bitsCode(), null, null, { printStats: true });
 await measure("rot", rotCode(200_000), null, 7 + rotBody * 200_000, { printStats: true });
+await measure("shiftzero", shiftZeroCode(1_000_001), null, null, { printStats: true });
 await measure("callind", callIndCode(5_000_001), 5_000_001 & 0xff, 6 + 9 * 5_000_001, { printStats: true });
 await measure("smallshift", smallShiftCode(500_000), null, 6 + smallBody * 500_000, { printStats: true });
 await measure("shiftflags", shiftFlagsCode(1_000_001), null, null, { printStats: true });
