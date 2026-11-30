@@ -187,6 +187,50 @@ The 4G md10/18/20 windows compile the same 43 SSE instructions, so the
 the codegen and shows the stage works. The base interprets the SSE loop;
 the SIMD build compiles 100% of it.
 
+### Stage 4b: real SSE2 workload and the next subset (2026-11-30)
+
+A static musl SSE2 workload (`test/x86-64-ssebench.c`; build with
+`zig-0.16 cc -target x86_64-linux-musl -static -O2 -msse2
+-fno-tree-vectorize -fno-slp-vectorize`) drives this stage: 16-byte
+memcpy/memset, PADDB/W/D/Q, PSUBB/W/D/Q, PAND/POR/PXOR, PCMPEQB/W/D,
+PCMPGTB/W/D, immediate PSLL/PSRL/PSRA, PUNPCK L/H (bw/wd/dq/qdq),
+PSHUFD/LW/HW. It retires **277,636,488** instructions.
+
+| build | status/insns | time | speed |
+|---|---|---|---|
+| interpreter | exact (63) | 8.4s | 32.9 MIPS |
+| stage 2 JIT, eager | exact | 0.45s | **612.5 MIPS** (~18.6x) |
+| paired stage 1 -> stage 2 | exact | A 7.5s / B 2.1s | **median B/A 0.281** (0.268-0.285, 3.6x), outside noise |
+
+The paired (lazy-threshold) build compiles 99.87% of the workload; the
+remaining interpreted instructions are warm-up and four SSE
+hand-backs. The following subset is now translated behind `simd_ok`:
+MOVSS/MOVSD; PADDB/W/D/Q and PSUBB/W/D/Q; PAND/POR/PXOR; PCMPEQB/W/D
+and PCMPGTB/W/D; PUNPCKL/H BW/WD/DQ/QDQ; PSHUFD/PSHUFLW/PSHUFHW; and
+immediate PSLL/PSRL/PSRA for word/dword/qword with the x86 >= width
+zero/sign saturation. Register-count shifts still hand back.
+
+Out of this stage, with reasons:
+
+- **PSHUFB** cannot run in this harness at all: the decoded tier rejects
+  the `0F 38` (SSSE3) map (`decode.zig` returns invalid), so there is no
+  interpreter oracle and no workload that can execute it. It becomes
+  possible only after the decoded tier learns `0F 38`.
+- **Float FP** (ADDPS/MULPS/DIVPS/...) stays out: the interpreter uses
+  softfloat and MXCSR rounding/exception/NaN semantics that the JIT does
+  not reproduce; translating it without an exact plan would be wrong.
+
+E2E for the new families is exact: `ssealu` (packed ALU/compare, reg and
+m128), `sseshift` (immediate shifts including counts above the lane
+width), `sseshuf` (unpack and PSHUFD/LW/HW), `ssescalar` (MOVSS/MOVSD
+load/store and register merges), plus the stage 1 memory/alignment/
+straddle/code-page tests.
+
+7-Zip 4G md10/18/20 compile the same **48 SSE instructions** (up from 43
+at stage 1; +1,757 instructions move from interpreted to compiled), so
+the real-workload Tot cannot attribute the change. The SSE2 workload is
+the driver; the synthetic gap is real (3.6x paired, 18.6x eager).
+
 ## 3. Decisions
 
 ### D1 - Execution model: single-block modules + one direct edge
@@ -342,9 +386,12 @@ rather than deepen chaining or chase per-op bytes.
   future standalone changes with their own paired measurements.
 - **Stage 4a (done):** XMM state path + the first SSE stage (mov/pxor)
   behind `simd_ok`; exact, synthetic paired 0.134.
-- **Stage 4b:** extend SSE only where a target workload justifies it
-  (ALU/shuffle/movss/sd next), and keep integer per-op tuning frozen
-  until the SSE state path has been measured on a real SSE-heavy guest.
+- **Stage 4b (done):** real SSE2 workload drove the second subset
+  (packed ALU/compare, immediate shifts, unpack, PSHUFD/LW/HW, MOVSS/
+  MOVSD); exact, paired 0.281 on the real workload.
+- **Stage 4c:** register-count shifts and a second real workload (float)
+  only after an exact softfloat/MXCSR plan; PSHUFB only after the
+  decoded tier supports `0F 38`. Integer per-op tuning stays frozen.
 
 ## 7. Consequences and risks
 

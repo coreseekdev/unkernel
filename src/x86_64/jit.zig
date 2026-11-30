@@ -410,6 +410,8 @@ const l_pcf = 19;
 /// (0..36) is unchanged. The memory image is Regs.xmm[16][2] (16 bytes).
 const l_xmm0 = 37;
 const n_xmm = 16;
+/// Scratch v128 used by shuffle-self emitters (not guest state).
+const l_vtmp = l_xmm0 + n_xmm;
 const l_idx = 36; // i32
 const n_i64_locals = 32; // locals 4..35
 
@@ -913,7 +915,10 @@ pub fn supported(ins: *const Insn) bool {
         .sse => blk: {
             if (!simd_ok) break :blk false;
             break :blk switch (ins.sse) {
-                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor => true,
+                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw => true,
+                // Only the immediate-count forms (aux = 2); register-count
+                // shifts hand back for now.
+                .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => ins.aux == 2,
                 .lddqu => ins.mem,
                 else => false,
             };
@@ -1756,6 +1761,206 @@ fn sseAlignCheck(e: *Emit, pc: u64, is_store: bool) void {
     e.close();
 }
 
+const zero16 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+fn emitSseBinary(e: *Emit, ins: *const Insn, pc: u64, next: u64, sub: u32) void {
+    e.get(xmmLocal(ins.reg));
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(sub);
+    e.set(xmmLocal(ins.reg));
+}
+
+fn emitSseShuffle(e: *Emit, ins: *const Insn, pc: u64, next: u64, mask: [16]u8) void {
+    e.get(xmmLocal(ins.reg));
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0x0d); // i8x16.shuffle
+    e.ops(&mask);
+    e.set(xmmLocal(ins.reg));
+}
+
+fn emitSseShuffleSelf(e: *Emit, ins: *const Insn, pc: u64, next: u64, mask: [16]u8) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+        e.tee(l_vtmp);
+        e.get(l_vtmp);
+    } else {
+        e.get(xmmLocal(ins.rm));
+        e.get(xmmLocal(ins.rm));
+    }
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&mask);
+    e.set(xmmLocal(ins.reg));
+}
+
+fn emitSseShiftImm(e: *Emit, ins: *const Insn, width: u8, sub: u32, sar_sub: u32, sar: bool) void {
+    const dst = ins.rm;
+    const count: u8 = @truncate(ins.imm & 0x7f);
+    if (count >= width) {
+        if (sar) {
+            e.get(xmmLocal(dst));
+            e.k32(@intCast(width - 1));
+            e.op(0xfd);
+            e.uleb(sar_sub);
+        } else {
+            e.op(0xfd);
+            e.uleb(0x0c); // v128.const zero
+            e.ops(&zero16);
+        }
+        e.set(xmmLocal(dst));
+    } else {
+        e.get(xmmLocal(dst));
+        e.k32(count);
+        e.op(0xfd);
+        e.uleb(if (sar) sar_sub else sub);
+        e.set(xmmLocal(dst));
+    }
+}
+
+fn pshufdMask(imm: u8) [16]u8 {
+    var m: [16]u8 = undefined;
+    for (0..4) |i| {
+        const sel = (imm >> @intCast(2 * i)) & 3;
+        for (0..4) |k| m[4 * i + k] = @intCast(4 * sel + k);
+    }
+    return m;
+}
+
+fn pshuflwMask(imm: u8) [16]u8 {
+    var m: [16]u8 = undefined;
+    for (0..4) |i| {
+        const sel = (imm >> @intCast(2 * i)) & 3;
+        m[2 * i] = @intCast(2 * sel);
+        m[2 * i + 1] = @intCast(2 * sel + 1);
+    }
+    for (0..8) |i| m[8 + i] = @intCast(8 + i);
+    return m;
+}
+
+fn pshufhwMask(imm: u8) [16]u8 {
+    var m: [16]u8 = undefined;
+    for (0..8) |i| m[i] = @intCast(i);
+    for (0..4) |i| {
+        const sel = (imm >> @intCast(2 * i)) & 3;
+        m[8 + 2 * i] = @intCast(8 + 2 * sel);
+        m[8 + 2 * i + 1] = @intCast(8 + 2 * sel + 1);
+    }
+    return m;
+}
+
+fn unpackMask(sse: @TypeOf(@as(Insn, undefined).sse)) [16]u8 {
+    return switch (sse) {
+        .punpcklbw => .{ 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23 },
+        .punpckhbw => .{ 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31 },
+        .punpcklwd => .{ 0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23 },
+        .punpckhwd => .{ 8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31 },
+        .punpckldq => .{ 0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23 },
+        .punpckhdq => .{ 8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31 },
+        .punpcklqdq => .{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 },
+        else => .{ 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31 },
+    };
+}
+
+fn emitSseMovScalar(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const sz: u8 = if (ins.sse == .movss) 4 else 8;
+    if (ins.aux == 1) {
+        // store: source = XMM[reg]
+        if (ins.mem) {
+            emitEa(e, ins, next, true);
+            e.set(l_va);
+            tlbWriteCheck(e, pc, sz);
+            e.get(xmmLocal(ins.reg));
+            if (sz == 4) {
+                e.op(0xfd);
+                e.uleb(0x1b); // i32x4.extract_lane
+                e.op(0);
+                e.op(W.i64_ext_u);
+            } else {
+                e.op(0xfd);
+                e.uleb(0x1d); // i64x2.extract_lane
+                e.op(0);
+            }
+            e.set(l_val);
+            memStore(e, sz);
+        } else {
+            e.get(xmmLocal(ins.rm));
+            e.get(xmmLocal(ins.reg));
+            if (sz == 4) {
+                e.op(0xfd);
+                e.uleb(0x1b);
+                e.op(0);
+                e.op(0xfd);
+                e.uleb(0x1c);
+                e.op(0); // replace i32 lane 0
+            } else {
+                e.op(0xfd);
+                e.uleb(0x1d);
+                e.op(0);
+                e.op(0xfd);
+                e.uleb(0x1e);
+                e.op(0); // replace i64 lane 0
+            }
+            e.set(xmmLocal(ins.rm));
+        }
+    } else {
+        // load: destination = XMM[reg]
+        if (ins.mem) {
+            emitEa(e, ins, next, true);
+            e.set(l_va);
+            tlbRead(e, pc, sz);
+            e.op(0xfd);
+            e.uleb(0x0c);
+            e.ops(&zero16);
+            memLoad(e, sz);
+            if (sz == 4) {
+                e.op(W.i32_wrap);
+                e.op(0xfd);
+                e.uleb(0x1c);
+                e.op(0);
+            } else {
+                e.op(0xfd);
+                e.uleb(0x1e);
+                e.op(0);
+            }
+            e.set(xmmLocal(ins.reg));
+        } else {
+            e.get(xmmLocal(ins.reg));
+            e.get(xmmLocal(ins.rm));
+            if (sz == 4) {
+                e.op(0xfd);
+                e.uleb(0x1b);
+                e.op(0);
+                e.op(0xfd);
+                e.uleb(0x1c);
+                e.op(0);
+            } else {
+                e.op(0xfd);
+                e.uleb(0x1d);
+                e.op(0);
+                e.op(0xfd);
+                e.uleb(0x1e);
+                e.op(0);
+            }
+            e.set(xmmLocal(ins.reg));
+        }
+    }
+}
+
 fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const dst = ins.reg;
     const src = ins.rm;
@@ -1789,21 +1994,44 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
                 }
             }
         },
-        .pxor => {
-            if (ins.mem) {
-                emitEa(e, ins, next, true);
-                e.set(l_va);
-                tlbRead(e, pc, 16);
-                memLoad128(e);
-                e.get(xmmLocal(dst));
-            } else {
-                e.get(xmmLocal(dst));
-                e.get(xmmLocal(src));
-            }
-            e.op(0xfd);
-            e.uleb(0x51); // v128.xor
-            e.set(xmmLocal(dst));
-        },
+        .movss, .movsd => emitSseMovScalar(e, ins, pc, next),
+        .pxor => emitSseBinary(e, ins, pc, next, 0x51),
+        .pand => emitSseBinary(e, ins, pc, next, 0x4e),
+        .por => emitSseBinary(e, ins, pc, next, 0x50),
+        .paddb => emitSseBinary(e, ins, pc, next, 0x6e),
+        .paddw => emitSseBinary(e, ins, pc, next, 0x8e),
+        .paddd => emitSseBinary(e, ins, pc, next, 0xae),
+        .paddq => emitSseBinary(e, ins, pc, next, 0xce),
+        .psubb => emitSseBinary(e, ins, pc, next, 0x71),
+        .psubw => emitSseBinary(e, ins, pc, next, 0x91),
+        .psubd => emitSseBinary(e, ins, pc, next, 0xb1),
+        .psubq => emitSseBinary(e, ins, pc, next, 0xd1),
+        .pcmpeqb => emitSseBinary(e, ins, pc, next, 0x23),
+        .pcmpeqw => emitSseBinary(e, ins, pc, next, 0x2d),
+        .pcmpeqd => emitSseBinary(e, ins, pc, next, 0x37),
+        .pcmpgtb => emitSseBinary(e, ins, pc, next, 0x27),
+        .pcmpgtw => emitSseBinary(e, ins, pc, next, 0x31),
+        .pcmpgtd => emitSseBinary(e, ins, pc, next, 0x3b),
+        .punpcklbw,
+        .punpcklwd,
+        .punpckldq,
+        .punpcklqdq,
+        .punpckhbw,
+        .punpckhwd,
+        .punpckhdq,
+        .punpckhqdq,
+        => emitSseShuffle(e, ins, pc, next, unpackMask(ins.sse)),
+        .pshufd => emitSseShuffleSelf(e, ins, pc, next, pshufdMask(@truncate(ins.imm))),
+        .pshuflw => emitSseShuffleSelf(e, ins, pc, next, pshuflwMask(@truncate(ins.imm))),
+        .pshufhw => emitSseShuffleSelf(e, ins, pc, next, pshufhwMask(@truncate(ins.imm))),
+        .psllw => emitSseShiftImm(e, ins, 16, 0x8b, 0, false),
+        .psrlw => emitSseShiftImm(e, ins, 16, 0x8d, 0, false),
+        .psraw => emitSseShiftImm(e, ins, 16, 0, 0x8c, true),
+        .pslld => emitSseShiftImm(e, ins, 32, 0xab, 0, false),
+        .psrld => emitSseShiftImm(e, ins, 32, 0xad, 0, false),
+        .psrad => emitSseShiftImm(e, ins, 32, 0, 0xac, true),
+        .psllq => emitSseShiftImm(e, ins, 64, 0xcb, 0, false),
+        .psrlq => emitSseShiftImm(e, ins, 64, 0xcd, 0, false),
         else => unreachable,
     }
 }
@@ -2895,7 +3123,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
             const x = ins.reg;
             const y = ins.rm;
             switch (ins.sse) {
-                .movups, .movupd, .movdqu, .lddqu, .movaps, .movapd, .movdqa => {
+                .movups, .movupd, .movdqu, .lddqu, .movaps, .movapd, .movdqa, .movss, .movsd => {
                     if (ins.aux == 1) {
                         xmm_r |= @as(u16, 1) << x;
                         if (!ins.mem) xmm_w |= @as(u16, 1) << y;
@@ -2904,10 +3132,45 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                         xmm_w |= @as(u16, 1) << x;
                     }
                 },
-                .pxor => {
+                .pxor,
+                .paddb,
+                .paddw,
+                .paddd,
+                .paddq,
+                .psubb,
+                .psubw,
+                .psubd,
+                .psubq,
+                .pand,
+                .por,
+                .pcmpeqb,
+                .pcmpeqw,
+                .pcmpeqd,
+                .pcmpgtb,
+                .pcmpgtw,
+                .pcmpgtd,
+                .punpcklbw,
+                .punpcklwd,
+                .punpckldq,
+                .punpcklqdq,
+                .punpckhbw,
+                .punpckhwd,
+                .punpckhdq,
+                .punpckhqdq,
+                => {
                     xmm_r |= @as(u16, 1) << x;
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     xmm_w |= @as(u16, 1) << x;
+                },
+                .pshufd, .pshuflw, .pshufhw => {
+                    if (!ins.mem) xmm_r |= @as(u16, 1) << y;
+                    xmm_w |= @as(u16, 1) << x;
+                },
+                .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => {
+                    if (ins.aux == 2) {
+                        xmm_r |= @as(u16, 1) << y; // destination is ModRM.rm
+                        xmm_w |= @as(u16, 1) << y;
+                    }
                 },
                 else => {},
             }
@@ -2973,7 +3236,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     // locals: 32 i64 (4..35), 1 i32 (36), and the 16 reserved v128
     // (37..52) only when this module actually touches an XMM register.
     if (simd_ok and (xmm_r | xmm_w) != 0) {
-        e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm, W.v128_t });
+        e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm + 1, W.v128_t });
     } else {
         e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });
     }
@@ -3194,7 +3457,7 @@ fn emitSimdProbe() ?usize {
     const body = e.reserve();
     // The guest local layout: 32 i64 (4..35), 1 i32 (36), then the 16
     // reserved v128 locals (37..52). Use XMM0 at 37.
-    e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm, W.v128_t });
+    e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm + 1, W.v128_t });
     // f(cpu = 0) returns 0 at once (host compile contract).
     e.get(1);
     e.op(W.i64_eqz);
