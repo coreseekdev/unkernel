@@ -1372,6 +1372,55 @@ function cvtRdnCode() {
 }
 await measure("cvtss2si-rdn", cvtRdnCode(), 0xfd, null, { printStats: true });
 
+// SSE4.1 PMOVZXBD memory operand crossing a 4 KiB page boundary: the
+// narrow 4-byte read must hand back rather than over-read 16 bytes.
+function sse4StraddleCode() {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(11, 0x410fffn);
+  u8(0x66); u8(0x41); u8(0x0f); u8(0x38); u8(0x31); u8(0x03); // pmovzxbd xmm0,[r11]
+  u8(0x66); u8(0x0f); u8(0x7e); u8(0xc0); // movd eax,xmm0
+  u8(0x89); u8(0xc7); // mov edi,eax
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+const sse4Data = new Uint8Array(0x2000);
+sse4Data[0xfff] = 0x42;
+await measure("sse4straddle", sse4StraddleCode(), 0x42, null, {
+  elf: { data: sse4Data },
+  printStats: true,
+});
+
+// PTEST full-RFLAGS check: ZF/CF are set from the AND/ANDN vectors and
+// OF/SF/AF/PF are cleared; pushfq makes the low byte (plus the reserved
+// bit 1) the exit status.
+function sse4PtestCode() {
+  const { b, u8, movabs } = codeBuilder();
+  movabs(11, 0x410000n);
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x6f); u8(0x03); // movdqu xmm0,[r11]
+  u8(0xf3); u8(0x41); u8(0x0f); u8(0x6f); u8(0x4b); u8(0x10); // movdqu xmm1,[r11+16]
+  u8(0x66); u8(0x0f); u8(0x38); u8(0x17); u8(0xc1); // ptest xmm0,xmm1
+  u8(0x9c); // pushfq
+  u8(0x58); // pop rax
+  u8(0x89); u8(0xc7); // mov edi,eax
+  movabs(0, 60);
+  u8(0x0f); u8(0x05);
+  return b;
+}
+function ptestData(a16, b16) {
+  const d = new Uint8Array(0x1000);
+  d.set(a16, 0);
+  d.set(b16, 16);
+  return d;
+}
+const z16 = new Uint8Array(16);
+const f16 = new Uint8Array(16).fill(0xff);
+const mixa = new Uint8Array(16); mixa[0] = 0xff; mixa[1] = 0x00;
+const mixb = new Uint8Array(16); mixb[0] = 0xff; mixb[1] = 0xff;
+await measure("sse4ptest-zz", sse4PtestCode(), 0x43, null, { elf: { data: ptestData(z16, z16) }, printStats: true });
+await measure("sse4ptest-ff", sse4PtestCode(), 0x03, null, { elf: { data: ptestData(f16, f16) }, printStats: true });
+await measure("sse4ptest-mix", sse4PtestCode(), 0x02, null, { elf: { data: ptestData(mixa, mixb) }, printStats: true });
+
 // Real SSE2 workload (test/x86-64-ssebench.c), compiled here so the e2e
 // exercises the full JIT path with exact retired counts and status.
 async function measureElf(name, elfPath, opts = {}) {
@@ -1423,5 +1472,6 @@ await buildAndMeasure("ssebench", "x86-64-ssebench.c", ["-msse4.1"]);
 await buildAndMeasure("ssebench-f32", "x86-64-ssebench-f32.c", ["-msse2"]);
 await buildAndMeasure("ssebench-scalar", "x86-64-ssebench-scalar.c", ["-msse2", "-fno-math-errno"], { scalar: true, compareOut: true });
 await buildAndMeasure("ssebench-denorm", "x86-64-ssebench-denorm.c", ["-msse2", "-fno-math-errno"], { scalar: true, compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-sse4", "x86-64-ssebench-sse4.c", ["-mssse3", "-msse4.2"], { compareOut: true, nativeOracle: true });
 
 process.exit(failed === 0 ? 0 : 1);

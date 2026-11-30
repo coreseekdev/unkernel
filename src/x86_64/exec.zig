@@ -1420,6 +1420,13 @@ inline fn sseSrc(s: St, ins: *const Insn) Error!Vec {
     return s.r.xmm[ins.rm];
 }
 
+/// Source of a PMOVSX/PMOVZX: the architectural memory size is 2/4/8 bytes,
+/// not 16, so use the exact size for fault/page-straddle ordering.
+inline fn sseSrcSized(s: St, ins: *const Insn, sz: u8) Error!Vec {
+    if (!ins.mem) return s.r.xmm[ins.rm];
+    return .{ try common.readMem(s, eaOf(s, ins), sz, ins.pfx.seg), 0 };
+}
+
 inline fn sseStore(s: St, ins: *const Insn, v: Vec) Error!void {
     if (ins.mem) return common.writeMem128(s, eaOf(s, ins), ins.pfx.seg, v);
     s.r.xmm[ins.rm] = v;
@@ -2058,6 +2065,47 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
             inline for (0..16) |i| r[i] = if (b[i] & 0x80 != 0) 0 else a[b[i] & 0x0f];
             dst.* = fromU8s(r);
         },
+        .phaddw,
+        .phaddd,
+        .phaddsw,
+        .pmaddubsw,
+        .phsubw,
+        .phsubd,
+        .phsubsw,
+        .psignb,
+        .psignw,
+        .psignd,
+        .pmulld,
+        .pmuldq,
+        .pcmpeqq,
+        .pcmpgtq,
+        => dst.* = packExtBin(ins.sse, dst.*, try sseSrc(s, ins)),
+        .pabsb, .pabsw, .pabsd => dst.* = packExtUn(ins.sse, try sseSrc(s, ins)),
+        .pmovsxbw,
+        .pmovsxbd,
+        .pmovsxbq,
+        .pmovsxwd,
+        .pmovsxwq,
+        .pmovsxdq,
+        .pmovzxbw,
+        .pmovzxbd,
+        .pmovzxbq,
+        .pmovzxwd,
+        .pmovzxwq,
+        .pmovzxdq,
+        => dst.* = packExtUn(ins.sse, try sseSrcSized(s, ins, ins.aux)),
+        .palignr => dst.* = palignr(dst.*, try sseSrc(s, ins), @truncate(ins.imm)),
+        .pblendvb => dst.* = pblendvb(dst.*, try sseSrc(s, ins), s.r.xmm[0]),
+        .pblendw => dst.* = pblendw(dst.*, try sseSrc(s, ins), @truncate(ins.imm)),
+        .ptest => {
+            const b = try sseSrc(s, ins);
+            const x = dst.*;
+            const andv: Vec = .{ x[0] & b[0], x[1] & b[1] };
+            const andn: Vec = .{ ~x[0] & b[0], ~x[1] & b[1] };
+            s.r.eflags &= ~(state.ZF | state.CF | state.OF | state.SF | state.AF | state.PF);
+            if (andv[0] == 0 and andv[1] == 0) s.r.eflags |= state.ZF;
+            if (andn[0] == 0 and andn[1] == 0) s.r.eflags |= state.CF;
+        },
         .pand => {
             const b = try sseSrc(s, ins);
             dst.* = .{ dst[0] & b[0], dst[1] & b[1] };
@@ -2203,6 +2251,220 @@ fn satI8(v: i16) i8 {
 }
 fn satI16(v: i32) i16 {
     return @intCast(std.math.clamp(v, -32768, 32767));
+}
+
+fn packExtBin(op: Sse, a: Vec, b: Vec) Vec {
+    switch (op) {
+        .phaddw, .phsubw, .phaddsw, .phsubsw => {
+            const x: [8]i16 = @bitCast(a);
+            const y: [8]i16 = @bitCast(b);
+            var r: [8]i16 = undefined;
+            inline for (0..4) |i| {
+                const add = op == .phaddw or op == .phaddsw;
+                const sx = @as(i32, x[2 * i]) + (if (add) @as(i32, x[2 * i + 1]) else -@as(i32, x[2 * i + 1]));
+                const sy = @as(i32, y[2 * i]) + (if (add) @as(i32, y[2 * i + 1]) else -@as(i32, y[2 * i + 1]));
+                if (op == .phaddw or op == .phsubw) {
+                    r[i] = @truncate(sx);
+                    r[4 + i] = @truncate(sy);
+                } else {
+                    r[i] = satI16(sx);
+                    r[4 + i] = satI16(sy);
+                }
+            }
+            return @bitCast(r);
+        },
+        .phaddd, .phsubd => {
+            const x = u32s(a);
+            const y = u32s(b);
+            if (op == .phaddd) {
+                return fromU32s(.{ x[0] +% x[1], x[2] +% x[3], y[0] +% y[1], y[2] +% y[3] });
+            }
+            return fromU32s(.{ x[0] -% x[1], x[2] -% x[3], y[0] -% y[1], y[2] -% y[3] });
+        },
+        .pmaddubsw => {
+            const x = u8s(a);
+            const y: [16]i8 = @bitCast(b);
+            var r: [8]i16 = undefined;
+            inline for (0..8) |i| {
+                const s = @as(i32, x[2 * i]) * @as(i32, y[2 * i]) +
+                    @as(i32, x[2 * i + 1]) * @as(i32, y[2 * i + 1]);
+                r[i] = satI16(s);
+            }
+            return @bitCast(r);
+        },
+        .psignb => {
+            const x = u8s(a);
+            const y: [16]i8 = @bitCast(b);
+            var r: [16]u8 = undefined;
+            inline for (0..16) |i| r[i] = if (y[i] < 0) 0 -% x[i] else if (y[i] == 0) 0 else x[i];
+            return fromU8s(r);
+        },
+        .psignw => {
+            const x = u16s(a);
+            const y: [8]i16 = @bitCast(b);
+            var r: [8]u16 = undefined;
+            inline for (0..8) |i| r[i] = if (y[i] < 0) 0 -% x[i] else if (y[i] == 0) 0 else x[i];
+            return fromU16s(r);
+        },
+        .psignd => {
+            const x = u32s(a);
+            const y: [4]i32 = @bitCast(b);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = if (y[i] < 0) 0 -% x[i] else if (y[i] == 0) 0 else x[i];
+            return fromU32s(r);
+        },
+        .pmulld => {
+            const x = u32s(a);
+            const y = u32s(b);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = x[i] *% y[i];
+            return fromU32s(r);
+        },
+        .pmuldq => {
+            const x: [4]i32 = @bitCast(a);
+            const y: [4]i32 = @bitCast(b);
+            return .{ @bitCast(@as(i64, x[0]) * @as(i64, y[0])), @bitCast(@as(i64, x[2]) * @as(i64, y[2])) };
+        },
+        .pcmpeqq => {
+            return .{
+                if (a[0] == b[0]) ~@as(u64, 0) else 0,
+                if (a[1] == b[1]) ~@as(u64, 0) else 0,
+            };
+        },
+        .pcmpgtq => {
+            const x0: i64 = @bitCast(a[0]);
+            const x1: i64 = @bitCast(a[1]);
+            const y0: i64 = @bitCast(b[0]);
+            const y1: i64 = @bitCast(b[1]);
+            return .{
+                if (x0 > y0) ~@as(u64, 0) else 0,
+                if (x1 > y1) ~@as(u64, 0) else 0,
+            };
+        },
+        else => return a,
+    }
+}
+
+fn packExtUn(op: Sse, a: Vec) Vec {
+    switch (op) {
+        .pabsb => {
+            const x = u8s(a);
+            var r: [16]u8 = undefined;
+            inline for (0..16) |i| r[i] = if (x[i] & 0x80 != 0) 0 -% x[i] else x[i];
+            return fromU8s(r);
+        },
+        .pabsw => {
+            const x = u16s(a);
+            var r: [8]u16 = undefined;
+            inline for (0..8) |i| r[i] = if (x[i] & 0x8000 != 0) 0 -% x[i] else x[i];
+            return fromU16s(r);
+        },
+        .pabsd => {
+            const x = u32s(a);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = if (x[i] & 0x80000000 != 0) 0 -% x[i] else x[i];
+            return fromU32s(r);
+        },
+        .pmovsxbw => {
+            const x = u8s(a);
+            var r: [8]i16 = undefined;
+            inline for (0..8) |i| r[i] = @as(i16, @as(i8, @bitCast(x[i])));
+            return @bitCast(r);
+        },
+        .pmovsxbd => {
+            const x = u8s(a);
+            var r: [4]i32 = undefined;
+            inline for (0..4) |i| r[i] = @as(i32, @as(i8, @bitCast(x[i])));
+            return @bitCast(r);
+        },
+        .pmovsxbq => {
+            const x = u8s(a);
+            return .{
+                @bitCast(@as(i64, @as(i8, @bitCast(x[0])))),
+                @bitCast(@as(i64, @as(i8, @bitCast(x[1])))),
+            };
+        },
+        .pmovsxwd => {
+            const x = u16s(a);
+            var r: [4]i32 = undefined;
+            inline for (0..4) |i| r[i] = @as(i32, @as(i16, @bitCast(x[i])));
+            return @bitCast(r);
+        },
+        .pmovsxwq => {
+            const x = u16s(a);
+            return .{
+                @bitCast(@as(i64, @as(i16, @bitCast(x[0])))),
+                @bitCast(@as(i64, @as(i16, @bitCast(x[1])))),
+            };
+        },
+        .pmovsxdq => {
+            const x = u32s(a);
+            return .{
+                @bitCast(@as(i64, @as(i32, @bitCast(x[0])))),
+                @bitCast(@as(i64, @as(i32, @bitCast(x[1])))),
+            };
+        },
+        .pmovzxbw => {
+            const x = u8s(a);
+            var r: [8]u16 = undefined;
+            inline for (0..8) |i| r[i] = x[i];
+            return fromU16s(r);
+        },
+        .pmovzxbd => {
+            const x = u8s(a);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = x[i];
+            return fromU32s(r);
+        },
+        .pmovzxbq => {
+            const x = u8s(a);
+            return .{ x[0], x[1] };
+        },
+        .pmovzxwd => {
+            const x = u16s(a);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = x[i];
+            return fromU32s(r);
+        },
+        .pmovzxwq => {
+            const x = u16s(a);
+            return .{ x[0], x[1] };
+        },
+        .pmovzxdq => {
+            const x = u32s(a);
+            return .{ x[0], x[1] };
+        },
+        else => return a,
+    }
+}
+
+fn palignr(a: Vec, b: Vec, imm: u8) Vec {
+    if (imm >= 32) return .{ 0, 0 };
+    const x = u8s(a);
+    const y = u8s(b);
+    var r: [16]u8 = undefined;
+    inline for (0..16) |i| {
+        const k = @as(u16, imm) + i;
+        r[i] = if (k < 16) y[k] else x[k - 16];
+    }
+    return fromU8s(r);
+}
+
+fn pblendvb(a: Vec, b: Vec, mask: Vec) Vec {
+    const x = u8s(a);
+    const y = u8s(b);
+    const m = u8s(mask);
+    var r: [16]u8 = undefined;
+    inline for (0..16) |i| r[i] = if (m[i] & 0x80 != 0) y[i] else x[i];
+    return fromU8s(r);
+}
+
+fn pblendw(a: Vec, b: Vec, imm: u8) Vec {
+    const x = u16s(a);
+    const y = u16s(b);
+    var r: [8]u16 = undefined;
+    inline for (0..8) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) y[i] else x[i];
+    return fromU16s(r);
 }
 
 fn packCompare(op: Sse, a: Vec, b: Vec, gt: bool) Vec {

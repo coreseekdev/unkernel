@@ -561,6 +561,54 @@ q = quiet bit):
 Both-NaN operand order still needs the full matrix before a wrapper is
 landed.
 
+### Stage 4k: SSSE3/SSE4.1/SSE4.2 integer breadth (2026-11-30)
+
+**Decode.** The 0F 38 map now covers PSHUFB/PACKUSDW plus PHADDW/D,
+PHADDSW, PHSUBW/D, PHSUBSW, PMADDUBSW, PSIGNB/W/D, PABSB/W/D,
+PBLENDVB, PTEST, PMOVSX/ZX (all six widths), PMULDQ, PCMPEQQ, PCMPGTQ
+and PMULLD; the 0F 3A map (previously rejected) adds PALIGNR and
+PBLENDW. All require the 66 prefix. PMOV memory operands record their
+architectural size (2/4/8) in `ins.aux` so the interpreter/JIT read
+exactly that many bytes.
+
+**Interpreter.** Scalar-array semantics for every family, including
+saturating PHADDSW/PHSUBSW and PMADDUBSW, PABS minInt wrapping, PSIGN
+zero/negative rules, PALIGNR source-low/dest-high concatenation,
+PBLENDVB's implicit XMM0 mask, PBLENDW immediates, PMOV sign/zero
+extension chains, PMULDQ signed lane 0/2, PCMPEQQ/PCMPGTQ, and PTEST's
+ZF/CF with OF/SF/AF/PF cleared.
+
+**JIT.** Every demanded integer op is translated behind `simd_ok`:
+PABS, PMOV chains (with exact-size memory loads), PHADD/PHSUB (lane
+shuffles + add/sub/saturating add/sub), PMADDUBSW (extend/mul/pairwise
+sat), PSIGN (neg/compare/and/or), PALIGNR (shuffle with the
+source-low/dest-high mask), PBLENDVB/PBLENDW (bitselect), PMULLD,
+PMULDQ (lane shuffle + extmul), PCMPEQQ/PCMPGTQ, and PTEST (any_true +
+flag update, full RFLAGS). A second internal v128 scratch local is used;
+the guest module ABI, register file and state model are unchanged.
+
+**Tests/workload.** `test/x86-64-ssebench-sse4.c` runs every family in a
+real loop with memory and register forms, plus an edge battery
+(0x7fff/0x8000 saturation, minInt PABS, PMADDUBSW saturation, PMULDQ
+sign/overflow, PACKUSDW clamps, PALIGNR 0..31, PBLEND masks, PTEST
+extremes). `sse4straddle` checks a 4-byte PMOVZXBD at a page boundary
+(handback, no over-read) and raw PTEST tests check the full low RFLAGS.
+The native binary, interpreter and JIT match exactly (status
+0xdd, hash 8cb246def1604edd on the 213M-insn run).
+
+**Measurements.** 213,524,145-instruction workload: interpreter 7.72 s
+(27.7 MIPS), JIT 2.12 s (100.7 MIPS), 89.06% compiled
+(190,162,962 / 23,361,183). Callgrind marginal Ir (5M/10M): interpreter
+**346.11**, JIT **80.76** Ir/guest, ratio 0.233 (**4.29x**). Pinned-style
+paired CPU time (CPU 3, 7 pairs, same ELF, interpreter vs JIT): median
+**B/A 0.279** (0.274-0.283, spread 3.2%), **3.59x**; absolute MIPS are
+host-dependent.
+
+**Deferred.** ROUNDPS/ROUNDSS (packed/scalar float hardware exactness is
+the deferred packed-flags project; no workload demand), CRC32/PCMPxSTRx
+(SSE4.2 scalar/string ops; integer per-op is frozen), and the existing
+NaN-payload/packed-exactness projects. Packed float was not changed.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -762,10 +810,12 @@ rather than deepen chaining or chase per-op bytes.
   native-oracle denormal fixture; A64/fpu untouched.
 - **Stage 4j (done):** compare predicate IE, DAZ/FTZ for the scalar tier
   and narrow helper, NaN-payload design/scope; native-oracle fixture.
-- **Stage 4k:** NaN payload propagation (x86-only post-op wrapper or an
-  fpu-wide change), packed-float flags/RC/DAZ/FTZ, and x87 edge cases as
-  decoded-tier projects; more packed ops only with a workload. Integer
-  per-op tuning stays frozen.
+- **Stage 4k (done):** SSSE3/SSE4.1/SSE4.2 integer breadth, native-oracle
+  workload, JIT translation; 4.29x Callgrind and 3.59x paired.
+- **Stage 4l:** CRC32/scalar ROUNDSS if a workload demands them; then
+  packed-float hardware exactness (flags/RC/DAZ/FTZ), NaN payloads and
+  x87 edge cases as decoded-tier projects. Integer per-op tuning stays
+  frozen.
 
 ## 7. Consequences and risks
 
