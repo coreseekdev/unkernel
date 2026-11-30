@@ -389,11 +389,14 @@ pub const Avx = enum(u8) {
     // F16C.
     vcvtph2ps,
     vcvtps2ph,
-    // AVX-512 first increment (EVEX; unadvertised).
-    evex_movdqu_load,
-    evex_movdqu_store,
-    evex_vaddps,
-    evex_vaddpd,
+    // AVX-512 Stage 1 (EVEX; unadvertised): masked moves, packed
+    // FP/integer arithmetic, mask-destination compares and opmask ops.
+    evex_mov_load,
+    evex_mov_store,
+    evex_fp,
+    evex_int,
+    evex_cmpk,
+    kmask,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -1284,9 +1287,10 @@ pub fn one(s: common.St, out: *Insn) common.DecodeError!void {
     d.finish();
 }
 
-/// EVEX front end (AVX-512). This first increment decodes the prefix and a
-/// small unmasked, non-broadcast subset (VMOVDQU64/32 and VADDPS/PD); AVX-512
-/// remains unadvertised and everything else is #UD.
+/// EVEX front end (AVX-512 Stage 1; unadvertised). Decodes the prefix,
+/// full-vector disp8*N, masking/zeroing, broadcast and embedded rounding for
+/// a deliberately small subset: moves, packed FP/integer arithmetic,
+/// mask-destination compares and the opmask instructions (VEX).
 fn evexOp(d: *Dec) common.DecodeError!void {
     const ins = d.ins;
     if (ins.pfx.opsz16 or ins.pfx.rep != 0 or ins.pfx.rex != 0 or ins.pfx.lock)
@@ -1300,55 +1304,335 @@ fn evexOp(d: *Dec) common.DecodeError!void {
     const b = (p0 & 0x20) == 0;
     const rp = (p0 & 0x10) == 0;
     const map = p0 & 3;
-    if (map != 1) return common.invalid(d.s, d.raw);
+    if (map == 0) return common.invalid(d.s, d.raw);
     const w = p1 & 0x80 != 0;
     if (p1 & 0x04 == 0) return common.invalid(d.s, d.raw);
     const v4: u4 = @intCast(~(p1 >> 3) & 0xf);
     const pp = p1 & 3;
     const z = p2 & 0x80 != 0;
-    const ll = (p2 >> 5) & 3;
-    if (ll == 3) return common.invalid(d.s, d.raw);
+    const ll0 = (p2 >> 5) & 3;
     const bb = p2 & 0x10 != 0;
     const vp = (p2 & 0x08) == 0;
     const aaa = p2 & 7;
-    // The first increment has no masking, zeroing or broadcast/rounding.
-    if (aaa != 0 or z or bb) return common.invalid(d.s, d.raw);
     const op = try d.byte();
     ins.pfx.rex = (if (w) @as(u8, 8) else 0) | (@as(u8, @intFromBool(r)) << 2) |
         (@as(u8, @intFromBool(x)) << 1) | @as(u8, @intFromBool(b));
     ins.opsz = if (w) 8 else 4;
-    ins.vex_l = ll != 0;
     try d.modrm();
     ins.evex = true;
     ins.evex_reg = @as(u8, ins.reg) | (@as(u8, @intFromBool(rp)) << 4);
     ins.evex_v = @as(u8, v4) | (@as(u8, @intFromBool(vp)) << 4);
     ins.evex_rm = if (ins.md == 3) @as(u8, ins.rm) | (@as(u8, @intFromBool(x)) << 4) else ins.rm;
-    // EVEX disp8*N: the compressed displacement is scaled by the memory
-    // tuple size, which for the supported full-vector forms is the vector
-    // length in bytes.
+
+    var avx: Avx = undefined;
+    var form: u8 = 0;
+    var is_mov = false;
+    var allow_round = false;
+    var allow_bcast = false;
+    var is_cmpk = false;
+    var bcast_elem: u8 = 0;
+    var matched = false;
+
+    if (map == 1) {
+        switch (op) {
+            0x6f, 0x7f => {
+                if (pp == 1) {
+                    form = 6 + @as(u8, @intFromBool(w));
+                } else if (pp == 2) {
+                    form = 2 + @as(u8, @intFromBool(w));
+                } else if (pp == 3) {
+                    form = 0 + @as(u8, @intFromBool(w));
+                } else return common.invalid(d.s, d.raw);
+                avx = if (op == 0x6f) .evex_mov_load else .evex_mov_store;
+                is_mov = true;
+                matched = true;
+            },
+            0x28, 0x29, 0x10, 0x11 => {
+                const aligned = op == 0x28 or op == 0x29;
+                const base: u8 = if (aligned) 4 else 2;
+                if (pp == 0 and !w) {
+                    form = base; // PS
+                } else if (pp == 1 and w) {
+                    form = base + 1; // PD
+                } else return common.invalid(d.s, d.raw);
+                avx = if (op == 0x28 or op == 0x10) .evex_mov_load else .evex_mov_store;
+                is_mov = true;
+                matched = true;
+            },
+            0x58, 0x59, 0x5c, 0x5e, 0x5d, 0x5f, 0x54, 0x55, 0x56, 0x57 => {
+                const pd = pp == 1 and w;
+                if (!pd and !(pp == 0 and !w)) return common.invalid(d.s, d.raw);
+                const base: u8 = switch (op) {
+                    0x58 => 0,
+                    0x5c => 2,
+                    0x59 => 4,
+                    0x5e => 6,
+                    0x5d => 8,
+                    0x5f => 10,
+                    0x54 => 12,
+                    0x55 => 14,
+                    0x56 => 16,
+                    else => 18,
+                };
+                form = base + @as(u8, @intFromBool(pd));
+                avx = .evex_fp;
+                allow_round = op == 0x58 or op == 0x59 or op == 0x5c or op == 0x5e;
+                allow_bcast = true;
+                bcast_elem = if (pd) 8 else 4;
+                matched = true;
+            },
+            0xfe, 0xd4, 0xfa, 0xfb, 0xdb, 0xeb, 0xef => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                form = switch (op) {
+                    0xfe => blk: {
+                        if (w) return common.invalid(d.s, d.raw);
+                        break :blk 0; // paddd
+                    },
+                    0xd4 => blk: {
+                        if (!w) return common.invalid(d.s, d.raw);
+                        break :blk 1; // paddq
+                    },
+                    0xfa => blk: {
+                        if (w) return common.invalid(d.s, d.raw);
+                        break :blk 2; // psubd
+                    },
+                    0xfb => blk: {
+                        if (!w) return common.invalid(d.s, d.raw);
+                        break :blk 3; // psubq
+                    },
+                    0xdb => 4 + @as(u8, @intFromBool(w)), // pandd/q
+                    0xeb => 6 + @as(u8, @intFromBool(w)), // pord/q
+                    else => 8 + @as(u8, @intFromBool(w)), // pxord/q
+                };
+                avx = .evex_int;
+                allow_bcast = true;
+                bcast_elem = if (w) 8 else 4;
+                matched = true;
+            },
+            0x76 => if (pp == 1 and !w) {
+                avx = .evex_cmpk;
+                form = 0;
+                is_cmpk = true;
+                allow_bcast = true;
+                bcast_elem = 4;
+                matched = true;
+            },
+            0x66 => if (pp == 1 and !w) {
+                avx = .evex_cmpk;
+                form = 2;
+                is_cmpk = true;
+                allow_bcast = true;
+                bcast_elem = 4;
+                matched = true;
+            },
+            else => {},
+        }
+    } else if (map == 2) {
+        switch (op) {
+            0x40, 0x39, 0x3b, 0x3d, 0x3f => {
+                if (pp != 1) return common.invalid(d.s, d.raw);
+                const base: u8 = switch (op) {
+                    0x40 => 10, // pmull
+                    0x39 => 12, // pmins
+                    0x3b => 14, // pminu
+                    0x3d => 16, // pmaxs
+                    else => 18, // pmaxu
+                };
+                form = base + @as(u8, @intFromBool(w));
+                avx = .evex_int;
+                allow_bcast = true;
+                bcast_elem = if (w) 8 else 4;
+                matched = true;
+            },
+            0x29 => if (pp == 1 and w) {
+                avx = .evex_cmpk;
+                form = 1;
+                is_cmpk = true;
+                allow_bcast = true;
+                bcast_elem = 8;
+                matched = true;
+            },
+            0x37 => if (pp == 1 and w) {
+                avx = .evex_cmpk;
+                form = 3;
+                is_cmpk = true;
+                allow_bcast = true;
+                bcast_elem = 8;
+                matched = true;
+            },
+            else => {},
+        }
+    } else return common.invalid(d.s, d.raw);
+    if (!matched) return common.invalid(d.s, d.raw);
+
+    // EVEX.b: embedded rounding/SAE for register-source FP add/sub/mul/div,
+    // broadcast for a memory source. Other register-source uses are #UD.
+    if (bb and allow_round and !ins.mem) {
+        ins.cc = ll0; // rounding control
+        ins.evex_ll = 2; // embedded rounding implies 512-bit vectors
+    } else {
+        if (ll0 == 3) return common.invalid(d.s, d.raw);
+        ins.evex_ll = ll0;
+    }
+    ins.vex_l = ins.evex_ll != 0;
+    if (bb) {
+        if (is_mov) return common.invalid(d.s, d.raw);
+        if (!ins.mem and !(allow_round and !ins.mem)) return common.invalid(d.s, d.raw);
+        if (!allow_bcast) return common.invalid(d.s, d.raw);
+    }
+    if (is_mov and ins.evex_v != 0) return common.invalid(d.s, d.raw);
+    if (is_mov and avx == .evex_mov_store and ins.mem and z)
+        return common.invalid(d.s, d.raw); // {z} needs a register destination
+    if (is_cmpk) {
+        if (ins.evex_reg >= 8) return common.invalid(d.s, d.raw);
+        if (z) return common.invalid(d.s, d.raw); // k-destination masking zeroes
+    } else if (z and aaa == 0) {
+        return common.invalid(d.s, d.raw);
+    }
+    // EVEX disp8*N: full vector, or the broadcast element size.
     if (ins.mem and ins.md == 1) {
-        const n: i64 = switch (ll) {
-            0 => 16,
-            1 => 32,
-            else => 64,
-        };
+        const n: i64 = if (bb) bcast_elem else (@as(i64, 16) << @intCast(ins.evex_ll));
         ins.disp *= n;
     }
-    ins.evex_ll = ll;
     ins.evex_mask = aaa;
     ins.evex_zero = z;
     ins.evex_b = bb;
-    if (pp == 2 and (op == 0x6f or op == 0x7f)) {
+    ins.op = .avx;
+    ins.aux = @intFromEnum(avx);
+    ins.form = form;
+}
+
+fn kmaskWidth(pp: u2, w: bool) ?u2 {
+    if (pp == 1 and !w) return 0; // B
+    if (pp == 0 and !w) return 1; // W
+    if (pp == 1 and w) return 2; // D
+    if (pp == 0 and w) return 3; // Q
+    return null;
+}
+
+/// KMOV GPR forms (92/93) use F2 for the 32/64-bit widths instead of 66,
+/// because the 2-byte VEX form has no W bit for D.
+fn kmaskGprWidth(pp: u2, w: bool) ?u2 {
+    if (pp == 1 and !w) return 0; // B
+    if (pp == 0 and !w) return 1; // W
+    if (pp == 3 and !w) return 2; // D
+    if (pp == 3 and w) return 3; // Q
+    return null;
+}
+
+/// VEX-encoded opmask instructions (KMOV/KAND/KANDN/KOR/KXOR/KXNOR/KNOT/
+/// KTEST/KSHIFT/KUNPCK). Returns false for opcodes outside this group.
+fn kmaskDecode(d: *Dec, map: u8, op: u8, pp: u2, w: bool, vvvv: u4) common.DecodeError!bool {
+    const ins = d.ins;
+    const Kind = struct {
+        const kmov_rm = 0;
+        const kmov_mem = 1;
+        const kmov_gpr_in = 2;
+        const kmov_gpr_out = 3;
+        const kand = 4;
+        const kandn = 5;
+        const kor = 6;
+        const kxor = 7;
+        const kxnor = 8;
+        const knot = 9;
+        const ktest = 10;
+        const kshift = 11;
+        const kunpck = 12;
+    };
+    if (map == 1) {
+        switch (op) {
+            0x90, 0x91, 0x92, 0x93 => {
+                const wid = (if (op == 0x92 or op == 0x93)
+                    kmaskGprWidth(pp, w)
+                else
+                    kmaskWidth(pp, w)) orelse return false;
+                if (!ins.has_modrm) return false;
+                if (op == 0x90) {
+                    if (ins.md == 3) {
+                        if (ins.reg >= 8 or ins.rm >= 8) return common.invalid(d.s, d.raw);
+                    } else if (ins.reg >= 8) return common.invalid(d.s, d.raw);
+                    ins.form = @as(u8, Kind.kmov_rm) | (@as(u8, wid) << 4);
+                } else if (op == 0x91) {
+                    if (ins.md == 3 or ins.reg >= 8) return common.invalid(d.s, d.raw);
+                    ins.form = @as(u8, Kind.kmov_mem) | (@as(u8, wid) << 4);
+                } else if (op == 0x92) {
+                    if (ins.md != 3 or ins.reg >= 8) return common.invalid(d.s, d.raw);
+                    ins.form = @as(u8, Kind.kmov_gpr_in) | (@as(u8, wid) << 4);
+                } else {
+                    if (ins.md != 3 or ins.rm >= 8) return common.invalid(d.s, d.raw);
+                    ins.form = @as(u8, Kind.kmov_gpr_out) | (@as(u8, wid) << 4);
+                }
+                if (vvvv != 0) return common.invalid(d.s, d.raw);
+                ins.op = .avx;
+                ins.aux = @intFromEnum(Avx.kmask);
+                return true;
+            },
+            0x41, 0x42, 0x45, 0x46, 0x47 => {
+                const wid = kmaskWidth(pp, w) orelse return false;
+                if (ins.md != 3 or ins.reg >= 8 or ins.rm >= 8 or vvvv >= 8)
+                    return common.invalid(d.s, d.raw);
+                const kind: u8 = switch (op) {
+                    0x41 => Kind.kand,
+                    0x42 => Kind.kandn,
+                    0x45 => Kind.kor,
+                    0x46 => Kind.kxnor,
+                    else => Kind.kxor,
+                };
+                ins.op = .avx;
+                ins.aux = @intFromEnum(Avx.kmask);
+                ins.form = @as(u8, kind) | (@as(u8, wid) << 4);
+                return true;
+            },
+            0x44 => {
+                const wid = kmaskWidth(pp, w) orelse return false;
+                if (ins.md != 3 or ins.reg >= 8 or ins.rm >= 8 or vvvv != 0)
+                    return common.invalid(d.s, d.raw);
+                ins.op = .avx;
+                ins.aux = @intFromEnum(Avx.kmask);
+                ins.form = @as(u8, Kind.knot) | (@as(u8, wid) << 4);
+                return true;
+            },
+            0x99 => {
+                const wid = kmaskWidth(pp, w) orelse return false;
+                if (ins.md != 3 or ins.reg >= 8 or ins.rm >= 8 or vvvv != 0)
+                    return common.invalid(d.s, d.raw);
+                ins.op = .avx;
+                ins.aux = @intFromEnum(Avx.kmask);
+                ins.form = @as(u8, Kind.ktest) | (@as(u8, wid) << 4);
+                return true;
+            },
+            0x4b => {
+                var wid: u2 = undefined;
+                if (pp == 1 and !w) {
+                    wid = 0; // KUNPCKBW
+                } else if (pp == 0 and !w) {
+                    wid = 1; // KUNPCKWD
+                } else if (pp == 0 and w) {
+                    wid = 2; // KUNPCKDQ
+                } else return false;
+                if (ins.md != 3 or ins.reg >= 8 or ins.rm >= 8 or vvvv >= 8)
+                    return common.invalid(d.s, d.raw);
+                ins.op = .avx;
+                ins.aux = @intFromEnum(Avx.kmask);
+                ins.form = @as(u8, Kind.kunpck) | (@as(u8, wid) << 4);
+                return true;
+            },
+            else => {},
+        }
+    } else if (map == 3 and op >= 0x30 and op <= 0x33) {
+        if (pp != 1) return false;
+        const left = op == 0x32 or op == 0x33;
+        const dq = op == 0x31 or op == 0x33;
+        const wid: u2 = (if (dq) @as(u2, 2) else 0) + @as(u2, @intFromBool(w));
+        if (ins.md != 3 or ins.reg >= 8 or ins.rm >= 8 or vvvv != 0)
+            return common.invalid(d.s, d.raw);
+        ins.imm = try d.immN(1);
         ins.op = .avx;
-        ins.aux = @intFromEnum(if (op == 0x6f) Avx.evex_movdqu_load else Avx.evex_movdqu_store);
-        return;
+        ins.aux = @intFromEnum(Avx.kmask);
+        ins.form = @as(u8, Kind.kshift) | (@as(u8, wid) << 4) | (if (left) @as(u8, 0x40) else 0);
+        return true;
     }
-    if (pp == 0 and op == 0x58) {
-        ins.op = .avx;
-        ins.aux = @intFromEnum(if (w) Avx.evex_vaddpd else Avx.evex_vaddps);
-        return;
-    }
-    return common.invalid(d.s, d.raw);
+    return false;
 }
 
 /// VEX-encoded BMI1/BMI2 (2-byte C5 or 3-byte C4 prefix). Only the BMI
@@ -1395,6 +1679,7 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
         return;
     }
     try d.modrm();
+    if (try kmaskDecode(d, map, op, pp, w, vvvv)) return;
     if (map == 2) {
         switch (op) {
             0xf2 => if (pp == 0) {

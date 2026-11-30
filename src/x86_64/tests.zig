@@ -1696,8 +1696,10 @@ test "x86_64: cpuid leaf 7 advertises BMI/AVX2/ADX/SHA/GFNI" {
     try t.expect(ebx & (1 << 19) != 0); // ADX
     try t.expect(ebx & (1 << 29) != 0); // SHA
     try t.expect(ecx & (1 << 8) != 0); // GFNI
-    try t.expect(ebx & (1 << 16) == 0); // AVX-512F: not implemented
-    try t.expect(ebx & (1 << 28) == 0); // AVX-512CD: not implemented
+    const avx512_clear = [_]u6{ 16, 17, 21, 26, 27, 28, 30, 31 };
+    for (avx512_clear) |bit| {
+        try t.expect(ebx & (@as(u64, 1) << bit) == 0);
+    }
 }
 
 test "x86_64: AES/PCLMULQDQ and BMI encodings decode (no #UD)" {
@@ -3791,18 +3793,716 @@ test "x86_64: EVEX first increment (VMOVDQU64, VADDPS/PD, upper zeroing)" {
         for (0..8) |i| try t.expectEqual(@as(u64, 0), z1[i]);
         try t.expectEqual([8]u64{ 0x2222, 0x2222, 0x2222, 0x2222, 0x2222, 0x2222, 0x2222, 0x2222 }, testZmmGet(&m, 16));
     }
-    // Masked EVEX (k1), zeroing, broadcast and rounding stay #UD.
+}
+
+test "x86_64: EVEX opmask instructions (KMOV/KLOGIC/KTEST/KSHIFT/KUNPCK)" {
+    // KUNPCKBW k3 = (k2 << 8) | k1 (low half from rm, high from vvvv).
     {
-        const invalid = [_][]const u8{
-            &.{ 0x62, 0xf1, 0x74, 0x49, 0x58, 0xc2 }, // {k1}
-            &.{ 0x62, 0xf1, 0x74, 0xc8, 0x58, 0xc2 }, // {z}
-            &.{ 0x62, 0xf1, 0x74, 0x58, 0x58, 0xc2 }, // {1to16}
-        };
-        for (invalid) |bytes| {
-            var m = try Machine.init(t.allocator);
-            defer m.deinit();
-            m.code(0x1000, bytes);
-            try t.expectEqual(EV_ILLEGAL, m.run(1));
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.k[1] = 0x00ff;
+        m.regs.k[2] = 0xa5;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xed, 0x4b, 0xd9 }); // kunpckbw %k1,%k2,%k3
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xa5ff), m.regs.k[3]);
+    }
+    // KANDW/KANDNW/KORW/KXORW/knotw, all width-masked and zero-extended.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.k[1] = 0xff00;
+        m.regs.k[2] = 0x0f0f;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xec, 0x41, 0xd9 }); // kandw
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0f00), m.regs.k[3]);
+        m.code(0x1000, &[_]u8{ 0xc5, 0xec, 0x42, 0xd9 }); // kandnw
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xf000), m.regs.k[3]);
+        m.code(0x1000, &[_]u8{ 0xc5, 0xec, 0x45, 0xd9 }); // korw
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xff0f), m.regs.k[3]);
+        m.code(0x1000, &[_]u8{ 0xc5, 0xec, 0x47, 0xd9 }); // kxorw
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xf00f), m.regs.k[3]);
+        m.regs.k[1] = 0xffff_ffff_ffff_0000;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf8, 0x44, 0xd1 }); // knotw %k1,%k2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xffff), m.regs.k[2]);
+    }
+    // KTESTB flags: ZF=(reg&rm)==0, CF=(reg&~rm)==0, others clear.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.k[1] = 0xf0;
+        m.regs.k[2] = 0x0f;
+        m.regs.eflags = state.CF | state.PF | state.AF | state.SF | state.OF | state.ZF;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0x99, 0xd1 }); // ktestb %k1,%k2
+        _ = m.run(1);
+        try t.expectEqual(state.ZF, m.regs.eflags & (state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF));
+
+        m.regs.k[2] = 0xf0;
+        m.regs.eflags = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0x99, 0xd1 });
+        _ = m.run(1);
+        try t.expectEqual(state.CF, m.regs.eflags & (state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF));
+
+        m.regs.k[1] = 0x00f0;
+        m.regs.k[2] = 0x001f;
+        m.regs.eflags = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0x99, 0xd1 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.eflags & (state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF));
+    }
+    // KSHIFTLB/kshiftrq with counts past the element width.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.k[1] = 0x8001;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x79, 0x32, 0xd1, 0x03 }); // kshiftlb $3
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x08), m.regs.k[2]);
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x79, 0x32, 0xd1, 0x0c }); // kshiftlb $12
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.k[2]);
+        m.regs.k[1] = 0x8000_0000_0000_0000;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0xf9, 0x31, 0xd1, 0x04 }); // kshiftrq $4
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0800_0000_0000_0000), m.regs.k[2]);
+    }
+    // KMOVB/W/D/Q register/memory/GPR directions and zero extension.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0xffff_ffff_ffff_ffff;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0x92, 0xd0 }); // kmovb %eax,%k2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xff), m.regs.k[2]);
+        m.regs.rax = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0x93, 0xc2 }); // kmovb %k2,%eax
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xff), m.regs.rax);
+        m.regs.rax = 0x1234_5678_9abc_def0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfb, 0x92, 0xd0 }); // kmovd %eax,%k2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x9abc_def0), m.regs.k[2]);
+        m.regs.rax = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfb, 0x93, 0xc2 }); // kmovd %k2,%eax
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x9abc_def0), m.regs.rax);
+        m.regs.rax = 0x0123_4567_89ab_cdef;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe1, 0xfb, 0x92, 0xd0 }); // kmovq %rax,%k2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), m.regs.k[2]);
+        m.regs.rax = 0;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe1, 0xfb, 0x93, 0xc2 }); // kmovq %k2,%rax
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0123_4567_89ab_cdef), m.regs.rax);
+        // kmovw k -> m16 / m16 -> k
+        m.regs.k[1] = 0xabcd;
+        m.regs.rcx = 0x20000;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf8, 0x91, 0x09 }); // kmovw %k1,(%rcx)
+        _ = m.run(1);
+        try t.expectEqual(@as(u16, 0xabcd), std.mem.readInt(u16, m.at(0x20000)[0..2], .little));
+        m.regs.k[1] = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf8, 0x90, 0x09 }); // kmovw (%rcx),%k1
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xabcd), m.regs.k[1]);
+    }
+}
+
+fn testZmmSet32(m: *Machine, i: u5, vals: [16]u32) void {
+    testZmmSet(m, i, .{
+        @as(u64, vals[1]) << 32 | vals[0],
+        @as(u64, vals[3]) << 32 | vals[2],
+        @as(u64, vals[5]) << 32 | vals[4],
+        @as(u64, vals[7]) << 32 | vals[6],
+        @as(u64, vals[9]) << 32 | vals[8],
+        @as(u64, vals[11]) << 32 | vals[10],
+        @as(u64, vals[13]) << 32 | vals[12],
+        @as(u64, vals[15]) << 32 | vals[14],
+    });
+}
+
+fn testZmmGet32(m: *Machine, i: u5) [16]u32 {
+    const v = testZmmGet(m, i);
+    var out: [16]u32 = undefined;
+    for (0..8) |j| {
+        out[2 * j] = @truncate(v[j]);
+        out[2 * j + 1] = @truncate(v[j] >> 32);
+    }
+    return out;
+}
+
+test "x86_64: EVEX masked moves, alignment and fault suppression" {
+    // VMOVDQU32 load {k1}{z} and merge.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (0..64) |i| m.at(0x20000 + i)[0] = @intCast(i);
+        m.regs.rax = 0x20000;
+        m.regs.k[1] = 0x00ff;
+        testZmmSet32(&m, 1, @splat(0xdead_beef));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0xc9, 0x6f, 0x08 }); // zmm1{k1}{z}, [rax]
+        _ = m.run(1);
+        var v = testZmmGet32(&m, 1);
+        for (0..8) |i| try t.expectEqual(@as(u32, @intCast(i * 4)) | (@as(u32, @intCast(i * 4 + 1)) << 8) |
+            (@as(u32, @intCast(i * 4 + 2)) << 16) | (@as(u32, @intCast(i * 4 + 3)) << 24), v[i]);
+        for (8..16) |i| try t.expectEqual(@as(u32, 0), v[i]);
+        // Merge variant keeps the old lanes.
+        testZmmSet32(&m, 1, @splat(0xdead_beef));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0x49, 0x6f, 0x08 });
+        _ = m.run(1);
+        v = testZmmGet32(&m, 1);
+        for (8..16) |i| try t.expectEqual(@as(u32, 0xdead_beef), v[i]);
+    }
+    // Masked store writes only active elements; masked-off bytes stay put.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (0..64) |i| m.at(0x20000 + i)[0] = 0xcc;
+        m.regs.rax = 0x20000;
+        m.regs.k[1] = 0x5555;
+        var vals: [16]u32 = undefined;
+        for (0..16) |i| vals[i] = @intCast(0x1000 + i);
+        testZmmSet32(&m, 1, vals);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0x49, 0x7f, 0x08 }); // [rax]{k1}, zmm1
+        _ = m.run(1);
+        for (0..16) |i| {
+            const off = i * 4;
+            const got = std.mem.readInt(u32, m.at(0x20000 + off)[0..4], .little);
+            if ((i & 1) == 0) {
+                try t.expectEqual(vals[i], got);
+            } else {
+                try t.expectEqual(@as(u32, 0xcccc_cccc), got);
+            }
         }
+    }
+    // Byte and word element masking.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (0..64) |i| m.at(0x20000 + i)[0] = @intCast(0x80 + i);
+        m.regs.rax = 0x20000;
+        m.regs.k[1] = 0xaaaa_aaaa_aaaa_aaaa;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7f, 0xc9, 0x6f, 0x08 }); // vmovdqu8 zmm1{k1}{z}, [rax]
+        _ = m.run(1);
+        const bytes: [64]u8 = @bitCast(testZmmGet(&m, 1));
+        for (0..64) |i| {
+            if (i & 1 != 0) {
+                try t.expectEqual(@as(u8, @intCast(0x80 + i)), bytes[i]);
+            } else {
+                try t.expectEqual(@as(u8, 0), bytes[i]);
+            }
+        }
+        // Word lanes: only the first 16 words are written; the rest keep
+        // their previous bytes.
+        for (0..64) |i| m.at(0x20000 + i)[0] = 0xcc;
+        var words: [32]u16 = undefined;
+        for (0..32) |i| words[i] = @intCast(0x4000 + i);
+        var wq: [8]u64 = undefined;
+        for (0..8) |i| {
+            wq[i] = @as(u64, words[4 * i]) | (@as(u64, words[4 * i + 1]) << 16) |
+                (@as(u64, words[4 * i + 2]) << 32) | (@as(u64, words[4 * i + 3]) << 48);
+        }
+        testZmmSet(&m, 1, wq);
+        m.regs.k[1] = 0xffff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0xff, 0x49, 0x7f, 0x08 }); // vmovdqu16 [rax]{k1}, zmm1
+        _ = m.run(1);
+        for (0..16) |i| try t.expectEqual(words[i], std.mem.readInt(u16, m.at(0x20000 + 2 * i)[0..2], .little));
+        for (16..32) |i| try t.expectEqual(@as(u16, 0xcccc), std.mem.readInt(u16, m.at(0x20000 + 2 * i)[0..2], .little));
+    }
+    // Register-to-register masked move with merge and zeroing.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet(&m, 1, @splat(0x1111_1111_1111_1111));
+        testZmmSet(&m, 2, @splat(0x2222_2222_2222_2222));
+        m.regs.k[1] = 0x0003;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0xfe, 0x49, 0x6f, 0xca }); // vmovdqu64 zmm1{k1}, zmm2
+        _ = m.run(1);
+        var v = testZmmGet(&m, 1);
+        try t.expectEqual(@as(u64, 0x2222_2222_2222_2222), v[0]);
+        try t.expectEqual(@as(u64, 0x2222_2222_2222_2222), v[1]);
+        try t.expectEqual(@as(u64, 0x1111_1111_1111_1111), v[2]);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0xc9, 0x6f, 0xca }); // vmovdqu32 zmm1{k1}{z}, zmm2
+        _ = m.run(1);
+        v = testZmmGet(&m, 1);
+        try t.expectEqual(@as(u64, 0x2222_2222_2222_2222), v[0]);
+        try t.expectEqual(@as(u64, 0), v[1]);
+        try t.expectEqual(@as(u64, 0), v[2]);
+        // 7F with a register destination merges/zeroes into ModRM.rm.
+        testZmmSet(&m, 1, @splat(0x1111_1111_1111_1111));
+        testZmmSet(&m, 2, @splat(0x2222_2222_2222_2222));
+        m.regs.k[1] = 0x0f;
+        // 7F: ModRM.reg is the source (zmm1) and ModRM.rm the destination
+        // (zmm2).
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0x49, 0x7f, 0xca });
+        _ = m.run(1);
+        const d = testZmmGet(&m, 2);
+        try t.expectEqual(@as(u64, 0x1111_1111_1111_1111), d[0]);
+        try t.expectEqual(@as(u64, 0x1111_1111_1111_1111), d[1]);
+        try t.expectEqual(@as(u64, 0x2222_2222_2222_2222), d[2]);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0xc9, 0x7f, 0xca }); // {z}
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), testZmmGet(&m, 2)[2]);
+    }
+    // Aligned forms fault when an element is active, but a fully masked
+    // access suppresses the alignment check too.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x20001;
+        m.regs.k[1] = 0xffff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7d, 0x49, 0x6f, 0x08 }); // vmovdqa32 zmm1{k1}, [rax]
+        try t.expectEqual(EV_MISALIGNED, m.run(1));
+        m.regs.k[1] = 0;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7d, 0x49, 0x6f, 0x08 });
+        _ = m.run(1);
+        m.regs.k[1] = 0xffff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7c, 0x49, 0x29, 0x08 }); // vmovaps [rax]{k1}, zmm1
+        try t.expectEqual(EV_MISALIGNED, m.run(1));
+        m.regs.k[1] = 0;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7c, 0x49, 0x29, 0x08 });
+        _ = m.run(1);
+    }
+    // Masked load must not touch masked-off pages.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x20ff0; // 16 bytes before the end of the mapped page
+        m.regs.k[1] = 0x000f; // first four dword lanes
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0x49, 0x6f, 0x08 }); // vmovdqu32 zmm1{k1}, [rax]
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), testZmmGet(&m, 1)[2]);
+    }
+}
+
+test "x86_64: EVEX FP masking, broadcast, embedded rounding and MXCSR" {
+    const one: u32 = 0x3f80_0000;
+    const two: u32 = 0x4000_0000;
+    const nine: u32 = 0x4110_0000;
+    const half_ulp: u32 = 0x3380_0000; // 2^-24
+    // Masked VADDPS merge and zeroing.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet32(&m, 0, @splat(nine));
+        testZmmSet32(&m, 1, @splat(one));
+        testZmmSet32(&m, 2, @splat(two));
+        m.regs.k[1] = 0x00ff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x74, 0x49, 0x58, 0xc2 }); // zmm0{k1}, zmm1, zmm2
+        _ = m.run(1);
+        var v = testZmmGet32(&m, 0);
+        for (0..8) |i| try t.expectEqual(@as(u32, 0x4040_0000), v[i]);
+        for (8..16) |i| try t.expectEqual(nine, v[i]);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x74, 0xc9, 0x58, 0xc2 }); // {z}
+        _ = m.run(1);
+        v = testZmmGet32(&m, 0);
+        for (0..8) |i| try t.expectEqual(@as(u32, 0x4040_0000), v[i]);
+        for (8..16) |i| try t.expectEqual(@as(u32, 0), v[i]);
+    }
+    // Memory broadcast: all lanes add the single 3.0f element.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x20000;
+        std.mem.writeInt(u32, m.at(0x20040)[0..4], 0x4040_0000, .little); // 3.0
+        testZmmSet32(&m, 1, @splat(one));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x74, 0x58, 0x58, 0x40, 0x10 }); // vaddps zmm0,zmm1,[rax+64]{1to16}
+        _ = m.run(1);
+        const v = testZmmGet32(&m, 0);
+        for (0..16) |i| try t.expectEqual(@as(u32, 0x4080_0000), v[i]); // 4.0
+    }
+    // Embedded rounding: 1.0 + 2^-24 is a halfway case for RNE.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet32(&m, 1, @splat(one));
+        testZmmSet32(&m, 2, @splat(half_ulp));
+        const enc = [_][6]u8{
+            .{ 0x62, 0xf1, 0x74, 0x18, 0x58, 0xc2 }, // {rn-sae}
+            .{ 0x62, 0xf1, 0x74, 0x38, 0x58, 0xc2 }, // {rd-sae}
+            .{ 0x62, 0xf1, 0x74, 0x58, 0x58, 0xc2 }, // {ru-sae}
+            .{ 0x62, 0xf1, 0x74, 0x78, 0x58, 0xc2 }, // {rz-sae}
+        };
+        const want = [_]u32{ one, one, one + 1, one };
+        for (enc, 0..) |bytes, i| {
+            testZmmSet32(&m, 0, @splat(0));
+            m.regs.mxcsr = 0x1f80;
+            m.code(0x1000, &bytes);
+            _ = m.run(1);
+            const v = testZmmGet32(&m, 0);
+            for (0..16) |j| try t.expectEqual(want[i], v[j]);
+            try t.expectEqual(@as(u32, 0x1f80), m.regs.mxcsr);
+        }
+        // Without SAE the same add reports PE.
+        testZmmSet32(&m, 0, @splat(0));
+        m.regs.mxcsr = 0x1f80;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x74, 0x48, 0x58, 0xc2 });
+        _ = m.run(1);
+        try t.expect(m.regs.mxcsr & 0x20 != 0);
+        try t.expectEqual(@as(u32, 0), m.regs.mxcsr & 0x11); // no IE/UE
+    }
+    // 256-bit masked VADDPD with qword lanes.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        const v1: [8]u64 = @splat(0x3ff0_0000_0000_0000); // 1.0
+        const v2: [8]u64 = @splat(0x4000_0000_0000_0000); // 2.0
+        testZmmSet(&m, 0, @splat(0x7ff0_0000_0000_0000));
+        testZmmSet(&m, 1, v1);
+        testZmmSet(&m, 2, v2);
+        m.regs.k[1] = 0x03;
+        // vaddpd ymm0{k1}, ymm1, ymm2
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0xf5, 0x29, 0x58, 0xc2 });
+        _ = m.run(1);
+        const out = testZmmGet(&m, 0);
+        try t.expectEqual(@as(u64, 0x4008_0000_0000_0000), out[0]); // 3.0
+        try t.expectEqual(@as(u64, 0x4008_0000_0000_0000), out[1]);
+        try t.expectEqual(@as(u64, 0x7ff0_0000_0000_0000), out[2]);
+        try t.expectEqual(@as(u64, 0x7ff0_0000_0000_0000), out[3]);
+        try t.expectEqual(@as(u64, 0), out[4]);
+    }
+}
+
+test "x86_64: EVEX packed integer arithmetic and mask compares" {
+    // Masked dword add (zero) and qword add (merge).
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var a: [16]u32 = undefined;
+        var b: [16]u32 = undefined;
+        for (0..16) |i| {
+            a[i] = @intCast(0x1000_0000 + i);
+            b[i] = @intCast(0x2000_0000 + i);
+        }
+        testZmmSet32(&m, 0, @splat(0xdead_beef));
+        testZmmSet32(&m, 1, a);
+        testZmmSet32(&m, 2, b);
+        m.regs.k[1] = 0x00ff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0xc9, 0xfe, 0xc2 }); // vpaddd zmm0{k1}{z}, zmm1, zmm2
+        _ = m.run(1);
+        const v = testZmmGet32(&m, 0);
+        for (0..8) |i| try t.expectEqual(a[i] +% b[i], v[i]);
+        for (8..16) |i| try t.expectEqual(@as(u32, 0), v[i]);
+
+        m.regs.k[1] = 0x03;
+        testZmmSet(&m, 0, @splat(0x9999_9999_9999_9999));
+        testZmmSet(&m, 1, .{ 10, 20, 30, 40, 0, 0, 0, 0 });
+        testZmmSet(&m, 2, .{ 1, 2, 3, 4, 0, 0, 0, 0 });
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0xf5, 0x49, 0xd4, 0xc2 }); // vpaddq zmm0{k1}, zmm1, zmm2
+        _ = m.run(1);
+        const q = testZmmGet(&m, 0);
+        try t.expectEqual(@as(u64, 11), q[0]);
+        try t.expectEqual(@as(u64, 22), q[1]);
+        for (2..8) |i| try t.expectEqual(@as(u64, 0x9999_9999_9999_9999), q[i]);
+    }
+    // Wrap-around, multiply and signed/unsigned min/max.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet32(&m, 0, @splat(0));
+        testZmmSet32(&m, 1, @splat(0xffff_ffff));
+        testZmmSet32(&m, 2, @splat(3));
+        m.regs.k[1] = 0xffff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0xc9, 0xfa, 0xc2 }); // vpsubd zmm0{k1}{z}, zmm1, zmm2
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0xffff_fffc), testZmmGet32(&m, 0)[0]);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x48, 0xfa, 0xc2 }); // vpsubd unmasked
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0xffff_fffc), testZmmGet32(&m, 0)[15]);
+
+        testZmmSet32(&m, 1, @splat(0x0001_0001));
+        testZmmSet32(&m, 2, @splat(3));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x75, 0x48, 0x40, 0xc2 }); // vpmulld
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x0003_0003), testZmmGet32(&m, 0)[0]);
+
+        testZmmSet(&m, 1, @splat(@bitCast(@as(i64, -5))));
+        testZmmSet(&m, 2, @splat(3));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0xf5, 0x48, 0x39, 0xc2 }); // vpminsq
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, @bitCast(@as(i64, -5))), testZmmGet(&m, 0)[0]);
+        testZmmSet(&m, 1, @splat(0xffff_ffff));
+        testZmmSet(&m, 2, @splat(1));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x75, 0x48, 0x3b, 0xc2 }); // vpminud
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 1), testZmmGet32(&m, 0)[0]);
+        testZmmSet32(&m, 1, @splat(0xffff_fffb));
+        testZmmSet32(&m, 2, @splat(3));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0x75, 0x48, 0x3f, 0xc2 }); // vpmaxud
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0xffff_fffb), testZmmGet32(&m, 0)[0]);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0xf5, 0x48, 0x40, 0xc2 }); // vpmullq
+        testZmmSet(&m, 1, @splat(0x0000_0001_0000_0001));
+        testZmmSet(&m, 2, @splat(3));
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0000_0003_0000_0003), testZmmGet(&m, 0)[0]);
+    }
+    // Logical ops and integer broadcast.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x20000;
+        std.mem.writeInt(u32, m.at(0x20010)[0..4], 0x0f0f_0f0f, .little); // disp8 1 * 4? no, use +16 with N=4 -> disp8 4
+        testZmmSet32(&m, 1, @splat(0xf0f0_f0f0));
+        // vpord zmm0,zmm1,[rax+16]{1to16}
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x58, 0xeb, 0x40, 0x04 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0xffff_ffff), testZmmGet32(&m, 0)[0]);
+        testZmmSet32(&m, 1, @splat(0xffff_ffff));
+        testZmmSet32(&m, 2, @splat(0x0000_ffff));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x48, 0xdb, 0xc2 }); // vpandd
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x0000_ffff), testZmmGet32(&m, 0)[0]);
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x48, 0xef, 0xc2 }); // vpxord
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0xffff_0000), testZmmGet32(&m, 0)[0]);
+    }
+    // Mask-destination compares: zeroing mask, upper bits zero, 128-bit VL.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var a: [16]u32 = undefined;
+        var b: [16]u32 = undefined;
+        for (0..16) |i| {
+            a[i] = @intCast(i);
+            b[i] = @intCast(i);
+        }
+        b[2] = 99;
+        testZmmSet32(&m, 1, a);
+        testZmmSet32(&m, 2, b);
+        m.regs.k[1] = 0xffff_ffff_ffff_ffff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x48, 0x76, 0xca }); // vpcmpeqd k1
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xfffb), m.regs.k[1]);
+        m.regs.k[1] = 0xffff_ffff_ffff_ffff;
+        m.regs.k[2] = 0x5555;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x4a, 0x76, 0xca }); // k1{k2}
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x5551), m.regs.k[1]);
+        m.regs.k[1] = 0xffff_ffff_ffff_ffff;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x08, 0x76, 0xca }); // 128-bit
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xb), m.regs.k[1]);
+        // Signed compare: -1 > 1 is false for the first lane; 5 > 1 true.
+        testZmmSet32(&m, 1, @splat(0xffff_ffff));
+        testZmmSet32(&m, 2, @splat(1));
+        m.regs.k[1] = 0;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x48, 0x66, 0xca }); // vpcmpgtd
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0), m.regs.k[1]);
+        testZmmSet(&m, 1, @splat(5));
+        testZmmSet(&m, 2, @splat(1));
+        m.regs.k[1] = 0;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf2, 0xf5, 0x48, 0x37, 0xca }); // vpcmpgtq
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xff), m.regs.k[1]);
+    }
+}
+
+test "x86_64: EVEX Stage 1 corpus decodes and invalid forms trap" {
+    // One encoding per implemented instruction/width. Memory operands are
+    // mapped so the decoder and a single execution both succeed.
+    const valid = [_][]const u8{
+        // moves
+        &.{ 0x62, 0xf1, 0x7e, 0xc9, 0x6f, 0x08 }, // vmovdqu32 zmm1{k1}{z},[rax]
+        &.{ 0x62, 0xf1, 0x7e, 0x49, 0x7f, 0x08 }, // vmovdqu32 [rax]{k1},zmm1
+        &.{ 0x62, 0xf1, 0xfe, 0x49, 0x6f, 0xca }, // vmovdqu64 zmm1{k1},zmm2
+        &.{ 0x62, 0xf1, 0x7f, 0xc9, 0x6f, 0x08 }, // vmovdqu8 zmm1{k1}{z},[rax]
+        &.{ 0x62, 0xf1, 0xff, 0x4a, 0x7f, 0x08 }, // vmovdqu16 [rax]{k2},zmm1
+        &.{ 0x62, 0xf1, 0x7d, 0x49, 0x6f, 0x08 }, // vmovdqa32 zmm1{k1},[rax]
+        &.{ 0x62, 0xf1, 0x7c, 0x49, 0x29, 0x08 }, // vmovaps [rax]{k1},zmm1
+        &.{ 0x62, 0xf1, 0xfd, 0xc9, 0x28, 0x08 }, // vmovapd zmm1{k1}{z},[rax]
+        &.{ 0x62, 0xf1, 0x7c, 0x49, 0x11, 0x08 }, // vmovups [rax]{k1},zmm1
+        &.{ 0x62, 0xf1, 0xfd, 0x49, 0x10, 0x08 }, // vmovupd zmm1{k1},[rax]
+        // FP
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x58, 0xc2 }, // vaddps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x58, 0xc2 }, // vaddpd
+        &.{ 0x62, 0xf1, 0x74, 0xc9, 0x5c, 0xc2 }, // vsubps
+        &.{ 0x62, 0xf1, 0xf5, 0xc9, 0x5c, 0xc2 }, // vsubpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x59, 0xc2 }, // vmulps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x59, 0xc2 }, // vmulpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x5e, 0xc2 }, // vdivps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x5e, 0xc2 }, // vdivpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x5d, 0xc2 }, // vminps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x5d, 0xc2 }, // vminpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x5f, 0xc2 }, // vmaxps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x5f, 0xc2 }, // vmaxpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x54, 0xc2 }, // vandps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x54, 0xc2 }, // vandpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x55, 0xc2 }, // vandnps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x55, 0xc2 }, // vandnpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x56, 0xc2 }, // vorps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x56, 0xc2 }, // vorpd
+        &.{ 0x62, 0xf1, 0x74, 0x49, 0x57, 0xc2 }, // vxorps
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0x57, 0xc2 }, // vxorpd
+        // rounding forms
+        &.{ 0x62, 0xf1, 0x74, 0x18, 0x58, 0xc2 }, // {rn-sae}
+        &.{ 0x62, 0xf1, 0x74, 0x38, 0x58, 0xc2 }, // {rd-sae}
+        &.{ 0x62, 0xf1, 0x74, 0x58, 0x58, 0xc2 }, // {ru-sae}
+        &.{ 0x62, 0xf1, 0x74, 0x78, 0x58, 0xc2 }, // {rz-sae}
+        // integers
+        &.{ 0x62, 0xf1, 0x75, 0x49, 0xfe, 0xc2 }, // vpaddd
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0xd4, 0xc2 }, // vpaddq
+        &.{ 0x62, 0xf1, 0x75, 0x49, 0xfa, 0xc2 }, // vpsubd
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0xfb, 0xc2 }, // vpsubq
+        &.{ 0x62, 0xf1, 0x75, 0x49, 0xdb, 0xc2 }, // vpandd
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0xdb, 0xc2 }, // vpandq
+        &.{ 0x62, 0xf1, 0x75, 0x49, 0xeb, 0xc2 }, // vpord
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0xeb, 0xc2 }, // vporq
+        &.{ 0x62, 0xf1, 0x75, 0x49, 0xef, 0xc2 }, // vpxord
+        &.{ 0x62, 0xf1, 0xf5, 0x49, 0xef, 0xc2 }, // vpxorq
+        &.{ 0x62, 0xf2, 0x75, 0x49, 0x40, 0xc2 }, // vpmulld
+        &.{ 0x62, 0xf2, 0xf5, 0x49, 0x40, 0xc2 }, // vpmullq
+        &.{ 0x62, 0xf2, 0x75, 0x49, 0x39, 0xc2 }, // vpminsd
+        &.{ 0x62, 0xf2, 0xf5, 0x49, 0x39, 0xc2 }, // vpminsq
+        &.{ 0x62, 0xf2, 0x75, 0x49, 0x3b, 0xc2 }, // vpminud
+        &.{ 0x62, 0xf2, 0xf5, 0x49, 0x3b, 0xc2 }, // vpminuq
+        &.{ 0x62, 0xf2, 0x75, 0x49, 0x3d, 0xc2 }, // vpmaxsd
+        &.{ 0x62, 0xf2, 0xf5, 0x49, 0x3d, 0xc2 }, // vpmaxsq
+        &.{ 0x62, 0xf2, 0x75, 0x49, 0x3f, 0xc2 }, // vpmaxud
+        &.{ 0x62, 0xf2, 0xf5, 0x49, 0x3f, 0xc2 }, // vpmaxuq
+        // compares
+        &.{ 0x62, 0xf1, 0x75, 0x48, 0x76, 0xca }, // vpcmpeqd
+        &.{ 0x62, 0xf2, 0xf5, 0x48, 0x29, 0xca }, // vpcmpeqq
+        &.{ 0x62, 0xf1, 0x75, 0x48, 0x66, 0xca }, // vpcmpgtd
+        &.{ 0x62, 0xf2, 0xf5, 0x48, 0x37, 0xca }, // vpcmpgtq
+        // opmask
+        &.{ 0xc5, 0xf9, 0x90, 0xd1 }, // kmovb k,k
+        &.{ 0xc5, 0xf8, 0x90, 0xd1 }, // kmovw k,k
+        &.{ 0xc4, 0xe1, 0xf9, 0x90, 0xd1 }, // kmovd k,k
+        &.{ 0xc4, 0xe1, 0xf8, 0x90, 0xd1 }, // kmovq k,k
+        &.{ 0xc5, 0xf9, 0x92, 0xd0 }, // kmovb r,k
+        &.{ 0xc5, 0xfb, 0x92, 0xd0 }, // kmovd r,k
+        &.{ 0xc4, 0xe1, 0xfb, 0x92, 0xd0 }, // kmovq r,k
+        &.{ 0xc5, 0xed, 0x41, 0xd9 }, // kandb
+        &.{ 0xc5, 0xec, 0x41, 0xd9 }, // kandw
+        &.{ 0xc5, 0xed, 0x42, 0xd9 }, // kandnb
+        &.{ 0xc5, 0xed, 0x45, 0xd9 }, // korb
+        &.{ 0xc5, 0xed, 0x47, 0xd9 }, // kxorb
+        &.{ 0xc5, 0xed, 0x46, 0xd9 }, // kxnorb
+        &.{ 0xc5, 0xf9, 0x44, 0xd1 }, // knotb
+        &.{ 0xc5, 0xf9, 0x99, 0xd1 }, // ktestb
+        &.{ 0xc4, 0xe3, 0x79, 0x32, 0xd1, 0x03 }, // kshiftlb
+        &.{ 0xc4, 0xe3, 0xf9, 0x31, 0xd1, 0x03 }, // kshiftrq
+        &.{ 0xc5, 0xed, 0x4b, 0xd9 }, // kunpckbw
+        &.{ 0xc5, 0xec, 0x4b, 0xd9 }, // kunpckwd
+        &.{ 0xc4, 0xe1, 0xec, 0x4b, 0xd9 }, // kunpckdq
+    };
+    for (valid) |bytes| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        m.regs.rax = 0x20000;
+        m.regs.rcx = 0x20000;
+        m.code(0x1000, bytes);
+        try t.expect(m.run(1) != EV_ILLEGAL);
+    }
+    const invalid = [_][]const u8{
+        &.{ 0x62, 0xf1, 0x74, 0xc8, 0x58, 0xc2 }, // {z} with no mask
+        &.{ 0x62, 0xf1, 0x74, 0x68, 0x58, 0xc2 }, // LL=3 without b
+        &.{ 0x62, 0xf1, 0x7e, 0x58, 0x6f, 0x08 }, // move with broadcast
+        &.{ 0x62, 0xf1, 0x75, 0x58, 0xfe, 0xc2 }, // integer b=1 register
+        &.{ 0x62, 0xf1, 0x74, 0x58, 0x5d, 0xc2 }, // minps with static rounding
+        &.{ 0x62, 0xf1, 0x75, 0xc8, 0x76, 0xca }, // compare {z}
+        &.{ 0x62, 0xf1, 0x76, 0x48, 0x58, 0xc2 }, // bad pp/W for vaddps
+        &.{ 0xc5, 0xe9, 0x90, 0xd1 }, // kmovb with vvvv != 0
+        &.{ 0xc5, 0xbd, 0x41, 0xd9 }, // kand with vvvv=8
+        &.{ 0xc5, 0xe9, 0x99, 0xd1 }, // ktest with vvvv != 0
+        &.{ 0xc4, 0xe3, 0x69, 0x32, 0xd9, 0x03 }, // kshiftlb with vvvv != 0
+        &.{ 0xc5, 0xf9, 0x91, 0xd1 }, // kmovb store with mod=3
+        &.{ 0x62, 0xf1, 0x7e, 0xc9, 0x7f, 0x08 }, // move store {z} to memory
+    };
+    for (invalid) |bytes| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.code(0x1000, bytes);
+        try t.expectEqual(EV_ILLEGAL, m.run(1));
+    }
+}
+
+test "x86_64: EVEX 128/256-bit integer forms and masked exceptions" {
+    // 128-bit masked VPADDD zeroing and 256-bit VPSUBD merge.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        var a: [16]u32 = undefined;
+        var b: [16]u32 = undefined;
+        for (0..16) |i| {
+            a[i] = @intCast(0x1000 + i);
+            b[i] = @intCast(0x2000 + i);
+        }
+        testZmmSet32(&m, 1, a);
+        testZmmSet32(&m, 2, b);
+        m.regs.k[1] = 0xf;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0xc9, 0xfe, 0xc2 }); // vpaddd xmm0{k1}{z}
+        _ = m.run(1);
+        var v = testZmmGet32(&m, 0);
+        for (0..4) |i| try t.expectEqual(a[i] +% b[i], v[i]);
+        for (4..16) |i| try t.expectEqual(@as(u32, 0), v[i]);
+        m.regs.k[1] = 0xff;
+        testZmmSet32(&m, 0, @splat(0x7777_7777));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x75, 0x49, 0xfa, 0xc2 }); // vpsubd ymm0{k1}
+        _ = m.run(1);
+        v = testZmmGet32(&m, 0);
+        for (0..8) |i| try t.expectEqual(a[i] -% b[i], v[i]);
+        for (8..16) |i| try t.expectEqual(@as(u32, 0x7777_7777), v[i]);
+    }
+    // Exceptions from masked-off FP lanes are suppressed.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet32(&m, 1, .{ 0x3f80_0000, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+        testZmmSet32(&m, 2, .{ 0x3f80_0000, 0x7f80_0000, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+        m.regs.k[1] = 1;
+        m.regs.mxcsr = 0x1f80;
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x74, 0xc9, 0x59, 0xc2 }); // vmulps zmm0{k1}{z}
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x1f80), m.regs.mxcsr);
+        const v = testZmmGet32(&m, 0);
+        try t.expectEqual(@as(u32, 0x3f80_0000), v[0]);
+        try t.expectEqual(@as(u32, 0), v[1]);
+    }
+}
+
+test "x86_64: EVEX masked store and broadcast fault suppression" {
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1); // exactly one page
+        m.regs.rax = 0x20ff0; // 16 bytes before the end
+        for (0..16) |i| m.at(0x20ff0 + i)[0] = 0xcc;
+        var vals: [16]u32 = undefined;
+        for (0..16) |i| vals[i] = @intCast(0x5000 + i);
+        testZmmSet32(&m, 1, vals);
+        m.regs.k[1] = 0x000f; // only the in-page dwords
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0x49, 0x7f, 0x08 }); // [rax]{k1}, zmm1
+        _ = m.run(1);
+        for (0..4) |i| {
+            try t.expectEqual(vals[i], std.mem.readInt(u32, m.at(0x20ff0 + 4 * i)[0..4], .little));
+        }
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        // No mapped page at the broadcast address, but every lane is masked.
+        m.regs.rax = 0x30000;
+        m.regs.k[1] = 0;
+        testZmmSet32(&m, 0, @splat(0x1234_5678));
+        testZmmSet32(&m, 1, @splat(1));
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x74, 0xc9, 0x58, 0x00 }); // vaddps zmm0{k1}{z}, zmm1, [rax]{1to16}
+        _ = m.run(1);
+        const v = testZmmGet32(&m, 0);
+        for (0..16) |i| try t.expectEqual(@as(u32, 0), v[i]);
     }
 }

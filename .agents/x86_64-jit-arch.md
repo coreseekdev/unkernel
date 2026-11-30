@@ -930,6 +930,23 @@ is in `.agents/x86_64-isa.md`.
 native == interpreter == JIT. `tests.zig` adds compact-save/restore,
 init-state, XRSTORS and EVEX semantic/upper-zeroing tests.
 
+### Stage 4x: AVX-512 Stage 1 (unadvertised, 2026-12-01)
+
+No performance claims. Added EVEX merge/zero masking with k0-as-no-mask,
+masked-off fault/alignment suppression, the VEX opmask instruction set
+(KMOV/KAND/KANDN/KOR/KXOR/KXNOR/KNOT/KTEST/KSHIFT/KUNPCK), memory
+broadcast and embedded rounding/SAE for packed FP, masked
+VMOVAPS/APD/DQA/DQU8/16/32/64 moves, d/q packed integer arithmetic
+(ADD/SUB/MUL/MIN/MAX/AND/OR/XOR) and VPCMPEQ/GT D/Q to k destinations,
+all at 128/256/512. The JIT continues to interpret every EVEX opcode;
+no compiled-path state or codegen changes were made.
+
+`test/x86-64-ssebench-evex2.c` passes native == interpreter == JIT,
+including MXCSR flags/rounding and masked-lane exception suppression.
+`tests.zig` adds the semantics, 128/256, fault-suppression, invalid
+encoding and CPUID-clear coverage. AVX-512 CPUID bits and XCR0 remain
+clear; the next stages are in `.agents/x86_64-isa.md`.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
@@ -1157,8 +1174,11 @@ rather than deepen chaining or chase per-op bytes.
   XSAVEOPT and advertised AVX/AVX2/FMA.
 - **Stage 4v (done):** F16C/SHA/GFNI/ADX with exact conversions,
   GF(2^8), SHA rounds and selective ADX flags, all advertised.
-- **Stage 4w:** AVX-512 scope (ZMM/opmask/EVEX), or the XSAVEC/XSAVES
-  compressed save formats, whichever a workload demands first. Integer
+- **Stage 4w (done):** compact XSAVEC/XSAVES/XRSTORS, ABI 7 ZMM/opmask
+  state and the first unadvertised EVEX subset.
+- **Stage 4x (done):** AVX-512 Stage 1 (masking, opmask instructions,
+  broadcast/SAE/rounding, masked moves, d/q integer arithmetic and
+  mask compares); still unadvertised and fully interpreted. Integer
   per-op performance stays frozen.
 
 ## 7. Consequences and risks
