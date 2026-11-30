@@ -1097,6 +1097,42 @@ fn materialize(e: *Emit) void {
     e.pending = .none;
 }
 
+/// Materialise only the incoming CF from the pending full-flag op. Used
+/// before register-only ADC/SBB/INC/DEC, which overwrite every other flag;
+/// a memory form keeps the full materialisation so a fault/hand-back sees
+/// the exact pre-instruction flags.
+fn materializeCF(e: *Emit) void {
+    switch (e.pending) {
+        .none => return,
+        .add => {
+            if (e.pending_sz == 8) {
+                e.get(l_res);
+                e.get(l_a);
+                e.op(W.i64_lt_u);
+            } else {
+                e.get(l_t1);
+                e.k64(sizeMask(e.pending_sz));
+                e.op(W.i64_gt_u);
+            }
+        },
+        .sub => {
+            e.get(l_a);
+            e.get(l_b);
+            e.op(W.i64_lt_u);
+        },
+        .logic => e.k32(0),
+        .shift => {
+            e.get(l_pcf);
+            e.op(W.i32_wrap);
+        },
+    }
+    e.k64(0);
+    e.set(l_t0);
+    flagOr(e, state.CF);
+    updateFlags(e, state.CF);
+    e.pending = .none;
+}
+
 /// CF = OF = AF = 0; ZF, SF, PF from l_res (logical ops and TEST).
 fn emitFlagsLogic(e: *Emit, sz: u8) void {
     e.k64(0);
@@ -1292,6 +1328,7 @@ fn emitCond(e: *Emit, cc: u8) void {
 // ---- memory ----------------------------------------------------------------------
 
 fn handBack(e: *Emit, pc: u64, reason: u64) void {
+    materialize(e);
     charge(e, @as(u64, e.ret_pending));
     e.k64(pc);
     e.set(l_npc);
@@ -1671,6 +1708,29 @@ fn emitNotNeg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const sz = ins.opsz;
     const m = sizeMask(sz);
     const rex = ins.pfx.rex != 0;
+    if (ins.op == .not) {
+        // NOT writes no flags and must not clobber l_a/l_res: they hold a
+        // deferred flag op's operands across this instruction.
+        if (ins.mem) {
+            emitEa(e, ins, next, true);
+            e.set(l_va);
+            tlbRead(e, pc, sz);
+            memLoad(e, sz);
+            e.set(l_val);
+            tlbWriteCheck(e, pc, sz);
+            e.get(l_val);
+            e.k64(m);
+            e.op(W.i64_xor);
+            e.set(l_val);
+            memStore(e, sz);
+        } else {
+            getReg(e, ins.rm, sz, rex);
+            e.k64(m);
+            e.op(W.i64_xor);
+            setReg(e, ins.rm, sz, rex);
+        }
+        return;
+    }
     if (ins.mem) {
         emitEa(e, ins, next, true);
         e.set(l_va);
@@ -1682,22 +1742,15 @@ fn emitNotNeg(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         getReg(e, ins.rm, sz, rex);
         e.set(l_a);
     }
-    if (ins.op == .not) {
-        e.get(l_a);
-        e.k64(m);
-        e.op(W.i64_xor);
-        e.set(l_res);
-    } else {
-        e.k64(0);
-        e.set(l_b);
-        e.get(l_b);
-        e.get(l_a);
-        e.op(W.i64_sub);
-        e.k64(m);
-        e.op(W.i64_and);
-        e.set(l_res);
-        emitFlags(e, sz, false);
-    }
+    e.k64(0);
+    e.set(l_b);
+    e.get(l_b);
+    e.get(l_a);
+    e.op(W.i64_sub);
+    e.k64(m);
+    e.op(W.i64_and);
+    e.set(l_res);
+    emitFlags(e, sz, false);
     if (ins.mem) {
         e.get(l_res);
         e.set(l_val);
@@ -2388,14 +2441,20 @@ fn deferFlags(ins: *const Insn) bool {
     return switch (ins.op) {
         .add, .sub, .and_, .or_, .xor_, .cmp, .test_ => !ins.mem,
         .mov, .movzx, .movsx, .movsxd => !ins.mem,
-        .lea, .nop, .endbr, .pause => true,
+        .lea, .nop, .endbr, .pause, .not => true,
         else => false,
     };
 }
 
 fn emitInsn(e: *Emit, ctx: anytype, k: usize) void {
     const ins = ctx.ins(k);
-    if (!deferFlags(ins)) materialize(e);
+    if (!deferFlags(ins)) {
+        if (!ins.mem and (ins.op == .adc or ins.op == .sbb or ins.op == .inc or ins.op == .dec)) {
+            materializeCF(e);
+        } else if (!ins.mem and ins.op == .neg) {
+            e.pending = .none; // NEG overwrites every arithmetic flag
+        } else materialize(e);
+    }
     const pc = ctx.pc(k);
     const next = pc +% ctx.len(k);
     switch (ins.op) {
