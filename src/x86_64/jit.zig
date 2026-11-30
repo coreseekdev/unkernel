@@ -40,6 +40,8 @@ const options = @import("kwemu_options");
 const kwemu = @import("../emu/kwemu.zig");
 const jc = @import("../emu/jitcore.zig");
 const decode = @import("decode.zig");
+const exec = @import("exec.zig");
+const common = @import("common.zig");
 const state = @import("state.zig");
 const Cpu = kwemu.Cpu;
 const Regs = state.Regs;
@@ -47,6 +49,24 @@ const Insn = decode.Insn;
 const W = jc.W;
 
 pub const enabled = options.x86_64_jit and builtin.cpu.arch == .wasm64;
+
+/// Exact one-instruction scalar-SSE helper, called from compiled code
+/// through env.table. It decodes and executes the instruction with the
+/// reference interpreter (softfloat/MXCSR, faults, NaN). Returns 0 when it
+/// retired, 1 when the interpreter must re-run it (fault/trap).
+pub export fn kw_x86_jit_sse(x: u64, cpu: u64, pc: u64, aux: u64) callconv(.c) u64 {
+    _ = aux;
+    const regs: *Regs = @ptrFromInt(x);
+    const c: *Cpu = @ptrFromInt(cpu);
+    regs.rip = pc;
+    var ins: Insn = undefined;
+    const st: common.St = .{ .r = regs, .h = &c.priv.hart, .m = c };
+    decode.one(st, &ins) catch return 1;
+    if (ins.op != .sse) return 1;
+    regs.rip = pc +% @as(u64, ins.len);
+    const ex = exec.one(st, &ins) catch return 1;
+    return if (ex == .trap) 1 else 0;
+}
 
 pub const kind_done: u64 = 0;
 /// Handed back at the end of the translated prefix (the next op is not
@@ -342,6 +362,7 @@ comptime {
         @export(&thresholdExport, .{ .name = "x86_jit_threshold" });
         @export(&dbgExport, .{ .name = "x86_jit_dbg" });
         @export(&simdProbeExport, .{ .name = "x86_jit_simd_probe" });
+        @export(&scalarEnableExport, .{ .name = "x86_jit_scalar" });
     }
 }
 
@@ -424,6 +445,12 @@ var available: bool = false;
 /// Host compiles fixed-width SIMD (cap bit 5): v128 locals/instructions may
 /// be emitted and Regs.xmm is the backing store.
 var simd_ok: bool = false;
+/// Host offers env.table; the exact scalar-float helper is called through it.
+var table_ok: bool = false;
+/// Scalar float via the exact one-op helper. Exact but slower than the
+/// interpreter on scalar-heavy code (paired 1.110), so off by default;
+/// x86_jit_scalar(1) enables it for tests.
+var scalar_float_jit: bool = false;
 var threshold: u16 = 16;
 /// Set by x86_jit_threshold before kwh_run; init() re-applies it.
 var threshold_override: u16 = 0;
@@ -477,6 +504,7 @@ pub fn init() void {
     }
     if (!slots_ok) available = false;
     simd_ok = available and caps & 32 != 0;
+    table_ok = available and caps & 16 != 0;
 }
 
 pub fn warmStart() u16 {
@@ -606,6 +634,13 @@ const Emit = struct {
     ret_pending: u32 = 0,
     /// The current case can fall through to the next case.
     falls: bool = true,
+    /// This module imports env.table for the exact scalar-SSE helper, and
+    /// the XMM locals that the helper spill/reload must cover.
+    table: bool = false,
+    xmm_rd: u16 = 0,
+    xmm_wr: u16 = 0,
+    gpr_rd: u16 = 0,
+    gpr_wr: u16 = 0,
 
     fn op(e: *Emit, b: u8) void {
         if (e.pos < buf_size) {
@@ -676,6 +711,14 @@ const Emit = struct {
     fn simd(e: *Emit, sub: u32) void {
         e.op(0xfd);
         e.uleb(sub);
+    }
+    /// Call a kwemu helper (type 0: four i64 args -> i64) through env.table.
+    fn callTable(e: *Emit, f: u64) void {
+        std.debug.assert(e.table);
+        e.k64(f);
+        e.op(0x11); // call_indirect
+        e.uleb(0); // type 0
+        e.uleb(0); // table 0
     }
     fn open(e: *Emit, kind: u8, bt: u8) void {
         e.op(kind);
@@ -917,6 +960,8 @@ pub fn supported(ins: *const Insn) bool {
             break :blk switch (ins.sse) {
                 .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw, .pshufb, .pminub, .pmaxub, .pminsw, .pmaxsw, .paddusb, .paddsw, .psubusb, .psubsw, .packsswb, .packuswb, .packssdw, .packusdw, .pmullw, .pmuludq, .pmaddwd, .addps, .subps, .mulps, .divps, .minps, .maxps, .sqrtps, .shufps => true,
                 .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => true,
+                .addss, .subss, .mulss, .divss, .sqrtss, .minss, .maxss, .cvtsi2ss, .cvttss2si, .cvtss2si, .cvtss2sd, .cvtsd2ss => table_ok and scalar_float_jit,
+                .andps, .andnps, .orps, .xorps => true,
                 .lddqu => ins.mem,
                 else => false,
             };
@@ -2158,6 +2203,47 @@ fn shufpsMask(imm: u8) [16]u8 {
     return m;
 }
 
+/// Exact scalar SSE: spill the loaded XMMs, run the reference helper
+/// through env.table (softfloat/MXCSR/faults), reload, hand back on fault.
+fn emitHelperCall(e: *Emit, ins: *const Insn, pc: u64) void {
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        if (e.gpr_rd & (@as(u16, 1) << @intCast(i)) != 0) {
+            e.get(l_x);
+            e.get(gprLocal(@intCast(i)));
+            e.mem(W.i64_store, 3, gprOff(@intCast(i)));
+        }
+    }
+    i = 0;
+    while (i < 16) : (i += 1) {
+        if (e.xmm_rd & (@as(u16, 1) << @intCast(i)) != 0) setXmm(e, @intCast(i));
+    }
+    e.get(l_x);
+    e.get(l_cpu);
+    e.k64(pc);
+    e.k64(ins.len);
+    e.callTable(@intFromPtr(&kw_x86_jit_sse));
+    e.set(l_t0);
+    i = 0;
+    while (i < 16) : (i += 1) {
+        if ((e.gpr_rd | e.gpr_wr) & (@as(u16, 1) << @intCast(i)) != 0) {
+            e.get(l_x);
+            e.mem(W.i64_load, 3, gprOff(@intCast(i)));
+            e.set(gprLocal(@intCast(i)));
+        }
+    }
+    i = 0;
+    while (i < 16) : (i += 1) {
+        if ((e.xmm_rd | e.xmm_wr) & (@as(u16, 1) << @intCast(i)) != 0) getXmm(e, @intCast(i));
+    }
+    e.get(l_t0);
+    e.k64(0);
+    e.op(W.i64_ne);
+    e.open(W.@"if", W.void_t);
+    handBack(e, pc, kind_hb_read);
+    e.close();
+}
+
 fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const dst = ins.reg;
     const src = ins.rm;
@@ -2253,6 +2339,11 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .maxps => emitSseMinMax(e, ins, pc, next, 0xeb),
         .sqrtps => emitSseSqrt(e, ins, pc, next),
         .shufps => emitSseShuffle(e, ins, pc, next, shufpsMask(@truncate(ins.imm))),
+        .addss, .subss, .mulss, .divss, .sqrtss, .minss, .maxss, .cvtsi2ss, .cvttss2si, .cvtss2si, .cvtss2sd, .cvtsd2ss => emitHelperCall(e, ins, pc),
+        .andps => emitSseBinary(e, ins, pc, next, 0x4e),
+        .andnps => emitSseBinary(e, ins, pc, next, 0x4f),
+        .orps => emitSseBinary(e, ins, pc, next, 0x50),
+        .xorps => emitSseBinary(e, ins, pc, next, 0x51),
         else => unreachable,
     }
 }
@@ -3333,6 +3424,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     var gprs_w: u16 = 0;
     var xmm_r: u16 = 0;
     var xmm_w: u16 = 0;
+    var uses_helper = false;
     var flags_read = false;
     var flags_write = false;
     var need_fs = false;
@@ -3401,14 +3493,44 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 .minps,
                 .maxps,
                 .shufps,
+                .addss,
+                .subss,
+                .mulss,
+                .divss,
+                .minss,
+                .maxss,
+                .andps,
+                .andnps,
+                .orps,
+                .xorps,
                 => {
+                    if (ins.sse == .addss or ins.sse == .subss or ins.sse == .mulss or
+                        ins.sse == .divss or ins.sse == .minss or ins.sse == .maxss)
+                        uses_helper = true;
                     xmm_r |= @as(u16, 1) << x;
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     xmm_w |= @as(u16, 1) << x;
                 },
-                .pshufd, .pshuflw, .pshufhw, .sqrtps => {
+                .pshufd, .pshuflw, .pshufhw, .sqrtps, .sqrtss => {
+                    if (ins.sse == .sqrtss) uses_helper = true;
                     if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                     xmm_w |= @as(u16, 1) << x;
+                },
+                .cvtsi2ss => {
+                    uses_helper = true;
+                    xmm_w |= @as(u16, 1) << x;
+                    if (!ins.mem) markGpr(&gprs, ins, y, true);
+                },
+                .cvttss2si, .cvtss2si => {
+                    uses_helper = true;
+                    markGpr(&gprs, ins, x, false);
+                    markGpr(&gprs_w, ins, x, false);
+                    if (!ins.mem) xmm_r |= @as(u16, 1) << y;
+                },
+                .cvtss2sd, .cvtsd2ss => {
+                    uses_helper = true;
+                    xmm_w |= @as(u16, 1) << x;
+                    if (!ins.mem) xmm_r |= @as(u16, 1) << y;
                 },
                 .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => {
                     if (ins.aux == 2) {
@@ -3468,11 +3590,22 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     mc.fs = need_fs;
     mc.gs = need_gs;
     var e: Emit = .{};
+    e.table = table_ok and uses_helper;
+    e.xmm_rd = xmm_r;
+    e.xmm_wr = xmm_w;
+    e.gpr_rd = gprs;
+    e.gpr_wr = gprs_w;
     e.ops(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
     // type 0: (i64 i64 i64 i64) -> i64
     e.ops(&.{ 0x01, 0x09, 0x01, 0x60, 0x04, W.i64_t, W.i64_t, W.i64_t, W.i64_t, 0x01, W.i64_t });
-    // import env.memory, memory64, min 0
-    e.ops(&.{ 0x02, 0x0f, 0x01, 0x03, 'e', 'n', 'v', 0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x04, 0x00 });
+    // import env.memory (memory64, flags 4) and, for exact scalar-SSE
+    // helper calls, env.table (funcref, table64).
+    if (e.table) {
+        e.ops(&.{ 0x02, 0x1d, 0x02, 0x03, 'e', 'n', 'v', 0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x04, 0x00 });
+        e.ops(&.{ 0x03, 'e', 'n', 'v', 0x05, 't', 'a', 'b', 'l', 'e', 0x01, 0x70, 0x04, 0x00 });
+    } else {
+        e.ops(&.{ 0x02, 0x0f, 0x01, 0x03, 'e', 'n', 'v', 0x06, 'm', 'e', 'm', 'o', 'r', 'y', 0x02, 0x04, 0x00 });
+    }
     // one function of type 0
     e.ops(&.{ 0x03, 0x02, 0x01, 0x00 });
     // export "f"
@@ -3744,6 +3877,10 @@ fn simdProbe() u64 {
     const r = pool[slot](0, 1, 0, 0);
     drop(&probe_meta);
     return r;
+}
+
+fn scalarEnableExport(v: u32) callconv(.c) void {
+    scalar_float_jit = v != 0;
 }
 
 fn simdProbeExport() callconv(.c) u64 {
