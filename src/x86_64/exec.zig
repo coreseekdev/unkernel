@@ -2053,6 +2053,483 @@ fn vecShiftBytes(v: Vec, off: u32) Vec {
     return @bitCast(r);
 }
 
+// ---- AVX/AVX2 scalar and packed floating point (Stage AVX-3) ----------------
+
+fn vf32Op(op: u8, x: f32, y: f32) f32 {
+    return switch (op) {
+        0 => x + y,
+        1 => x - y,
+        2 => x * y,
+        3 => x / y,
+        4 => minx(x, y),
+        5 => maxx(x, y),
+        6 => @sqrt(y),
+        7 => @as(f32, 1.0) / y,
+        else => @as(f32, 1.0) / @sqrt(y),
+    };
+}
+
+fn vf64Op(op: u8, x: f64, y: f64) f64 {
+    return switch (op) {
+        0 => x + y,
+        1 => x - y,
+        2 => x * y,
+        3 => x / y,
+        4 => minxD(x, y),
+        5 => maxxD(x, y),
+        6 => @sqrt(y),
+        else => @as(f64, 1.0) / y,
+    };
+}
+
+fn vf32Lane(op: u8, a: Vec, b: Vec) Vec {
+    const x = f32s(a);
+    const y = f32s(b);
+    var r: [4]f32 = undefined;
+    inline for (0..4) |i| r[i] = vf32Op(op, x[i], y[i]);
+    return fromF32s(r);
+}
+
+fn vf64Lane(op: u8, a: Vec, b: Vec) Vec {
+    const x = f64s(a);
+    const y = f64s(b);
+    var r: [2]f64 = undefined;
+    inline for (0..2) |i| r[i] = vf64Op(op, x[i], y[i]);
+    return fromF64s(r);
+}
+
+fn avxUnpck(sub: decode.Avx, a: Vec, b: Vec) Vec {
+    return switch (sub) {
+        .vunpcklps => blk: {
+            const x = u32s(a);
+            const y = u32s(b);
+            break :blk fromU32s(.{ x[0], y[0], x[1], y[1] });
+        },
+        .vunpckhps => blk: {
+            const x = u32s(a);
+            const y = u32s(b);
+            break :blk fromU32s(.{ x[2], y[2], x[3], y[3] });
+        },
+        .vunpcklpd => .{ a[0], b[0] },
+        else => .{ a[1], b[1] },
+    };
+}
+
+fn dppsVec(a: Vec, b: Vec, imm: u8) Vec {
+    const x = f32s(a);
+    const y = f32s(b);
+    var t: [4]f32 = undefined;
+    inline for (0..4) |i| t[i] = if (imm & (@as(u8, 0x10) << @intCast(i)) != 0) x[i] * y[i] else 0;
+    const sum: f32 = (t[0] + t[1]) + (t[2] + t[3]);
+    var r: [4]f32 = undefined;
+    inline for (0..4) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) sum else 0;
+    return fromF32s(r);
+}
+
+fn dppdVec(a: Vec, b: Vec, imm: u8) Vec {
+    const x = f64s(a);
+    const y = f64s(b);
+    const t0: f64 = if (imm & 0x10 != 0) x[0] * y[0] else 0;
+    const t1: f64 = if (imm & 0x20 != 0) x[1] * y[1] else 0;
+    const sum = t0 + t1;
+    return fromF64s(.{
+        if (imm & 1 != 0) sum else 0,
+        if (imm & 2 != 0) sum else 0,
+    });
+}
+
+fn avxCmpBase(rel: u3, a: f64, b: f64) bool {
+    return switch (rel) {
+        0 => a == b,
+        1 => a < b,
+        2 => a <= b,
+        3 => false,
+        4 => a != b,
+        5 => !(a < b),
+        6 => !(a <= b),
+        else => true,
+    };
+}
+
+/// True when the predicate's result is true for an unordered (NaN) input.
+fn avxCmpUnordered(pred: u8) bool {
+    return switch (pred) {
+        3, 4, 5, 6, 8, 9, 10, 15, 19, 20, 21, 22, 24, 25, 26, 31 => true,
+        else => false,
+    };
+}
+
+/// True when the predicate signals invalid on any NaN (not just SNaN).
+fn avxCmpSignaling(pred: u8) bool {
+    return switch (pred) {
+        1, 2, 5, 6, 9, 10, 13, 14, 16, 19, 20, 23, 24, 27, 28, 31 => true,
+        else => false,
+    };
+}
+
+fn avxCmpResult(pred: u8, a: f64, b: f64) bool {
+    if (std.math.isNan(a) or std.math.isNan(b)) return avxCmpUnordered(pred);
+    return avxCmpBase(@intCast(pred & 7), a, b);
+}
+
+fn avxScalarCmp(s: St, pred: u8, sd: bool, a: Ymm, bbits: u64) Vec {
+    const daz = s.r.mxcsr & 0x40 != 0;
+    if (!sd) {
+        const ab: u32 = @truncate(a[0]);
+        const bb: u32 = @truncate(bbits);
+        setDe(s.r, !daz and (denormF32(ab) or denormF32(bb)) and !nanF32(ab) and !nanF32(bb));
+        if (snanF32(ab) or snanF32(bb) or
+            (avxCmpSignaling(pred) and (nanF32(ab) or nanF32(bb)))) s.r.mxcsr |= 0x01;
+        const a0 = dazF32(ab, s.r);
+        const b0 = dazF32(bb, s.r);
+        const on = avxCmpResult(pred, @as(f64, @as(f32, @bitCast(a0))), @as(f64, @as(f32, @bitCast(b0))));
+        const mask: u64 = if (on) 0xffff_ffff else 0;
+        return .{ (a[0] & ~@as(u64, 0xffff_ffff)) | mask, a[1] };
+    }
+    const ab = a[0];
+    const bb = bbits;
+    setDe(s.r, !daz and (denormF64(ab) or denormF64(bb)) and !nanF64(ab) and !nanF64(bb));
+    if (snanF64(ab) or snanF64(bb) or
+        (avxCmpSignaling(pred) and (nanF64(ab) or nanF64(bb)))) s.r.mxcsr |= 0x01;
+    const a0 = dazF64(ab, s.r);
+    const b0 = dazF64(bb, s.r);
+    const on = avxCmpResult(pred, @as(f64, @bitCast(a0)), @as(f64, @bitCast(b0)));
+    return .{ if (on) ~@as(u64, 0) else 0, a[1] };
+}
+
+fn avxPackedCmp32(s: St, pred: u8, a: Vec, b: Vec) Vec {
+    const x = u32s(a);
+    const y = u32s(b);
+    var r: [4]u32 = undefined;
+    inline for (0..4) |i| {
+        if (snanF32(x[i]) or snanF32(y[i]) or
+            (avxCmpSignaling(pred) and (nanF32(x[i]) or nanF32(y[i])))) s.r.mxcsr |= 0x01;
+        const xa = dazF32(x[i], s.r);
+        const ya = dazF32(y[i], s.r);
+        const on = avxCmpResult(pred, @as(f64, @as(f32, @bitCast(xa))), @as(f64, @as(f32, @bitCast(ya))));
+        r[i] = if (on) 0xffff_ffff else 0;
+    }
+    return fromU32s(r);
+}
+
+fn avxPackedCmp64(s: St, pred: u8, a: Vec, b: Vec) Vec {
+    var r: [2]u64 = undefined;
+    inline for (0..2) |i| {
+        if (snanF64(a[i]) or snanF64(b[i]) or
+            (avxCmpSignaling(pred) and (nanF64(a[i]) or nanF64(b[i])))) s.r.mxcsr |= 0x01;
+        const xa = dazF64(a[i], s.r);
+        const ya = dazF64(b[i], s.r);
+        const on = avxCmpResult(pred, @as(f64, @bitCast(xa)), @as(f64, @bitCast(ya)));
+        r[i] = if (on) ~@as(u64, 0) else 0;
+    }
+    return r;
+}
+
+fn avxScalarExec(s: St, op: u8, sd: bool, a: Ymm, bbits: u64) Vec {
+    const daz = s.r.mxcsr & 0x40 != 0;
+    if (!sd) {
+        const ab: u32 = @truncate(a[0]);
+        const bb: u32 = @truncate(bbits);
+        const a0 = dazF32(ab, s.r);
+        const b0 = dazF32(bb, s.r);
+        const den = if (op == 6) denormF32(bb) else denormF32(ab) or denormF32(bb);
+        setDe(s.r, !daz and den and
+            !(if (op == 6) nanF32(bb) else nanF32(ab) or nanF32(bb)) and
+            !(op == 3 and (bb & 0x7fff_ffff) == 0));
+        var fl: u32 = 0;
+        const rm = mxcsrRm(s.r);
+        var res: u32 = switch (op) {
+            0 => fpu.F32.add(a0, b0, rm, &fl),
+            1 => fpu.F32.sub(a0, b0, rm, &fl),
+            2 => fpu.F32.mul(a0, b0, rm, &fl),
+            3 => fpu.F32.div(a0, b0, rm, &fl),
+            4 => @bitCast(minx(@bitCast(a0), @bitCast(b0))),
+            5 => @bitCast(maxx(@bitCast(a0), @bitCast(b0))),
+            6 => fpu.F32.sqrt(b0, rm, &fl),
+            7 => @bitCast(@as(f32, 1.0) / @as(f32, @bitCast(b0))),
+            else => @bitCast(@as(f32, 1.0) / @sqrt(@as(f32, @bitCast(b0)))),
+        };
+        if ((op == 4 or op == 5) and (nanF32(ab) or nanF32(bb))) s.r.mxcsr |= 0x01;
+        mxcsrFlags(s.r, fl);
+        if (op != 4 and op != 5) res = ftzF32(res, s.r);
+        return .{ (a[0] & ~@as(u64, 0xffff_ffff)) | @as(u64, res), a[1] };
+    }
+    const ab = a[0];
+    const bb = bbits;
+    const a0 = dazF64(ab, s.r);
+    const b0 = dazF64(bb, s.r);
+    const den = if (op == 6) denormF64(bb) else denormF64(ab) or denormF64(bb);
+    setDe(s.r, !daz and den and
+        !(if (op == 6) nanF64(bb) else nanF64(ab) or nanF64(bb)) and
+        !(op == 3 and (bb << 1) == 0));
+    var fl: u32 = 0;
+    const rm = mxcsrRm(s.r);
+    var res: u64 = switch (op) {
+        0 => fpu.F64.add(a0, b0, rm, &fl),
+        1 => fpu.F64.sub(a0, b0, rm, &fl),
+        2 => fpu.F64.mul(a0, b0, rm, &fl),
+        3 => fpu.F64.div(a0, b0, rm, &fl),
+        4 => @bitCast(minxD(@bitCast(a0), @bitCast(b0))),
+        5 => @bitCast(maxxD(@bitCast(a0), @bitCast(b0))),
+        else => fpu.F64.sqrt(b0, rm, &fl),
+    };
+    if ((op == 4 or op == 5) and (nanF64(ab) or nanF64(bb))) s.r.mxcsr |= 0x01;
+    mxcsrFlags(s.r, fl);
+    if (op != 4 and op != 5) res = ftzF64(res, s.r);
+    return .{ res, a[1] };
+}
+
+fn varShift32(op: u8, v: Vec, c: Vec) Vec {
+    const x = u32s(v);
+    const n = u32s(c);
+    var r: [4]u32 = undefined;
+    inline for (0..4) |i| {
+        const cnt = n[i];
+        r[i] = switch (op) {
+            0 => if (cnt >= 32) 0 else x[i] << @intCast(cnt),
+            1 => if (cnt >= 32) 0 else x[i] >> @intCast(cnt),
+            else => blk: {
+                const sx: i32 = @bitCast(x[i]);
+                break :blk @bitCast(if (cnt >= 32)
+                    (if (sx < 0) @as(i32, -1) else 0)
+                else
+                    sx >> @intCast(cnt));
+            },
+        };
+    }
+    return fromU32s(r);
+}
+
+fn varShift64(op: u8, v: Vec, c: Vec) Vec {
+    var r: [2]u64 = undefined;
+    inline for (0..2) |i| {
+        const cnt = c[i];
+        r[i] = switch (op) {
+            0 => if (cnt >= 64) 0 else v[i] << @intCast(cnt),
+            else => if (cnt >= 64) 0 else v[i] >> @intCast(cnt),
+        };
+    }
+    return r;
+}
+
+fn fma32(kind: u8, order: u8, d: u32, a: u32, b: u32, rm: u32, fl: *u32) u32 {
+    var ma: u32 = undefined;
+    var mb: u32 = undefined;
+    var add: u32 = undefined;
+    switch (order) {
+        0 => {
+            ma = d;
+            mb = b;
+            add = a;
+        },
+        1 => {
+            ma = a;
+            mb = d;
+            add = b;
+        },
+        else => {
+            ma = a;
+            mb = b;
+            add = d;
+        },
+    }
+    switch (kind) {
+        0 => {},
+        1 => add ^= 0x8000_0000,
+        2 => ma ^= 0x8000_0000,
+        else => {
+            ma ^= 0x8000_0000;
+            add ^= 0x8000_0000;
+        },
+    }
+    return fpu.F32.fma(ma, mb, add, rm, fl);
+}
+
+fn fma64(kind: u8, order: u8, d: u64, a: u64, b: u64, rm: u32, fl: *u32) u64 {
+    var ma: u64 = undefined;
+    var mb: u64 = undefined;
+    var add: u64 = undefined;
+    switch (order) {
+        0 => {
+            ma = d;
+            mb = b;
+            add = a;
+        },
+        1 => {
+            ma = a;
+            mb = d;
+            add = b;
+        },
+        else => {
+            ma = a;
+            mb = b;
+            add = d;
+        },
+    }
+    switch (kind) {
+        0 => {},
+        1 => add ^= 0x8000_0000_0000_0000,
+        2 => ma ^= 0x8000_0000_0000_0000,
+        else => {
+            ma ^= 0x8000_0000_0000_0000;
+            add ^= 0x8000_0000_0000_0000;
+        },
+    }
+    return fpu.F64.fma(ma, mb, add, rm, fl);
+}
+
+fn fma32Lane(kind: u8, order: u8, d: Vec, a: Vec, b: Vec, s: St, fl: *u32) Vec {
+    const dd = u32s(d);
+    const aa = u32s(a);
+    const bb = u32s(b);
+    const rm = mxcsrRm(s.r);
+    const daz = s.r.mxcsr & 0x40 != 0;
+    _ = daz;
+    var r: [4]u32 = undefined;
+    inline for (0..4) |i| {
+        var f: u32 = 0;
+        const res = fma32(kind, order, dazF32(dd[i], s.r), dazF32(aa[i], s.r), dazF32(bb[i], s.r), rm, &f);
+        fl.* |= f;
+        r[i] = ftzF32(res, s.r);
+    }
+    return fromU32s(r);
+}
+
+fn fma64Lane(kind: u8, order: u8, d: Vec, a: Vec, b: Vec, s: St, fl: *u32) Vec {
+    const dd = u64s2(d);
+    const aa = u64s2(a);
+    const bb = u64s2(b);
+    const rm = mxcsrRm(s.r);
+    var r: [2]u64 = undefined;
+    inline for (0..2) |i| {
+        var f: u32 = 0;
+        const res = fma64(kind, order, dazF64(dd[i], s.r), dazF64(aa[i], s.r), dazF64(bb[i], s.r), rm, &f);
+        fl.* |= f;
+        r[i] = ftzF64(res, s.r);
+    }
+    return r;
+}
+
+inline fn u64s2(v: Vec) [2]u64 {
+    return .{ v[0], v[1] };
+}
+
+fn f32FromI32(u: u32) f32 {
+    return @floatFromInt(@as(i32, @bitCast(u)));
+}
+fn f64FromI32(u: u32) f64 {
+    return @floatFromInt(@as(i32, @bitCast(u)));
+}
+fn f64FromF32(bits: u32) f64 {
+    return @floatCast(@as(f32, @bitCast(bits)));
+}
+fn f32FromF64(v: f64) f32 {
+    return @floatCast(v);
+}
+fn f32ToI32(bits: u32, trunc: bool) u32 {
+    const v: f32 = @bitCast(bits);
+    const t: f64 = if (trunc) @trunc(@as(f64, v)) else roundEven(@as(f64, v));
+    return @bitCast(@as(i32, if (std.math.isNan(v) or t >= 2147483648.0 or t < -2147483648.0)
+        std.math.minInt(i32)
+    else
+        @intFromFloat(t)));
+}
+fn f64ToI32(v: f64, trunc: bool) u32 {
+    const t: f64 = if (trunc) @trunc(v) else roundEven(v);
+    return @bitCast(@as(i32, if (std.math.isNan(v) or t >= 2147483648.0 or t < -2147483648.0)
+        std.math.minInt(i32)
+    else
+        @intFromFloat(t)));
+}
+
+const CvtRes = struct { out: Ymm, whi: bool };
+
+fn avxCvtPackedCompute(form: u8, hi: bool, src: Ymm) CvtRes {
+    var out: Ymm = .{ 0, 0, 0, 0 };
+    switch (form) {
+        0 => { // VCVTDQ2PS
+            const l = u32s(.{ src[0], src[1] });
+            const rl = fromF32s(.{ f32FromI32(l[0]), f32FromI32(l[1]), f32FromI32(l[2]), f32FromI32(l[3]) });
+            out[0] = rl[0];
+            out[1] = rl[1];
+            if (hi) {
+                const h = u32s(.{ src[2], src[3] });
+                const rh = fromF32s(.{ f32FromI32(h[0]), f32FromI32(h[1]), f32FromI32(h[2]), f32FromI32(h[3]) });
+                out[2] = rh[0];
+                out[3] = rh[1];
+            }
+            return .{ .out = out, .whi = hi };
+        },
+        1, 2 => { // VCVTPS2DQ / VCVTTPS2DQ
+            const trunc = form == 2;
+            const l = u32s(.{ src[0], src[1] });
+            const rl = fromU32s(.{ f32ToI32(l[0], trunc), f32ToI32(l[1], trunc), f32ToI32(l[2], trunc), f32ToI32(l[3], trunc) });
+            out[0] = rl[0];
+            out[1] = rl[1];
+            if (hi) {
+                const h = u32s(.{ src[2], src[3] });
+                const rh = fromU32s(.{ f32ToI32(h[0], trunc), f32ToI32(h[1], trunc), f32ToI32(h[2], trunc), f32ToI32(h[3], trunc) });
+                out[2] = rh[0];
+                out[3] = rh[1];
+            }
+            return .{ .out = out, .whi = hi };
+        },
+        3 => { // VCVTPS2PD
+            const l = u32s(.{ src[0], src[1] });
+            const rl = fromF64s(.{ f64FromF32(l[0]), f64FromF32(l[1]) });
+            out[0] = rl[0];
+            out[1] = rl[1];
+            if (hi) {
+                const rh = fromF64s(.{ f64FromF32(l[2]), f64FromF32(l[3]) });
+                out[2] = rh[0];
+                out[3] = rh[1];
+            }
+            return .{ .out = out, .whi = hi };
+        },
+        4 => { // VCVTPD2PS
+            const l = f64s(.{ src[0], src[1] });
+            if (hi) {
+                const h = f64s(.{ src[2], src[3] });
+                const r = fromF32s(.{ f32FromF64(l[0]), f32FromF64(l[1]), f32FromF64(h[0]), f32FromF64(h[1]) });
+                out[0] = r[0];
+                out[1] = r[1];
+            } else {
+                const r = fromF32s(.{ f32FromF64(l[0]), f32FromF64(l[1]), 0, 0 });
+                out[0] = r[0];
+                out[1] = r[1];
+            }
+            return .{ .out = out, .whi = false };
+        },
+        5 => { // VCVTDQ2PD
+            const l = u32s(.{ src[0], src[1] });
+            const rl = fromF64s(.{ f64FromI32(l[0]), f64FromI32(l[1]) });
+            out[0] = rl[0];
+            out[1] = rl[1];
+            if (hi) {
+                const rh = fromF64s(.{ f64FromI32(l[2]), f64FromI32(l[3]) });
+                out[2] = rh[0];
+                out[3] = rh[1];
+            }
+            return .{ .out = out, .whi = hi };
+        },
+        else => { // VCVTPD2DQ / VCVTTPD2DQ
+            const trunc = form == 7;
+            const l = f64s(.{ src[0], src[1] });
+            if (hi) {
+                const h = f64s(.{ src[2], src[3] });
+                const r = fromU32s(.{ f64ToI32(l[0], trunc), f64ToI32(l[1], trunc), f64ToI32(h[0], trunc), f64ToI32(h[1], trunc) });
+                out[0] = r[0];
+                out[1] = r[1];
+            } else {
+                const r = fromU32s(.{ f64ToI32(l[0], trunc), f64ToI32(l[1], trunc), 0, 0 });
+                out[0] = r[0];
+                out[1] = r[1];
+            }
+            return .{ .out = out, .whi = false };
+        },
+    }
+}
+
 fn avxOp(s: St, ins: *const Insn) Error!Exit {
     const r = s.r;
     const sub: decode.Avx = @enumFromInt(ins.aux);
@@ -2065,21 +2542,21 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             for (&r.ymm_hi) |*p| p.* = .{ 0, 0 };
             for (&r.xmm) |*p| p.* = .{ 0, 0 };
         },
-        .vmovups_load, .vmovdqu_load => {
+        .vmovups_load, .vmovupd_load, .vmovdqu_load => {
             const v = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
             ymmPut(r, ins.reg, v, hi);
         },
-        .vmovaps_load, .vmovdqa_load => {
+        .vmovaps_load, .vmovapd_load, .vmovdqa_load => {
             if (ins.mem and eaOf(s, ins) & @as(u64, if (hi) 31 else 15) != 0)
                 return common.misaligned(s, eaOf(s, ins));
             const v = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
             ymmPut(r, ins.reg, v, hi);
         },
-        .vmovups_store, .vmovdqu_store => {
+        .vmovups_store, .vmovupd_store, .vmovdqu_store => {
             const v = ymmGet(r, ins.reg);
             if (ins.mem) try avxWriteMem(s, ins, v) else ymmPut(r, ins.rm, v, hi);
         },
-        .vmovaps_store, .vmovdqa_store => {
+        .vmovaps_store, .vmovapd_store, .vmovdqa_store => {
             if (ins.mem and eaOf(s, ins) & @as(u64, if (hi) 31 else 15) != 0)
                 return common.misaligned(s, eaOf(s, ins));
             const v = ymmGet(r, ins.reg);
@@ -2097,15 +2574,16 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             }
             ymmPut(r, ins.reg, out, hi);
         },
-        .vxorps, .vandps, .vorps => {
+        .vxorps, .vandps, .vorps, .vxorpd, .vandpd, .vorpd, .vandnps, .vandnpd => {
             const a = ymmGet(r, ins.vvvv);
             const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
             const op = struct {
                 fn f(kind: decode.Avx, x: u64, y: u64) u64 {
                     return switch (kind) {
-                        .vxorps => x ^ y,
-                        .vandps => x & y,
-                        else => x | y,
+                        .vxorps, .vxorpd => x ^ y,
+                        .vandps, .vandpd => x & y,
+                        .vorps, .vorpd => x | y,
+                        else => ~x & y,
                     };
                 }
             }.f;
@@ -2635,6 +3113,454 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             while (i < 16) : (i += 1) {
                 if (mask[i] & 0x80 != 0) try common.writeMem(s, r.rdi +% i, 1, 0, data[i]);
             }
+        },
+        // ---- Stage AVX-3: scalar / remaining packed FP ---------------------
+        .vmovss_load => {
+            const bits: u32 = @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg));
+            ymmPut(r, ins.reg, .{ bits, 0, 0, 0 }, false);
+        },
+        .vmovss_store => try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, r.xmm[ins.reg][0]),
+        .vmovss_move => {
+            const d = if (ins.form == 0) ins.reg else ins.rm;
+            const s2 = if (ins.form == 0) ins.rm else ins.reg;
+            const a = ymmGet(r, ins.vvvv);
+            const lo = (a[0] & ~@as(u64, 0xffff_ffff)) | (r.xmm[s2][0] & 0xffff_ffff);
+            ymmPut(r, d, .{ lo, a[1], 0, 0 }, false);
+        },
+        .vmovsd_load => {
+            const bits = try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg);
+            ymmPut(r, ins.reg, .{ bits, 0, 0, 0 }, false);
+        },
+        .vmovsd_store => try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, r.xmm[ins.reg][0]),
+        .vmovsd_move => {
+            const d = if (ins.form == 0) ins.reg else ins.rm;
+            const s2 = if (ins.form == 0) ins.rm else ins.reg;
+            const a = ymmGet(r, ins.vvvv);
+            ymmPut(r, d, .{ r.xmm[s2][0], a[1], 0, 0 }, false);
+        },
+        .vmovlps, .vmovlpd => {
+            if (ins.form == 1) {
+                try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, r.xmm[ins.reg][0]);
+            } else {
+                const a = ymmGet(r, ins.vvvv);
+                const v = try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg);
+                ymmPut(r, ins.reg, .{ v, a[1], 0, 0 }, false);
+            }
+        },
+        .vmovhps, .vmovhpd => {
+            if (ins.form == 1) {
+                try common.writeMem(s, eaOf(s, ins), 8, ins.pfx.seg, r.xmm[ins.reg][1]);
+            } else {
+                const a = ymmGet(r, ins.vvvv);
+                const v = try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg);
+                ymmPut(r, ins.reg, .{ a[0], v, 0, 0 }, false);
+            }
+        },
+        .vmovhlps => {
+            const a = ymmGet(r, ins.vvvv);
+            ymmPut(r, ins.reg, .{ r.xmm[ins.rm][1], a[1], 0, 0 }, false);
+        },
+        .vmovlhps => {
+            const a = ymmGet(r, ins.vvvv);
+            ymmPut(r, ins.reg, .{ a[0], r.xmm[ins.rm][0], 0, 0 }, false);
+        },
+        .vunpcklps, .vunpckhps, .vunpcklpd, .vunpckhpd => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const lo = avxUnpck(sub, .{ a[0], a[1] }, .{ b[0], b[1] });
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = avxUnpck(sub, .{ a[2], a[3] }, .{ b[2], b[3] });
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vfloat => {
+            const fop = ins.form & 0x0f;
+            const pd = ins.form & 0x10 != 0;
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            var out: Ymm = .{ 0, 0, 0, 0 };
+            if (pd) {
+                const lo = vf64Lane(fop, .{ a[0], a[1] }, .{ b[0], b[1] });
+                out[0] = lo[0];
+                out[1] = lo[1];
+                if (hi) {
+                    const h = vf64Lane(fop, .{ a[2], a[3] }, .{ b[2], b[3] });
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+            } else {
+                const lo = vf32Lane(fop, .{ a[0], a[1] }, .{ b[0], b[1] });
+                out[0] = lo[0];
+                out[1] = lo[1];
+                if (hi) {
+                    const h = vf32Lane(fop, .{ a[2], a[3] }, .{ b[2], b[3] });
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vscalar => {
+            const sd = ins.form & 0x10 != 0;
+            const a = ymmGet(r, ins.vvvv);
+            const bbits: u64 = if (ins.mem)
+                try common.readMem(s, eaOf(s, ins), if (sd) 8 else 4, ins.pfx.seg)
+            else if (sd)
+                r.xmm[ins.rm][0]
+            else
+                r.xmm[ins.rm][0] & 0xffff_ffff;
+            const low = avxScalarExec(s, ins.form & 0x0f, sd, a, bbits);
+            ymmPut(r, ins.reg, .{ low[0], low[1], 0, 0 }, false);
+        },
+        .vcmp => {
+            const shape = ins.form & 3;
+            const pred: u8 = @truncate(ins.imm & 0x1f);
+            if (shape < 2) {
+                const sd = shape == 1;
+                const a = ymmGet(r, ins.vvvv);
+                const bbits: u64 = if (ins.mem)
+                    try common.readMem(s, eaOf(s, ins), if (sd) 8 else 4, ins.pfx.seg)
+                else if (sd)
+                    r.xmm[ins.rm][0]
+                else
+                    r.xmm[ins.rm][0] & 0xffff_ffff;
+                const low = avxScalarCmp(s, pred, sd, a, bbits);
+                ymmPut(r, ins.reg, .{ low[0], low[1], 0, 0 }, false);
+            } else {
+                const pd = shape == 3;
+                const a = ymmGet(r, ins.vvvv);
+                const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+                var out: Ymm = .{ 0, 0, 0, 0 };
+                if (pd) {
+                    const lo = avxPackedCmp64(s, pred, .{ a[0], a[1] }, .{ b[0], b[1] });
+                    out[0] = lo[0];
+                    out[1] = lo[1];
+                    if (hi) {
+                        const h = avxPackedCmp64(s, pred, .{ a[2], a[3] }, .{ b[2], b[3] });
+                        out[2] = h[0];
+                        out[3] = h[1];
+                    }
+                } else {
+                    const lo = avxPackedCmp32(s, pred, .{ a[0], a[1] }, .{ b[0], b[1] });
+                    out[0] = lo[0];
+                    out[1] = lo[1];
+                    if (hi) {
+                        const h = avxPackedCmp32(s, pred, .{ a[2], a[3] }, .{ b[2], b[3] });
+                        out[2] = h[0];
+                        out[3] = h[1];
+                    }
+                }
+                ymmPut(r, ins.reg, out, hi);
+            }
+        },
+        .vround => {
+            const shape = ins.form & 3;
+            const imm: u8 = @truncate(ins.imm);
+            if (shape < 2) {
+                const pd = shape == 1;
+                const src = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+                var out: Ymm = .{ 0, 0, 0, 0 };
+                if (pd) {
+                    const lo = Vec{ roundsdOp(s.r, src[0], imm), roundsdOp(s.r, src[1], imm) };
+                    out[0] = lo[0];
+                    out[1] = lo[1];
+                    if (hi) {
+                        const h = Vec{ roundsdOp(s.r, src[2], imm), roundsdOp(s.r, src[3], imm) };
+                        out[2] = h[0];
+                        out[3] = h[1];
+                    }
+                } else {
+                    const l = u32s(.{ src[0], src[1] });
+                    const lo = fromU32s(.{ roundssOp(s.r, l[0], imm), roundssOp(s.r, l[1], imm), roundssOp(s.r, l[2], imm), roundssOp(s.r, l[3], imm) });
+                    out[0] = lo[0];
+                    out[1] = lo[1];
+                    if (hi) {
+                        const hw = u32s(.{ src[2], src[3] });
+                        const h = fromU32s(.{ roundssOp(s.r, hw[0], imm), roundssOp(s.r, hw[1], imm), roundssOp(s.r, hw[2], imm), roundssOp(s.r, hw[3], imm) });
+                        out[2] = h[0];
+                        out[3] = h[1];
+                    }
+                }
+                ymmPut(r, ins.reg, out, hi);
+            } else {
+                const sd = shape == 3;
+                const a = ymmGet(r, ins.vvvv);
+                const bbits: u64 = if (ins.mem)
+                    try common.readMem(s, eaOf(s, ins), if (sd) 8 else 4, ins.pfx.seg)
+                else if (sd)
+                    r.xmm[ins.rm][0]
+                else
+                    r.xmm[ins.rm][0] & 0xffff_ffff;
+                if (sd) {
+                    ymmPut(r, ins.reg, .{ roundsdOp(s.r, bbits, imm), a[1], 0, 0 }, false);
+                } else {
+                    const rv = roundssOp(s.r, @truncate(bbits), imm);
+                    const lo = (a[0] & ~@as(u64, 0xffff_ffff)) | @as(u64, rv);
+                    ymmPut(r, ins.reg, .{ lo, a[1], 0, 0 }, false);
+                }
+            }
+        },
+        .vinsertps => {
+            const av = ymmGet(r, ins.vvvv);
+            var res = u32s(.{ av[0], av[1] });
+            const dl: u2 = @intCast((ins.imm >> 4) & 3);
+            if (ins.mem) {
+                res[dl] = @truncate(try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg));
+            } else {
+                const src = u32s(r.xmm[ins.rm]);
+                const sl: u2 = @intCast((ins.imm >> 6) & 3);
+                res[dl] = src[sl];
+            }
+            const z: u8 = @truncate(ins.imm & 0x0f);
+            inline for (0..4) |i| {
+                if (z & (@as(u8, 1) << @intCast(i)) != 0) res[i] = 0;
+            }
+            const out = fromU32s(res);
+            ymmPut(r, ins.reg, .{ out[0], out[1], 0, 0 }, false);
+        },
+        .vextractps => {
+            const v = u32s(r.xmm[ins.reg])[ins.imm & 3];
+            if (ins.mem) {
+                try common.writeMem(s, eaOf(s, ins), 4, ins.pfx.seg, v);
+            } else common.regWrite(s.r, ins.rm, 4, ins.pfx.rex != 0, v);
+        },
+        .vdpps => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const imm: u8 = @truncate(ins.imm);
+            const lo = dppsVec(.{ a[0], a[1] }, .{ b[0], b[1] }, imm);
+            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            if (hi) {
+                const h = dppsVec(.{ a[2], a[3] }, .{ b[2], b[3] }, imm);
+                out[2] = h[0];
+                out[3] = h[1];
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vdppd => {
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const lo = dppdVec(.{ a[0], a[1] }, .{ b[0], b[1] }, @truncate(ins.imm));
+            ymmPut(r, ins.reg, .{ lo[0], lo[1], 0, 0 }, false);
+        },
+        .vcvtsi2f => {
+            const sd = ins.form == 1;
+            const iv = try rmRead(s, ins, ins.opsz);
+            const sv = common.sextR(iv, ins.opsz * 8);
+            var fl: u32 = 0;
+            const a = ymmGet(r, ins.vvvv);
+            if (sd) {
+                const x = fpu.F64.fromInt(sv >> 63 != 0, if (sv >> 63 != 0) 0 -% sv else sv, mxcsrRm(s.r), &fl);
+                mxcsrFlags(s.r, fl);
+                ymmPut(r, ins.reg, .{ x, a[1], 0, 0 }, false);
+            } else {
+                const x = fpu.F32.fromInt(sv >> 63 != 0, if (sv >> 63 != 0) 0 -% sv else sv, mxcsrRm(s.r), &fl);
+                mxcsrFlags(s.r, fl);
+                const lo = (a[0] & ~@as(u64, 0xffff_ffff)) | @as(u64, x);
+                ymmPut(r, ins.reg, .{ lo, a[1], 0, 0 }, false);
+            }
+        },
+        .vcvtf2si => {
+            const sd = ins.form & 1 != 0;
+            const trunc = ins.form & 2 != 0;
+            const sz: u8 = if (ins.opsz == 8) 8 else 4;
+            const bits: u64 = if (ins.mem)
+                try common.readMem(s, eaOf(s, ins), if (sd) 8 else 4, ins.pfx.seg)
+            else
+                r.xmm[ins.rm][0];
+            var f: f64 = undefined;
+            if (sd) {
+                f = @bitCast(dazF64(bits, s.r));
+            } else {
+                f = @as(f32, @bitCast(dazF32(@truncate(bits), s.r)));
+            }
+            var iv: i64 = undefined;
+            if (std.math.isNan(f)) {
+                iv = if (sz == 8) std.math.minInt(i64) else std.math.minInt(i32);
+                s.r.mxcsr |= 0x01;
+            } else {
+                const rr = if (trunc) @trunc(f) else roundRm(f, mxcsrRm(s.r));
+                const limit: f64 = if (sz == 8) 9.2233720368547758e18 else 2147483648.0;
+                if (rr >= limit or rr < -limit) {
+                    iv = if (sz == 8) std.math.minInt(i64) else std.math.minInt(i32);
+                    s.r.mxcsr |= 0x01;
+                } else iv = @intFromFloat(rr);
+                if (rr != f) s.r.mxcsr |= 0x20;
+            }
+            common.regWrite(s.r, ins.reg, sz, ins.pfx.rex != 0, @bitCast(iv));
+        },
+        .vcvtff => {
+            const a = ymmGet(r, ins.vvvv);
+            if (ins.form == 0) {
+                const bits: u32 = @truncate(if (ins.mem)
+                    try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg)
+                else
+                    r.xmm[ins.rm][0]);
+                setDe(s.r, (s.r.mxcsr & 0x40) == 0 and denormF32(bits));
+                var fl: u32 = 0;
+                const d = fpu.F64.fromOther(u32, dazF32(bits, s.r), mxcsrRm(s.r), &fl);
+                mxcsrFlags(s.r, fl);
+                ymmPut(r, ins.reg, .{ d, a[1], 0, 0 }, false);
+            } else {
+                const bits: u64 = if (ins.mem)
+                    try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg)
+                else
+                    r.xmm[ins.rm][0];
+                setDe(s.r, (s.r.mxcsr & 0x40) == 0 and denormF64(bits));
+                var fl: u32 = 0;
+                const sb = fpu.F32.fromOther(u64, dazF64(bits, s.r), mxcsrRm(s.r), &fl);
+                mxcsrFlags(s.r, fl);
+                const lo = (a[0] & ~@as(u64, 0xffff_ffff)) | @as(u64, ftzF32(@as(u32, @bitCast(sb)), s.r));
+                ymmPut(r, ins.reg, .{ lo, a[1], 0, 0 }, false);
+            }
+        },
+        .vcvtpacked => {
+            const form = ins.form;
+            const sz: u8 = switch (form) {
+                0, 1, 2 => if (hi) 32 else 16,
+                3, 5 => if (hi) 16 else 8,
+                4, 6, 7 => if (hi) 32 else 16,
+                else => 16,
+            };
+            var src: Ymm = .{ 0, 0, 0, 0 };
+            if (ins.mem) {
+                if (sz == 32) {
+                    src = try avxReadMem(s, ins);
+                } else if (sz == 16) {
+                    const v = try common.readMem128(s, eaOf(s, ins), ins.pfx.seg);
+                    src = .{ v[0], v[1], 0, 0 };
+                } else {
+                    src = .{ try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg), 0, 0, 0 };
+                }
+            } else src = ymmGet(r, ins.rm);
+            const res = avxCvtPackedCompute(form, hi, src);
+            ymmPut(r, ins.reg, res.out, res.whi);
+        },
+        .vpsllv, .vpsrlv, .vpsrav => {
+            const a = ymmGet(r, ins.vvvv);
+            const c = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const q = (sub == .vpsllv or sub == .vpsrlv) and ins.opsz == 8;
+            const op: u8 = if (sub == .vpsllv) 0 else if (sub == .vpsrlv) 1 else 2;
+            var out: Ymm = .{ 0, 0, 0, 0 };
+            if (q) {
+                const lo = varShift64(op, .{ a[0], a[1] }, .{ c[0], c[1] });
+                out[0] = lo[0];
+                out[1] = lo[1];
+                if (hi) {
+                    const h = varShift64(op, .{ a[2], a[3] }, .{ c[2], c[3] });
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+            } else {
+                const lo = varShift32(op, .{ a[0], a[1] }, .{ c[0], c[1] });
+                out[0] = lo[0];
+                out[1] = lo[1];
+                if (hi) {
+                    const h = varShift32(op, .{ a[2], a[3] }, .{ c[2], c[3] });
+                    out[2] = h[0];
+                    out[3] = h[1];
+                }
+            }
+            ymmPut(r, ins.reg, out, hi);
+        },
+        .vfma => {
+            const kind = ins.form & 3;
+            const order = (ins.form >> 2) & 3;
+            const scalar = ins.form & 0x10 != 0;
+            const is_d = ins.opsz == 8;
+            const a = ymmGet(r, ins.vvvv);
+            const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
+            const d = ymmGet(r, ins.reg);
+            const rm = mxcsrRm(s.r);
+            var fl: u32 = 0;
+            if (scalar) {
+                if (is_d) {
+                    const res = fma64(kind, order, dazF64(d[0], s.r), dazF64(a[0], s.r), dazF64(b[0], s.r), rm, &fl);
+                    mxcsrFlags(s.r, fl);
+                    ymmPut(r, ins.reg, .{ ftzF64(res, s.r), d[1], 0, 0 }, false);
+                } else {
+                    const res = fma32(kind, order, dazF32(@truncate(d[0]), s.r), dazF32(@truncate(a[0]), s.r), dazF32(@truncate(b[0]), s.r), rm, &fl);
+                    mxcsrFlags(s.r, fl);
+                    const lo = (d[0] & ~@as(u64, 0xffff_ffff)) | @as(u64, ftzF32(res, s.r));
+                    ymmPut(r, ins.reg, .{ lo, d[1], 0, 0 }, false);
+                }
+            } else {
+                var out: Ymm = .{ 0, 0, 0, 0 };
+                if (is_d) {
+                    const lo = fma64Lane(kind, order, .{ d[0], d[1] }, .{ a[0], a[1] }, .{ b[0], b[1] }, s, &fl);
+                    out[0] = lo[0];
+                    out[1] = lo[1];
+                    if (hi) {
+                        const h = fma64Lane(kind, order, .{ d[2], d[3] }, .{ a[2], a[3] }, .{ b[2], b[3] }, s, &fl);
+                        out[2] = h[0];
+                        out[3] = h[1];
+                    }
+                } else {
+                    const lo = fma32Lane(kind, order, .{ d[0], d[1] }, .{ a[0], a[1] }, .{ b[0], b[1] }, s, &fl);
+                    out[0] = lo[0];
+                    out[1] = lo[1];
+                    if (hi) {
+                        const h = fma32Lane(kind, order, .{ d[2], d[3] }, .{ a[2], a[3] }, .{ b[2], b[3] }, s, &fl);
+                        out[2] = h[0];
+                        out[3] = h[1];
+                    }
+                }
+                mxcsrFlags(s.r, fl);
+                ymmPut(r, ins.reg, out, hi);
+            }
+        },
+        .vgather => {
+            const idx_q = ins.form & 1 != 0;
+            const data_q = ins.form & 2 != 0;
+            const cnt8 = ins.form & 4 != 0;
+            // The 128-bit VGATHERQPS/VPGATHERQD forms gather two elements.
+            const count: u32 = if (!hi) 2 else if (cnt8) 8 else 4;
+            const esz: u32 = if (data_q) 8 else 4;
+            const wide = count * esz == 32;
+            const base: u64 = if (ins.has_base) common.regRead(r, ins.base, 8, true) else 0;
+            const idxv = ymmGet(r, ins.sib_index);
+            const dst_reg: u4 = ins.reg;
+            const mask_reg: u4 = ins.vvvv;
+            var dst = ymmGet(r, dst_reg);
+            var mask = ymmGet(r, mask_reg);
+            if (!hi) {
+                dst[1] = 0;
+                mask[1] = 0;
+            }
+            const disp: u64 = @bitCast(ins.disp);
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                const mbits: u64 = if (esz == 4) mask[i / 2] >> @intCast((i % 2) * 32) else mask[i];
+                const on = if (esz == 4) (mbits & 0x8000_0000) != 0 else (mbits & 0x8000_0000_0000_0000) != 0;
+                if (!on) continue;
+                const ibits: u64 = if (idx_q)
+                    idxv[i]
+                else
+                    @as(u32, @truncate(idxv[i / 2] >> @intCast((i % 2) * 32)));
+                const idx: u64 = if (idx_q)
+                    ibits
+                else
+                    @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(ibits))))));
+                const ea = base +% disp +% (idx *% (@as(u64, 1) << @intCast(ins.scale)));
+                const v = common.readMem(s, ea, @intCast(esz), ins.pfx.seg) catch |e| {
+                    ymmPut(r, dst_reg, dst, wide);
+                    ymmPut(r, mask_reg, mask, wide);
+                    return e;
+                };
+                if (esz == 4) {
+                    const sh: u6 = @intCast((i % 2) * 32);
+                    dst[i / 2] = (dst[i / 2] & ~(@as(u64, 0xffff_ffff) << sh)) | ((v & 0xffff_ffff) << sh);
+                    mask[i / 2] &= ~(@as(u64, 0xffff_ffff) << sh);
+                } else {
+                    dst[i] = v;
+                    mask[i] = 0;
+                }
+            }
+            ymmPut(r, dst_reg, dst, wide);
+            ymmPut(r, mask_reg, mask, wide);
         },
         // ---- vptest ---------------------------------------------------------
         .vptest => {

@@ -1578,8 +1578,8 @@ test "x86_64: AES/PCLMULQDQ and BMI encodings decode (no #UD)" {
     }
     // VEX encodings outside the implemented BMI/AVX subset stay #UD.
     const invalid = [_][]const u8{
-        &.{ 0xc4, 0xe2, 0x75, 0x98, 0xc2 }, // vfmadd132ps (Stage AVX-3)
-        &.{ 0xc4, 0xe2, 0xf5, 0x47, 0xc2 }, // vpsllvq (Stage AVX-3)
+        &.{ 0xc5, 0xf7, 0xd0, 0xc2 }, // vaddsubps (not implemented)
+        &.{ 0xc4, 0xe2, 0x7d, 0x0e, 0xca }, // vtestps (not implemented)
         &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
     };
     for (invalid) |bytes| {
@@ -1697,8 +1697,8 @@ test "x86_64: AVX/AVX2 subset decodes and executes" {
 
     // VEX encodings outside the subset and EVEX stay #UD.
     const invalid = [_][]const u8{
-        &.{ 0xc4, 0xe2, 0x75, 0x98, 0xc2 }, // vfmadd132ps (Stage AVX-3)
-        &.{ 0xc4, 0xe2, 0xf5, 0x47, 0xc2 }, // vpsllvq (Stage AVX-3)
+        &.{ 0xc5, 0xf7, 0xd0, 0xc2 }, // vaddsubps (not implemented)
+        &.{ 0xc4, 0xe2, 0x7d, 0x0e, 0xca }, // vtestps (not implemented)
         &.{ 0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1 }, // EVEX vaddps zmm
     };
     for (invalid) |bytes| {
@@ -2087,5 +2087,759 @@ test "x86_64: AVX/AVX2 lane rules, immediate edges and precise faults" {
         m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0xf7, 0xca }); // vmaskmovdqu xmm2,xmm1
         _ = m.run(1);
         for (0..16) |i| try t.expectEqual(@as(u8, @intCast(i)), m.at(0x20000)[i]);
+    }
+}
+
+test "x86_64: AVX Stage AVX-3 corpus (no #UD)" {
+    // One representative encoding per new mnemonic/operand form. Memory
+    // operands point at mapped, aligned pages; gather masks are zero so the
+    // corpus only checks decoding.
+    const enc = [_][]const u8{
+        &.{ 0xc5, 0xfd, 0x10, 0xca }, // vmovupd %ymm2, %ymm1
+        &.{ 0xc5, 0xfd, 0x10, 0x08 }, // vmovupd (%rax), %ymm1
+        &.{ 0xc5, 0xfd, 0x28, 0xca }, // vmovapd %ymm2, %ymm1
+        &.{ 0xc5, 0xfd, 0x11, 0x00 }, // vmovupd %ymm0, (%rax)
+        &.{ 0xc5, 0xf2, 0x10, 0xc2 }, // vmovss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xfa, 0x10, 0x00 }, // vmovss (%rax), %xmm0
+        &.{ 0xc5, 0xfa, 0x11, 0x00 }, // vmovss %xmm0, (%rax)
+        &.{ 0xc5, 0xf3, 0x10, 0xc2 }, // vmovsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xfb, 0x10, 0x00 }, // vmovsd (%rax), %xmm0
+        &.{ 0xc5, 0xfb, 0x11, 0x00 }, // vmovsd %xmm0, (%rax)
+        &.{ 0xc5, 0xf0, 0x12, 0x00 }, // vmovlps (%rax), %xmm1, %xmm0
+        &.{ 0xc5, 0xf8, 0x13, 0x00 }, // vmovlps %xmm0, (%rax)
+        &.{ 0xc5, 0xf0, 0x16, 0x00 }, // vmovhps (%rax), %xmm1, %xmm0
+        &.{ 0xc5, 0xf8, 0x17, 0x00 }, // vmovhps %xmm0, (%rax)
+        &.{ 0xc5, 0xf1, 0x12, 0x00 }, // vmovlpd (%rax), %xmm1, %xmm0
+        &.{ 0xc5, 0xf9, 0x13, 0x00 }, // vmovlpd %xmm0, (%rax)
+        &.{ 0xc5, 0xf1, 0x16, 0x00 }, // vmovhpd (%rax), %xmm1, %xmm0
+        &.{ 0xc5, 0xf9, 0x17, 0x00 }, // vmovhpd %xmm0, (%rax)
+        &.{ 0xc5, 0xf0, 0x12, 0xc2 }, // vmovhlps %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf0, 0x16, 0xc2 }, // vmovlhps %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0x14, 0xc2 }, // vunpcklps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf4, 0x15, 0xc2 }, // vunpckhps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x14, 0xc2 }, // vunpcklpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x15, 0xc2 }, // vunpckhpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf4, 0x58, 0xc2 }, // vaddps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x58, 0xc2 }, // vaddpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf2, 0x58, 0xc2 }, // vaddss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x58, 0xc2 }, // vaddsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0x5c, 0xc2 }, // vsubps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x5c, 0xc2 }, // vsubpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf2, 0x5c, 0xc2 }, // vsubss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x5c, 0xc2 }, // vsubsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0x59, 0xc2 }, // vmulps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x59, 0xc2 }, // vmulpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf2, 0x59, 0xc2 }, // vmulss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x59, 0xc2 }, // vmulsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0x5e, 0xc2 }, // vdivps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x5e, 0xc2 }, // vdivpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf2, 0x5e, 0xc2 }, // vdivss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x5e, 0xc2 }, // vdivsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0x5d, 0xc2 }, // vminps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x5d, 0xc2 }, // vminpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf2, 0x5d, 0xc2 }, // vminss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x5d, 0xc2 }, // vminsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0x5f, 0xc2 }, // vmaxps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x5f, 0xc2 }, // vmaxpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf2, 0x5f, 0xc2 }, // vmaxss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x5f, 0xc2 }, // vmaxsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xfc, 0x51, 0xc2 }, // vsqrtps %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x51, 0xc2 }, // vsqrtpd %ymm2, %ymm0
+        &.{ 0xc5, 0xf2, 0x51, 0xc2 }, // vsqrtss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x51, 0xc2 }, // vsqrtsd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xfc, 0x53, 0xc2 }, // vrcpps %ymm2, %ymm0
+        &.{ 0xc5, 0xf2, 0x53, 0xc2 }, // vrcpss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xfc, 0x52, 0xc2 }, // vrsqrtps %ymm2, %ymm0
+        &.{ 0xc5, 0xf2, 0x52, 0xc2 }, // vrsqrtss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0x54, 0xc2 }, // vandps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf4, 0x55, 0xc2 }, // vandnps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf4, 0x56, 0xc2 }, // vorps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf4, 0x57, 0xc2 }, // vxorps %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x54, 0xc2 }, // vandpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x55, 0xc2 }, // vandnpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x56, 0xc2 }, // vorpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0x57, 0xc2 }, // vxorpd %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf4, 0xc2, 0xc2, 0x1f }, // vcmpps $31, %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xc2, 0xc2, 0x0d }, // vcmppd $13, %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf2, 0xc2, 0xc2, 0x05 }, // vcmpss $5, %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0xc2, 0xc2, 0x13 }, // vcmpsd $19, %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x08, 0xc2, 0x05 }, // vroundps $5, %ymm2, %ymm0
+        &.{ 0xc4, 0xe3, 0x7d, 0x09, 0xc2, 0x05 }, // vroundpd $5, %ymm2, %ymm0
+        &.{ 0xc4, 0xe3, 0x71, 0x0a, 0xc2, 0x05 }, // vroundss $5, %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe3, 0x71, 0x0b, 0xc2, 0x05 }, // vroundsd $5, %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf4, 0xc6, 0xc2, 0x05 }, // vshufps $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc5, 0xf5, 0xc6, 0xc2, 0x05 }, // vshufpd $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0c, 0xc2, 0x05 }, // vblendps $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x75, 0x0d, 0xc2, 0x05 }, // vblendpd $5, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x71, 0x21, 0xc2, 0x35 }, // vinsertps $0x35, %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe3, 0x79, 0x17, 0xd0, 0x03 }, // vextractps $3, %xmm2, %eax
+        &.{ 0xc4, 0xe3, 0x79, 0x17, 0x10, 0x03 }, // vextractps $3, %xmm2, (%rax)
+        &.{ 0xc4, 0xe3, 0x75, 0x40, 0xc2, 0x7f }, // vdpps $0x7f, %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe3, 0x71, 0x41, 0xc2, 0x33 }, // vdppd $0x33, %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf2, 0x2a, 0xc0 }, // vcvtsi2ss %eax, %xmm1, %xmm0
+        &.{ 0xc4, 0xe1, 0xf2, 0x2a, 0xc0 }, // vcvtsi2ss %rax, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x2a, 0xc0 }, // vcvtsi2sd %eax, %xmm1, %xmm0
+        &.{ 0xc4, 0xe1, 0xf3, 0x2a, 0xc0 }, // vcvtsi2sd %rax, %xmm1, %xmm0
+        &.{ 0xc5, 0xfa, 0x2c, 0xc2 }, // vcvttss2si %xmm2, %eax
+        &.{ 0xc5, 0xfa, 0x2d, 0xc2 }, // vcvtss2si %xmm2, %eax
+        &.{ 0xc5, 0xfb, 0x2c, 0xc2 }, // vcvttsd2si %xmm2, %eax
+        &.{ 0xc4, 0xe1, 0xfb, 0x2d, 0xc2 }, // vcvtsd2si %xmm2, %rax
+        &.{ 0xc5, 0xf2, 0x5a, 0xc2 }, // vcvtss2sd %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xf3, 0x5a, 0xc2 }, // vcvtsd2ss %xmm2, %xmm1, %xmm0
+        &.{ 0xc5, 0xfc, 0x5b, 0xc2 }, // vcvtdq2ps %ymm2, %ymm0
+        &.{ 0xc5, 0xfd, 0x5b, 0xc2 }, // vcvtps2dq %ymm2, %ymm0
+        &.{ 0xc5, 0xfe, 0x5b, 0xc2 }, // vcvttps2dq %ymm2, %ymm0
+        &.{ 0xc5, 0xfc, 0x5a, 0xc2 }, // vcvtps2pd %xmm2, %ymm0
+        &.{ 0xc5, 0xf8, 0x5a, 0xc2 }, // vcvtps2pd %xmm2, %xmm0
+        &.{ 0xc5, 0xfd, 0x5a, 0xc2 }, // vcvtpd2ps %ymm2, %xmm0
+        &.{ 0xc5, 0xf9, 0x5a, 0xc2 }, // vcvtpd2ps %xmm2, %xmm0
+        &.{ 0xc5, 0xfe, 0xe6, 0xc2 }, // vcvtdq2pd %xmm2, %ymm0
+        &.{ 0xc5, 0xfa, 0xe6, 0xc2 }, // vcvtdq2pd %xmm2, %xmm0
+        &.{ 0xc5, 0xff, 0xe6, 0xc2 }, // vcvtpd2dq %ymm2, %xmm0
+        &.{ 0xc5, 0xfb, 0xe6, 0xc2 }, // vcvtpd2dq %xmm2, %xmm0
+        &.{ 0xc5, 0xfd, 0xe6, 0xc2 }, // vcvttpd2dq %ymm2, %xmm0
+        &.{ 0xc5, 0xf9, 0xe6, 0xc2 }, // vcvttpd2dq %xmm2, %xmm0
+        &.{ 0xc4, 0xe2, 0x75, 0x47, 0xc2 }, // vpsllvd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0xf5, 0x47, 0xc2 }, // vpsllvq %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x45, 0xc2 }, // vpsrlvd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0xf5, 0x45, 0xc2 }, // vpsrlvq %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x46, 0xc2 }, // vpsravd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x47, 0x00 }, // vpsllvd (%rax), %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0x98, 0xc2 }, // vfmadd132ps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0xa8, 0xc2 }, // vfmadd213ps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0xb8, 0xc2 }, // vfmadd231ps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0xf5, 0x98, 0xc2 }, // vfmadd132pd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x71, 0x99, 0xc2 }, // vfmadd132ss %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe2, 0xf1, 0x99, 0xc2 }, // vfmadd132sd %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe2, 0x75, 0x9a, 0xc2 }, // vfmsub132ps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0xf5, 0xaa, 0xc2 }, // vfmsub213pd %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x71, 0xbb, 0xc2 }, // vfmsub231ss %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe2, 0x75, 0x9c, 0xc2 }, // vfnmadd132ps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0x75, 0xae, 0xc2 }, // vfnmsub213ps %ymm2, %ymm1, %ymm0
+        &.{ 0xc4, 0xe2, 0xf1, 0xbf, 0xc2 }, // vfnmsub231sd %xmm2, %xmm1, %xmm0
+        &.{ 0xc4, 0xe2, 0x6d, 0x92, 0x04, 0x88 }, // vgatherdps %ymm2, (%rax,%ymm1,4), %ymm0
+        &.{ 0xc4, 0xe2, 0xed, 0x92, 0x04, 0x88 }, // vgatherdpd %ymm2, (%rax,%xmm1,4), %ymm0
+        &.{ 0xc4, 0xe2, 0x6d, 0x93, 0x04, 0x88 }, // vgatherqps %xmm2, (%rax,%ymm1,4), %xmm0
+        &.{ 0xc4, 0xe2, 0xed, 0x93, 0x04, 0xc8 }, // vgatherqpd %ymm2, (%rax,%ymm1,8), %ymm0
+        &.{ 0xc4, 0xe2, 0x6d, 0x90, 0x04, 0x88 }, // vpgatherdd %ymm2, (%rax,%ymm1,4), %ymm0
+        &.{ 0xc4, 0xe2, 0xed, 0x90, 0x04, 0x88 }, // vpgatherdq %ymm2, (%rax,%xmm1,4), %ymm0
+        &.{ 0xc4, 0xe2, 0x6d, 0x91, 0x04, 0x88 }, // vpgatherqd %xmm2, (%rax,%ymm1,4), %xmm0
+        &.{ 0xc4, 0xe2, 0xed, 0x91, 0x04, 0xc8 }, // vpgatherqq %ymm2, (%rax,%ymm1,8), %ymm0
+        &.{ 0xc4, 0xe2, 0x69, 0x93, 0x04, 0x88 }, // vgatherqps %xmm2, (%rax,%xmm1,4), %xmm0 (VEX.128)
+        &.{ 0xc4, 0xe2, 0x69, 0x91, 0x04, 0x88 }, // vpgatherqd %xmm2, (%rax,%xmm1,4), %xmm0 (VEX.128)
+    };
+    for (enc, 0..) |bytes, i| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 4);
+        m.regs.rax = 0x20000;
+        m.regs.rcx = 0x20000;
+        m.regs.rdi = 0x20000;
+        m.code(0x1000, bytes);
+        const e = m.run(1);
+        if (e == EV_ILLEGAL) {
+            std.debug.print("AVX-3 corpus encoding {d} reported illegal\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn avxSetYmm(m: *Machine, i: u4, v: [4]u64) void {
+    m.regs.xmm[i] = .{ v[0], v[1] };
+    m.regs.ymm_hi[i] = .{ v[2], v[3] };
+}
+
+test "x86_64: AVX scalar moves and upper-lane rules" {
+    // vmovss m32: only the low 32 bits survive; the rest is zeroed.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        std.mem.writeInt(u32, m.at(0x20000)[0..4], 0x3fc00000, .little);
+        m.regs.rcx = 0x20000;
+        avxSetYmm(&m, 0, .{ 0xffffffffffffffff, 0xeeee, 0xdddd, 0xcccc });
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfa, 0x10, 0x01 }); // vmovss (%rcx),%xmm0
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x3fc0_0000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][1]);
+    }
+    // vmovss xmm2,xmm1,xmm0 (0x10 register form): element 0 from src2, the
+    // remaining elements from src1.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x1111111122222222, 0x3333333344444444 };
+        m.regs.xmm[2] = .{ 0x000000003fc00000, 0x5555 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x10, 0xc2 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x111111113fc00000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x3333333344444444), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][1]);
+    }
+    // vmovss xmm0,xmm1,xmm2 (0x11 register form): destination is ModRM.rm.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[0] = .{ 0x000000003fc00000, 0x9999 };
+        m.regs.xmm[1] = .{ 0xAAAABBBBCCCCDDDD, 0x1234 };
+        m.regs.xmm[2] = .{ 0xffffffffffffffff, 0x5678 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x11, 0xc2 }); // vmovss %xmm0,%xmm1,%xmm2
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xAAAABBBB3fc00000), m.regs.xmm[2][0]);
+        try t.expectEqual(@as(u64, 0x1234), m.regs.xmm[2][1]);
+    }
+    // vmovsd reg form: element 0 from src2, element 1 from src1.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x1111, 0x3333333344444444 };
+        m.regs.xmm[2] = .{ 0x4008000000000000, 0x5555 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf3, 0x10, 0xc2 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x4008000000000000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x3333333344444444), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+    }
+    // vmovlps/vmovhps loads and VMOVHLPS/LHPS.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        std.mem.writeInt(u64, m.at(0x20000)[0..8], 0x1122334455667788, .little);
+        m.regs.rcx = 0x20000;
+        m.regs.xmm[1] = .{ 0xAAAA, 0xBBBB };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf0, 0x12, 0x01 }); // vmovlps (%rcx),%xmm1,%xmm0
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x1122334455667788), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0xBBBB), m.regs.xmm[0][1]);
+
+        m.regs.rip = 0x1000;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf0, 0x16, 0x01 }); // vmovhps (%rcx),%xmm1,%xmm0
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xAAAA), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x1122334455667788), m.regs.xmm[0][1]);
+
+        m.regs.xmm[1] = .{ 0x1111, 0x2222 };
+        m.regs.xmm[2] = .{ 0x3333, 0x4444 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf0, 0x12, 0xc2 }); // vmovhlps
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x4444), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x2222), m.regs.xmm[0][1]);
+
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf0, 0x16, 0xc2 }); // vmovlhps
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x1111), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x3333), m.regs.xmm[0][1]);
+    }
+    // Stores write exactly 4/8 bytes.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (m.at(0x20000)[0..16]) |*b| b.* = 0xaa;
+        m.regs.rcx = 0x20000;
+        m.regs.xmm[0] = .{ 0x1122334455667788, 0x99aabbccddeeff00 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfa, 0x11, 0x01 }); // vmovss
+        _ = m.run(1);
+        try t.expectEqual(@as(u8, 0x88), m.at(0x20000)[0]);
+        try t.expectEqual(@as(u8, 0xaa), m.at(0x20000)[4]);
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfb, 0x11, 0x01 }); // vmovsd
+        _ = m.run(1);
+        try t.expectEqual(@as(u8, 0x88), m.at(0x20000)[0]);
+        try t.expectEqual(@as(u8, 0xaa), m.at(0x20000)[8]);
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf8, 0x17, 0x01 }); // vmovhps store
+        _ = m.run(1);
+        try t.expectEqual(@as(u8, 0x00), m.at(0x20000)[0]);
+        try t.expectEqual(@as(u8, 0x99), m.at(0x20000)[7]);
+    }
+}
+
+test "x86_64: AVX compare predicates and MXCSR signalling" {
+    const QN: u32 = 0x7fc0_0000;
+    const SN: u32 = 0x7f80_0001;
+    const one: u32 = 0x3f80_0000;
+    const cases = [_]struct { pred: u8, a: u32, b: u32, want: u32, ie: bool }{
+        .{ .pred = 0, .a = QN, .b = one, .want = 0, .ie = false }, // EQ_OQ
+        .{ .pred = 3, .a = QN, .b = one, .want = 0xffff_ffff, .ie = false }, // UNORD_Q
+        .{ .pred = 7, .a = QN, .b = one, .want = 0, .ie = false }, // ORD_Q
+        .{ .pred = 8, .a = QN, .b = one, .want = 0xffff_ffff, .ie = false }, // EQ_UQ
+        .{ .pred = 12, .a = QN, .b = one, .want = 0, .ie = false }, // NEQ_OQ
+        .{ .pred = 13, .a = QN, .b = one, .want = 0, .ie = true }, // GE_OS
+        .{ .pred = 15, .a = QN, .b = one, .want = 0xffff_ffff, .ie = false }, // TRUE_UQ
+        .{ .pred = 19, .a = QN, .b = one, .want = 0xffff_ffff, .ie = true }, // UNORD_S
+        .{ .pred = 23, .a = QN, .b = one, .want = 0, .ie = true }, // ORD_S
+        .{ .pred = 31, .a = QN, .b = one, .want = 0xffff_ffff, .ie = true }, // TRUE_US
+        .{ .pred = 0, .a = SN, .b = one, .want = 0, .ie = true }, // SNaN always signals
+    };
+    for (cases) |c| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        const av: u64 = @as(u64, c.a) | (@as(u64, c.a) << 32);
+        const bv: u64 = @as(u64, c.b) | (@as(u64, c.b) << 32);
+        m.regs.xmm[1] = .{ av, av };
+        m.regs.xmm[2] = .{ bv, bv };
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf0, 0xc2, 0xc2, c.pred }); // vcmpps
+        _ = m.run(1);
+        try t.expectEqual(c.want, @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expectEqual(c.want, @as(u32, @truncate(m.regs.xmm[0][1])));
+        try t.expectEqual(c.ie, m.regs.mxcsr & 1 != 0);
+    }
+    // Scalar compare preserves src1's upper elements and zeroes the upper YMM.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x11111111aaaaaaaa, 0xbbbbbbbbcccccccc };
+        m.regs.xmm[2] = .{ 0x000000007fc00000, 0xdddddddd };
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0xc2, 0xc2, 0x00 }); // vcmpss EQ_OQ
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x1111111100000000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0xbbbbbbbbcccccccc), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u32, 0), m.regs.mxcsr & 1);
+    }
+}
+
+test "x86_64: AVX scalar NaN/denormal/FTZ and rounding mode" {
+    // sqrt of a negative returns the tier's NaN and raises IE.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x1111111122222222, 0x3333 };
+        m.regs.xmm[2] = .{ 0x00000000bf800000, 0 };
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x51, 0xc2 }); // vsqrtss
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x111111117fc00000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x3333), m.regs.xmm[0][1]);
+        try t.expect(m.regs.mxcsr & 1 != 0);
+    }
+    // Division by zero raises ZE and produces infinity.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x000000003f800000, 0 };
+        m.regs.xmm[2] = .{ 0, 0 };
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x5e, 0xc2 }); // vdivss
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x7f80_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expect(m.regs.mxcsr & 0x04 != 0);
+    }
+    // Denormal input sets DE; DAZ treats it as signed zero.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x000000003f800000, 0 };
+        m.regs.xmm[2] = .{ 0x0000000000000001, 0 };
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x58, 0xc2 }); // vaddss
+        _ = m.run(1);
+        try t.expect(m.regs.mxcsr & 0x02 != 0);
+        try t.expectEqual(@as(u32, 0x3f80_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+
+        m.regs.mxcsr = 0x40; // DAZ
+        m.regs.rip = 0x1000;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x58, 0xc2 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0), m.regs.mxcsr & 0x02);
+        try t.expectEqual(@as(u32, 0x3f80_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+    }
+    // FTZ flushes a denormal result and raises UE|PE.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x0000000000800000, 0 }; // smallest normal
+        m.regs.xmm[2] = .{ 0x0000000040000000, 0 }; // 2.0
+        m.regs.mxcsr = 0;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x5e, 0xc2 }); // vdivss
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x0040_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+
+        m.regs.mxcsr = 0x8000; // FTZ
+        m.regs.rip = 0x1000;
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x5e, 0xc2 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0), @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expectEqual(@as(u32, 0x30), m.regs.mxcsr & 0x30);
+    }
+    // VROUNDSS honours MXCSR.RC when imm8[2] is set.
+    {
+        const rcs = [_]u32{ 0x0000, 0x2000, 0x4000, 0x6000 };
+        const want = [_]u32{ 0x4000_0000, 0x4000_0000, 0x4040_0000, 0x4000_0000 }; // 2.5 -> 2,2,3,2
+        for (rcs, 0..) |rc, i| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.regs.xmm[1] = .{ 0x11111111aaaaaaaa, 0 };
+            m.regs.xmm[2] = .{ 0x0000000040200000, 0 }; // 2.5
+            m.regs.mxcsr = rc;
+            m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x71, 0x0a, 0xc2, 0x04 }); // vroundss $4
+            _ = m.run(1);
+            try t.expectEqual(want[i], @as(u32, @truncate(m.regs.xmm[0][0])));
+        }
+    }
+    // VROUNDPS applies the same mode to all lanes.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0x4020000040200000, 0x4020000040200000 }; // all 2.5
+        m.regs.ymm_hi[2] = .{ 0x4020000040200000, 0x4020000040200000 };
+        m.regs.mxcsr = 0x4000; // RUP
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe3, 0x7d, 0x08, 0xc2, 0x04 }); // vroundps $4
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x4040000040400000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x4040000040400000), m.regs.ymm_hi[0][1]);
+    }
+}
+
+test "x86_64: AVX conversions" {
+    // Truncating and rounding float->int, including NaN/overflow.
+    {
+        const cases = [_]struct { bits: u32, trunc: bool, want: u32 }{
+            .{ .bits = 0x40333333, .trunc = true, .want = 2 }, // 2.8
+            .{ .bits = 0x40333333, .trunc = false, .want = 3 }, // 2.8 RNE
+            .{ .bits = 0x7fc00000, .trunc = true, .want = 0x8000_0000 },
+            .{ .bits = 0x7149f2ca, .trunc = true, .want = 0x8000_0000 }, // 1e30
+        };
+        for (cases) |c| {
+            var m = try Machine.init(t.allocator);
+            defer m.deinit();
+            m.regs.xmm[2] = .{ c.bits, 0 };
+            m.regs.mxcsr = 0;
+            if (c.trunc) {
+                m.code(0x1000, &[_]u8{ 0xc5, 0xfa, 0x2c, 0xc2 });
+            } else {
+                m.code(0x1000, &[_]u8{ 0xc5, 0xfa, 0x2d, 0xc2 });
+            }
+            _ = m.run(1);
+            try t.expectEqual(c.want, @as(u32, @truncate(m.regs.rax)));
+        }
+    }
+    // Rounding follows MXCSR.RC.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0x40200000, 0 }; // 2.5
+        m.regs.mxcsr = 0x4000; // RUP
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfa, 0x2d, 0xc2 }); // vcvtss2si
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 3), @as(u32, @truncate(m.regs.rax)));
+    }
+    // int->scalar preserves src1's upper elements and zeroes the upper YMM.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.rax = @bitCast(@as(i64, -5));
+        m.regs.xmm[1] = .{ 0x11111111aaaaaaaa, 0xbbbb };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x2a, 0xc0 }); // vcvtsi2ss %eax,%xmm1,%xmm0
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0xc0a0_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expectEqual(@as(u32, 0x11111111), @as(u32, @truncate(m.regs.xmm[0][0] >> 32)));
+        try t.expectEqual(@as(u64, 0xbbbb), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+    }
+    // Scalar float<->double.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x1111111122222222, 0x3333 };
+        m.regs.xmm[2] = .{ 0x000000003fc00000, 0 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf2, 0x5a, 0xc2 }); // vcvtss2sd
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x3ff8000000000000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x3333), m.regs.xmm[0][1]);
+
+        m.regs.xmm[1] = .{ 0x1111111122222222, 0x3333 };
+        m.regs.xmm[2] = .{ 0x3ff8000000000000, 0 };
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf3, 0x5a, 0xc2 }); // vcvtsd2ss
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x3fc0_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expectEqual(@as(u32, 0x11111111), @as(u32, @truncate(m.regs.xmm[0][0] >> 32)));
+        try t.expectEqual(@as(u64, 0x3333), m.regs.xmm[0][1]);
+    }
+    // Packed conversions (128 and 256 where defined).
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0xfffffffe00000001, 0x800000007fffffff }; // 1,-2,MAX,MIN
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf8, 0x5b, 0xc2 }); // vcvtdq2ps
+        _ = m.run(1);
+        const e0: u32 = @bitCast(@as(f32, @floatFromInt(@as(i32, 1))));
+        const e1: u32 = @bitCast(@as(f32, @floatFromInt(@as(i32, -2))));
+        const e2: u32 = @bitCast(@as(f32, @floatFromInt(@as(i32, 0x7fff_ffff))));
+        const e3: u32 = @bitCast(@as(f32, @floatFromInt(@as(i32, -0x8000_0000))));
+        try t.expectEqual(@as(u64, @as(u64, e1) << 32 | e0), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, @as(u64, e3) << 32 | e2), m.regs.xmm[0][1]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0x4020000040333333, 0x7149f2ca7fc00000 }; // 2.8,2.5,1e30,NaN
+        m.code(0x1000, &[_]u8{ 0xc5, 0xfe, 0x5b, 0xc2 }); // vcvttps2dq
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0000000200000002), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x8000000080000000), m.regs.xmm[0][1]);
+    }
+    // pd2ps / ps2pd zero the unused upper lanes.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0x3ff8000000000000, 0x4004000000000000 }; // 1.5, 2.5
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf9, 0x5a, 0xc2 }); // vcvtpd2ps
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0x3fc0_0000), @as(u32, @truncate(m.regs.xmm[0][0])));
+        try t.expectEqual(@as(u32, 0x4020_0000), @as(u32, @truncate(m.regs.xmm[0][0] >> 32)));
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[2] = .{ 0x402000003fc00000, 0 }; // 1.5, 2.5
+        m.code(0x1000, &[_]u8{ 0xc5, 0xf8, 0x5a, 0xc2 }); // vcvtps2pd
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x3ff8000000000000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x4004000000000000), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+    }
+}
+
+test "x86_64: AVX variable shifts" {
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x0000000100000001, 0x0000000100000001 };
+        m.regs.ymm_hi[1] = .{ 0x0000000100000001, 0x0000000100000001 };
+        m.regs.xmm[2] = .{ 0x0000000100000000, 0x000000200000001f }; // 0,1,31,32
+        m.regs.ymm_hi[2] = .{ 0x0000003f00000021, 0x0000000800000007 };
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x75, 0x47, 0xc2 }); // vpsllvd
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x0000000200000001), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x0000000080000000), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0x0000000000000000), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0x0000010000000080), m.regs.ymm_hi[0][1]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 0x8000000080000000, 0x8000000080000000 };
+        m.regs.xmm[2] = .{ 0x0000000100000000, 0x000000200000001f }; // 0,1,31,32
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x75, 0x46, 0xc2 }); // vpsravd
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xc000000080000000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0xffffffffffffffff), m.regs.xmm[0][1]);
+    }
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.regs.xmm[1] = .{ 1, 1 };
+        m.regs.ymm_hi[1] = .{ 1, 1 };
+        m.regs.xmm[2] = .{ 0, 1 }; // 0,1
+        m.regs.ymm_hi[2] = .{ 63, 64 };
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0xf5, 0x47, 0xc2 }); // vpsllvq
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 1), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 2), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0x8000000000000000), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][1]);
+    }
+}
+
+test "x86_64: AVX FMA exact fused rounding and operand order" {
+    const x: f32 = @bitCast(@as(u32, 0x3f80_0001));
+    const p: f32 = x * x;
+    const want: u32 = @bitCast(@mulAdd(f32, x, x, -p));
+    const want_nmadd: u32 = @bitCast(@mulAdd(f32, -x, x, p));
+    const want_nmsub: u32 = @bitCast(@mulAdd(f32, -x, x, -p));
+    try t.expect(want != @as(u32, @bitCast(p + -p)));
+    const xb: u32 = @bitCast(x);
+    const nb: u32 = @bitCast(-p);
+    const pb: u32 = @bitCast(p);
+    const lane = @as(u64, xb) | (@as(u64, xb) << 32);
+    const nlane = @as(u64, nb) | (@as(u64, nb) << 32);
+    const plane = @as(u64, pb) | (@as(u64, pb) << 32);
+
+    const FmaCase = struct { code: [5]u8, d: u64, a: u64, b: u64, want: u32 };
+    const cases = [_]FmaCase{
+        .{ .code = .{ 0xc4, 0xe2, 0x75, 0x98, 0xc2 }, .d = lane, .a = nlane, .b = lane, .want = want }, // 132 add
+        .{ .code = .{ 0xc4, 0xe2, 0x75, 0xa8, 0xc2 }, .d = lane, .a = lane, .b = nlane, .want = want }, // 213 add
+        .{ .code = .{ 0xc4, 0xe2, 0x75, 0xb8, 0xc2 }, .d = nlane, .a = lane, .b = lane, .want = want }, // 231 add
+        .{ .code = .{ 0xc4, 0xe2, 0x75, 0x9a, 0xc2 }, .d = lane, .a = plane, .b = lane, .want = want }, // 132 sub
+        .{ .code = .{ 0xc4, 0xe2, 0x75, 0x9c, 0xc2 }, .d = lane, .a = plane, .b = lane, .want = want_nmadd },
+        .{ .code = .{ 0xc4, 0xe2, 0x75, 0x9e, 0xc2 }, .d = lane, .a = plane, .b = lane, .want = want_nmsub },
+    };
+    for (cases) |c| {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        avxSetYmm(&m, 0, .{ c.d, c.d, c.d, c.d });
+        avxSetYmm(&m, 1, .{ c.a, c.a, c.a, c.a });
+        avxSetYmm(&m, 2, .{ c.b, c.b, c.b, c.b });
+        m.code(0x1000, &c.code);
+        _ = m.run(1);
+        const wl = @as(u64, c.want) | (@as(u64, c.want) << 32);
+        try t.expectEqual(wl, m.regs.xmm[0][0]);
+        try t.expectEqual(wl, m.regs.xmm[0][1]);
+        try t.expectEqual(wl, m.regs.ymm_hi[0][0]);
+        try t.expectEqual(wl, m.regs.ymm_hi[0][1]);
+    }
+    // Double-precision FMA, exact fused rounding.
+    {
+        const xd: f64 = @bitCast(@as(u64, 0x3ff0_0000_0000_0001));
+        const pd: f64 = xd * xd;
+        const wd: u64 = @bitCast(@mulAdd(f64, xd, xd, -pd));
+        const xdb: u64 = @bitCast(xd);
+        const ndb: u64 = @bitCast(-pd);
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        avxSetYmm(&m, 0, .{ xdb, xdb, xdb, xdb });
+        avxSetYmm(&m, 1, .{ ndb, ndb, ndb, ndb });
+        avxSetYmm(&m, 2, .{ xdb, xdb, xdb, xdb });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0xf5, 0x98, 0xc2 }); // vfmadd132pd
+        _ = m.run(1);
+        try t.expectEqual(wd, m.regs.xmm[0][0]);
+        try t.expectEqual(wd, m.regs.xmm[0][1]);
+        try t.expectEqual(wd, m.regs.ymm_hi[0][0]);
+        try t.expectEqual(wd, m.regs.ymm_hi[0][1]);
+    }
+    // Scalar FMA replaces only element 0 and preserves the rest of the
+    // destination; the upper 128 is zeroed.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        const d0 = @as(u64, xb) | (@as(u64, 0x22222222) << 32);
+        avxSetYmm(&m, 0, .{ d0, 0x3333333344444444, 0x5555, 0x6666 });
+        avxSetYmm(&m, 1, .{ @as(u64, nb) | (@as(u64, nb) << 32), 0, 0, 0 });
+        avxSetYmm(&m, 2, .{ lane, 0, 0, 0 });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x71, 0x99, 0xc2 }); // vfmadd132ss
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, @as(u64, want) | (@as(u64, 0x22222222) << 32)), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x3333333344444444), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][1]);
+    }
+}
+
+test "x86_64: AVX2 gather mask update, suppression and faults" {
+    // Dword gather: masked-on elements load, masked-off elements keep the old
+    // destination; gathered mask elements are cleared.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        for (0..8) |i| std.mem.writeInt(u32, m.at(0x20000 + i * 4)[0..4], @intCast(0x11110000 + i), .little);
+        m.regs.rax = 0x20000;
+        avxSetYmm(&m, 1, .{ 0x0000000100000000, 0x0000000300000002, 0x0000000500000004, 0x0000000700000006 });
+        avxSetYmm(&m, 2, .{ 0x4000000080000000, 0x4000000080000000, 0x4000000080000000, 0x4000000080000000 });
+        avxSetYmm(&m, 0, .{ 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x6d, 0x92, 0x04, 0x88 }); // vgatherdps
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xaaaaaaaa11110000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0xaaaaaaaa11110002), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0xaaaaaaaa11110004), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0xaaaaaaaa11110006), m.regs.ymm_hi[0][1]);
+        try t.expectEqual(@as(u64, 0x4000000000000000), m.regs.xmm[2][0]);
+        try t.expectEqual(@as(u64, 0x4000000000000000), m.regs.xmm[2][1]);
+        try t.expectEqual(@as(u64, 0x4000000000000000), m.regs.ymm_hi[2][0]);
+        try t.expectEqual(@as(u64, 0x4000000000000000), m.regs.ymm_hi[2][1]);
+    }
+    // All-zero mask at an unmapped base does not fault.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x30000;
+        avxSetYmm(&m, 1, .{ 0, 0, 0, 0 });
+        avxSetYmm(&m, 2, .{ 0, 0, 0, 0 });
+        avxSetYmm(&m, 0, .{ 0xaaaa, 0xbbbb, 0xcccc, 0xdddd });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x6d, 0x92, 0x04, 0x88 });
+        try t.expect(m.run(1) != EV_FAULT);
+        try t.expectEqual(@as(u64, 0xaaaa), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0xdddd), m.regs.ymm_hi[0][1]);
+    }
+    // A fault on element 1 leaves element 0 gathered and clears only its mask.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        std.mem.writeInt(u32, m.at(0x20ffc)[0..4], 0xdeadbeef, .little);
+        m.regs.rax = 0x20ffc;
+        avxSetYmm(&m, 1, .{ 0x0000000100000000, 0x0000000300000002, 0x0000000500000004, 0x0000000700000006 });
+        avxSetYmm(&m, 2, .{ 0x8000000080000000, 0x8000000080000000, 0x8000000080000000, 0x8000000080000000 });
+        avxSetYmm(&m, 0, .{ 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa, 0xaaaaaaaaaaaaaaaa });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x6d, 0x92, 0x04, 0x88 });
+        try t.expectEqual(EV_FAULT, m.run(1));
+        try t.expectEqual(@as(u64, 0xaaaaaaaadeadbeef), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0x8000000000000000), m.regs.xmm[2][0]);
+    }
+    // Qword gather.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        for (0..4) |i| std.mem.writeInt(u64, m.at(0x20000 + i * 8)[0..8], @intCast(0x1111000000000000 + i), .little);
+        m.regs.rax = 0x20000;
+        avxSetYmm(&m, 1, .{ 0, 1, 2, 3 });
+        avxSetYmm(&m, 2, .{ 0x8000000000000000, 0x4000000000000000, 0x8000000000000000, 0x4000000000000000 });
+        avxSetYmm(&m, 0, .{ 0xaaaaaaaaaaaaaaaa, 0xbbbbbbbbbbbbbbbb, 0xcccccccccccccccc, 0xdddddddddddddddd });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0xed, 0x91, 0x04, 0xc8 }); // vpgatherqq
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x1111000000000000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0xbbbbbbbbbbbbbbbb), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0x1111000000000002), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0xdddddddddddddddd), m.regs.ymm_hi[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[2][0]);
+        try t.expectEqual(@as(u64, 0x4000000000000000), m.regs.xmm[2][1]);
+    }
+    // Narrow qword-index/dword-data gather zeroes the upper 128 of dest/mask.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 2);
+        for (0..8) |i| std.mem.writeInt(u32, m.at(0x20000 + i * 4)[0..4], @intCast(0x22220000 + i), .little);
+        m.regs.rax = 0x20000;
+        avxSetYmm(&m, 1, .{ 0, 1, 2, 3 });
+        avxSetYmm(&m, 2, .{ 0x4000000080000000, 0x4000000080000000, 0x9999, 0x9999 });
+        avxSetYmm(&m, 0, .{ 0xaaaaaaaaaaaaaaaa, 0xbbbbbbbbbbbbbbbb, 0xcccccccccccccccc, 0xdddddddddddddddd });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x6d, 0x93, 0x04, 0x88 }); // vgatherqps (VEX.256)
+
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0xaaaaaaaa22220000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0xbbbbbbbb22220002), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][1]);
+        try t.expectEqual(@as(u64, 0x4000000000000000), m.regs.xmm[2][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[2][0]);
+    }
+    // The 128-bit VGATHERQPS/VPGATHERQD forms gather two elements and zero
+    // the two unused dwords as well as the upper YMM.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        for (0..4) |i| std.mem.writeInt(u32, m.at(0x20000 + i * 4)[0..4], @intCast(0x33330000 + i), .little);
+        m.regs.rax = 0x20000;
+        avxSetYmm(&m, 1, .{ 0, 1, 0xdead, 0xbeef });
+        avxSetYmm(&m, 2, .{ 0x8000000080000000, 0x8000000080000000, 0x9999, 0x9999 });
+        avxSetYmm(&m, 0, .{ 0xaaaaaaaaaaaaaaaa, 0xbbbbbbbbbbbbbbbb, 0xcccccccccccccccc, 0xdddddddddddddddd });
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x69, 0x93, 0x04, 0x88 }); // vgatherqps (VEX.128)
+        _ = m.run(1);
+        try t.expectEqual(@as(u64, 0x3333000133330000), m.regs.xmm[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[0][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[0][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[2][0]);
+        try t.expectEqual(@as(u64, 0), m.regs.xmm[2][1]);
+        try t.expectEqual(@as(u64, 0), m.regs.ymm_hi[2][0]);
+    }
+    // Overlapping mask/index/destination registers are #UD.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        m.mapData(0x20000, 1);
+        m.regs.rax = 0x20000;
+        m.code(0x1000, &[_]u8{ 0xc4, 0xe2, 0x7d, 0x92, 0x04, 0x88 }); // dest=mask=ymm0
+        try t.expectEqual(EV_ILLEGAL, m.run(1));
     }
 }

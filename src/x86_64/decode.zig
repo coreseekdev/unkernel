@@ -294,6 +294,51 @@ pub const Avx = enum(u8) {
     vpavgw,
     vshufpd,
     vptest,
+    // Stage AVX-3: scalar/remaining packed FP, conversions, variable shifts,
+    // FMA and gather. Families share a sub-op and carry the variant in
+    // `Insn.form`.
+    vmovupd_load,
+    vmovupd_store,
+    vmovapd_load,
+    vmovapd_store,
+    vmovss_load,
+    vmovss_store,
+    vmovss_move,
+    vmovsd_load,
+    vmovsd_store,
+    vmovsd_move,
+    vmovlps,
+    vmovlpd,
+    vmovhps,
+    vmovhpd,
+    vmovhlps,
+    vmovlhps,
+    vfloat,
+    vandnps,
+    vandpd,
+    vandnpd,
+    vorpd,
+    vxorpd,
+    vscalar,
+    vcmp,
+    vround,
+    vunpcklps,
+    vunpckhps,
+    vunpcklpd,
+    vunpckhpd,
+    vinsertps,
+    vextractps,
+    vdpps,
+    vdppd,
+    vcvtsi2f,
+    vcvtf2si,
+    vcvtff,
+    vcvtpacked,
+    vpsllv,
+    vpsrlv,
+    vpsrav,
+    vfma,
+    vgather,
 };
 
 pub const Bmi = enum(u8) {
@@ -702,6 +747,11 @@ pub const Insn = struct {
     base: u4 = 0,
     has_index: bool = false,
     index: u4 = 0,
+    /// Raw SIB index field (with REX.X), also when it names xmm4/ymm4. Gather
+    /// uses this as the VSIB index vector; the normal address path ignores
+    /// index 4.
+    sib: bool = false,
+    sib_index: u4 = 0,
     scale: u3 = 0,
     disp: i64 = 0,
     imm: u64 = 0,
@@ -768,8 +818,10 @@ const Dec = struct {
         ins.addr32 = ins.pfx.addr32;
         if (b & 7 == 4) {
             const sib = try d.byte();
+            ins.sib = true;
             ins.scale = @intCast(sib >> 6);
             const idx: u4 = @as(u4, @intCast((sib >> 3) & 7)) | (ins.pfx.rexX() << 3);
+            ins.sib_index = idx;
             if (idx != 4) {
                 ins.has_index = true;
                 ins.index = idx;
@@ -1476,6 +1528,39 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 avxSet(ins, if (w) .vpmaskmovq_store else .vpmaskmovd_store);
                 return;
             },
+            0x45 => if (pp == 1) {
+                avxSet(ins, .vpsrlv);
+                return;
+            },
+            0x46 => if (pp == 1 and !w) {
+                avxSet(ins, .vpsrav);
+                return;
+            },
+            0x47 => if (pp == 1) {
+                avxSet(ins, .vpsllv);
+                return;
+            },
+            0x90, 0x91, 0x92, 0x93 => if (pp == 1 and ins.sib and
+                (l or ((op == 0x91 or op == 0x93) and !w)))
+            {
+                const idx_q = op == 0x91 or op == 0x93;
+                const cnt8 = !w and (op == 0x90 or op == 0x92);
+                // The index, mask and destination registers must be distinct.
+                if (ins.reg == vvvv or ins.reg == ins.sib_index or vvvv == ins.sib_index)
+                    return common.invalid(d.s, d.raw);
+                avxSetForm(ins, .vgather, @as(u8, @intFromBool(idx_q)) |
+                    (@as(u8, @intFromBool(w)) << 1) |
+                    (@as(u8, @intFromBool(cnt8)) << 2));
+                return;
+            },
+            0x98...0x9f, 0xa8...0xaf, 0xb8...0xbf => if (pp == 1) {
+                const low: u8 = op & 0x0f;
+                const kind: u8 = (low >> 1) - 4;
+                const order: u8 = (op >> 4) - 9;
+                const scalar: u8 = if (low & 1 != 0) 0x10 else 0;
+                avxSetForm(ins, .vfma, kind | (order << 2) | scalar);
+                return;
+            },
             else => {},
         }
     } else if (map == 3) {
@@ -1580,6 +1665,46 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 ins.imm = try d.immN(1);
                 return;
             },
+            0x08 => if (pp == 1 and !w and vvvv == 0) {
+                avxSetForm(ins, .vround, 0);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x09 => if (pp == 1 and !w and vvvv == 0) {
+                avxSetForm(ins, .vround, 1);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x0a => if (pp == 1 and !w) {
+                avxSetForm(ins, .vround, 2);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x0b => if (pp == 1 and !w) {
+                avxSetForm(ins, .vround, 3);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x17 => if (pp == 1 and !w and vvvv == 0) {
+                avxSet(ins, .vextractps);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x21 => if (pp == 1 and !w and !l) {
+                avxSet(ins, .vinsertps);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x40 => if (pp == 1 and !w) {
+                avxSet(ins, .vdpps);
+                ins.imm = try d.immN(1);
+                return;
+            },
+            0x41 => if (pp == 1 and !w and !l) {
+                avxSet(ins, .vdppd);
+                ins.imm = try d.immN(1);
+                return;
+            },
             else => {},
         }
     } else if (map == 1) {
@@ -1650,6 +1775,73 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                     ins.imm = try d.immN(1);
                     return;
                 },
+                0x12 => if (ins.md == 3) {
+                    avxSet(ins, .vmovhlps);
+                    return;
+                } else {
+                    avxSetForm(ins, .vmovlps, 0);
+                    return;
+                },
+                0x13 => if (ins.mem) {
+                    avxSetForm(ins, .vmovlps, 1);
+                    return;
+                },
+                0x14 => {
+                    avxSet(ins, .vunpcklps);
+                    return;
+                },
+                0x15 => {
+                    avxSet(ins, .vunpckhps);
+                    return;
+                },
+                0x16 => if (ins.md == 3) {
+                    avxSet(ins, .vmovlhps);
+                    return;
+                } else {
+                    avxSetForm(ins, .vmovhps, 0);
+                    return;
+                },
+                0x17 => if (ins.mem) {
+                    avxSetForm(ins, .vmovhps, 1);
+                    return;
+                },
+                0x51 => if (vvvv == 0) {
+                    avxSetForm(ins, .vfloat, 6);
+                    return;
+                },
+                0x52 => if (vvvv == 0) {
+                    avxSetForm(ins, .vfloat, 8);
+                    return;
+                },
+                0x53 => if (vvvv == 0) {
+                    avxSetForm(ins, .vfloat, 7);
+                    return;
+                },
+                0x55 => {
+                    avxSet(ins, .vandnps);
+                    return;
+                },
+                0x5a => if (vvvv == 0) {
+                    avxSetForm(ins, .vcvtpacked, 3);
+                    return;
+                },
+                0x5b => if (vvvv == 0) {
+                    avxSetForm(ins, .vcvtpacked, 0);
+                    return;
+                },
+                0x5d => {
+                    avxSetForm(ins, .vfloat, 4);
+                    return;
+                },
+                0x5f => {
+                    avxSetForm(ins, .vfloat, 5);
+                    return;
+                },
+                0xc2 => {
+                    avxSetForm(ins, .vcmp, 2);
+                    ins.imm = try d.immN(1);
+                    return;
+                },
                 else => {},
             }
         } else if (pp == 1) {
@@ -1660,6 +1852,107 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                 },
                 0x7f => {
                     avxMove(ins, .vmovdqa_store, vvvv);
+                    return;
+                },
+                0x10 => {
+                    avxMove(ins, .vmovupd_load, vvvv);
+                    return;
+                },
+                0x11 => {
+                    avxMove(ins, .vmovupd_store, vvvv);
+                    return;
+                },
+                0x12 => if (ins.mem) {
+                    avxSetForm(ins, .vmovlpd, 0);
+                    return;
+                },
+                0x13 => if (ins.mem and vvvv == 0) {
+                    avxSetForm(ins, .vmovlpd, 1);
+                    return;
+                },
+                0x14 => {
+                    avxSet(ins, .vunpcklpd);
+                    return;
+                },
+                0x15 => {
+                    avxSet(ins, .vunpckhpd);
+                    return;
+                },
+                0x16 => if (ins.mem) {
+                    avxSetForm(ins, .vmovhpd, 0);
+                    return;
+                },
+                0x17 => if (ins.mem and vvvv == 0) {
+                    avxSetForm(ins, .vmovhpd, 1);
+                    return;
+                },
+                0x28 => {
+                    avxMove(ins, .vmovapd_load, vvvv);
+                    return;
+                },
+                0x29 => {
+                    avxMove(ins, .vmovapd_store, vvvv);
+                    return;
+                },
+                0x51 => if (vvvv == 0) {
+                    avxSetForm(ins, .vfloat, 6 | 0x10);
+                    return;
+                },
+                0x54 => {
+                    avxSet(ins, .vandpd);
+                    return;
+                },
+                0x55 => {
+                    avxSet(ins, .vandnpd);
+                    return;
+                },
+                0x56 => {
+                    avxSet(ins, .vorpd);
+                    return;
+                },
+                0x57 => {
+                    avxSet(ins, .vxorpd);
+                    return;
+                },
+                0x58 => {
+                    avxSetForm(ins, .vfloat, 0 | 0x10);
+                    return;
+                },
+                0x59 => {
+                    avxSetForm(ins, .vfloat, 2 | 0x10);
+                    return;
+                },
+                0x5a => if (vvvv == 0) {
+                    avxSetForm(ins, .vcvtpacked, 4);
+                    return;
+                },
+                0x5b => if (vvvv == 0) {
+                    avxSetForm(ins, .vcvtpacked, 1);
+                    return;
+                },
+                0x5c => {
+                    avxSetForm(ins, .vfloat, 1 | 0x10);
+                    return;
+                },
+                0x5d => {
+                    avxSetForm(ins, .vfloat, 4 | 0x10);
+                    return;
+                },
+                0x5e => {
+                    avxSetForm(ins, .vfloat, 3 | 0x10);
+                    return;
+                },
+                0x5f => {
+                    avxSetForm(ins, .vfloat, 5 | 0x10);
+                    return;
+                },
+                0xe6 => if (vvvv == 0) {
+                    avxSetForm(ins, .vcvtpacked, 7);
+                    return;
+                },
+                0xc2 => {
+                    avxSetForm(ins, .vcmp, 3);
+                    ins.imm = try d.immN(1);
                     return;
                 },
                 0x2b => if (ins.mem and vvvv == 0) {
@@ -1939,6 +2232,156 @@ fn vexOp(d: *Dec, first: u8) common.DecodeError!void {
                     avxMove(ins, .vmovdqu_store, vvvv);
                     return;
                 },
+                0x10 => if (ins.md == 3) {
+                    avxSetForm(ins, .vmovss_move, 0);
+                    return;
+                } else if (vvvv == 0) {
+                    avxSet(ins, .vmovss_load);
+                    return;
+                },
+                0x11 => if (ins.md == 3) {
+                    avxSetForm(ins, .vmovss_move, 1);
+                    return;
+                } else if (ins.mem and vvvv == 0) {
+                    avxSet(ins, .vmovss_store);
+                    return;
+                },
+                0x2a => {
+                    avxSetForm(ins, .vcvtsi2f, 0);
+                    return;
+                },
+                0x2c => {
+                    avxSetForm(ins, .vcvtf2si, 2);
+                    return;
+                },
+                0x2d => {
+                    avxSetForm(ins, .vcvtf2si, 0);
+                    return;
+                },
+                0x51 => {
+                    avxSetForm(ins, .vscalar, 6);
+                    return;
+                },
+                0x52 => {
+                    avxSetForm(ins, .vscalar, 8);
+                    return;
+                },
+                0x53 => {
+                    avxSetForm(ins, .vscalar, 7);
+                    return;
+                },
+                0x58 => {
+                    avxSetForm(ins, .vscalar, 0);
+                    return;
+                },
+                0x59 => {
+                    avxSetForm(ins, .vscalar, 2);
+                    return;
+                },
+                0x5a => {
+                    avxSetForm(ins, .vcvtff, 0);
+                    return;
+                },
+                0x5b => {
+                    avxSetForm(ins, .vcvtpacked, 2);
+                    return;
+                },
+                0x5c => {
+                    avxSetForm(ins, .vscalar, 1);
+                    return;
+                },
+                0x5d => {
+                    avxSetForm(ins, .vscalar, 4);
+                    return;
+                },
+                0x5e => {
+                    avxSetForm(ins, .vscalar, 3);
+                    return;
+                },
+                0x5f => {
+                    avxSetForm(ins, .vscalar, 5);
+                    return;
+                },
+                0xc2 => {
+                    avxSetForm(ins, .vcmp, 0);
+                    ins.imm = try d.immN(1);
+                    return;
+                },
+                0xe6 => if (vvvv == 0) {
+                    avxSetForm(ins, .vcvtpacked, 5);
+                    return;
+                },
+                else => {},
+            }
+        } else if (pp == 3) {
+            switch (op) {
+                0x10 => if (ins.md == 3) {
+                    avxSetForm(ins, .vmovsd_move, 0);
+                    return;
+                } else if (vvvv == 0) {
+                    avxSet(ins, .vmovsd_load);
+                    return;
+                },
+                0x11 => if (ins.md == 3) {
+                    avxSetForm(ins, .vmovsd_move, 1);
+                    return;
+                } else if (ins.mem and vvvv == 0) {
+                    avxSet(ins, .vmovsd_store);
+                    return;
+                },
+                0x2a => {
+                    avxSetForm(ins, .vcvtsi2f, 1);
+                    return;
+                },
+                0x2c => {
+                    avxSetForm(ins, .vcvtf2si, 3);
+                    return;
+                },
+                0x2d => {
+                    avxSetForm(ins, .vcvtf2si, 1);
+                    return;
+                },
+                0x51 => {
+                    avxSetForm(ins, .vscalar, 6 | 0x10);
+                    return;
+                },
+                0x58 => {
+                    avxSetForm(ins, .vscalar, 0 | 0x10);
+                    return;
+                },
+                0x59 => {
+                    avxSetForm(ins, .vscalar, 2 | 0x10);
+                    return;
+                },
+                0x5a => {
+                    avxSetForm(ins, .vcvtff, 1);
+                    return;
+                },
+                0x5c => {
+                    avxSetForm(ins, .vscalar, 1 | 0x10);
+                    return;
+                },
+                0x5d => {
+                    avxSetForm(ins, .vscalar, 4 | 0x10);
+                    return;
+                },
+                0x5e => {
+                    avxSetForm(ins, .vscalar, 3 | 0x10);
+                    return;
+                },
+                0x5f => {
+                    avxSetForm(ins, .vscalar, 5 | 0x10);
+                    return;
+                },
+                0xc2 => {
+                    avxSetForm(ins, .vcmp, 1);
+                    ins.imm = try d.immN(1);
+                    return;
+                },
+                0xe6 => if (vvvv == 0) {
+                    avxSetForm(ins, .vcvtpacked, 6);
+                    return;
+                },
                 else => {},
             }
         }
@@ -1961,6 +2404,12 @@ inline fn avxNds(ins: *Insn, sub: Avx) void {
 inline fn avxSet(ins: *Insn, sub: Avx) void {
     ins.op = .avx;
     ins.aux = @intFromEnum(sub);
+}
+
+inline fn avxSetForm(ins: *Insn, sub: Avx, form: u8) void {
+    ins.op = .avx;
+    ins.aux = @intFromEnum(sub);
+    ins.form = form;
 }
 
 fn aluOp(grp: u3) Op {
