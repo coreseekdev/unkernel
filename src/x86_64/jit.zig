@@ -87,6 +87,21 @@ var stats: Stats = .{};
 const op_count = @typeInfo(decode.Op).@"enum".fields.len;
 var hb_hist: [op_count]u64 = @splat(0);
 var interp_hist: [op_count]u64 = @splat(0);
+/// Emitted wasm bytes and instruction count by guest op (compile-time).
+var op_bytes: [op_count]u64 = @splat(0);
+var op_emit: [op_count]u64 = @splat(0);
+
+pub inline fn noteOpSize(op: decode.Op, bytes: usize) void {
+    op_bytes[@intFromEnum(op)] += bytes;
+    op_emit[@intFromEnum(op)] += 1;
+}
+
+fn opSizeExport(out: [*]u64, n: u32, which: u32) callconv(.c) u32 {
+    const src = if (which == 0) &op_bytes else &op_emit;
+    const len = @min(@as(usize, n), op_count);
+    for (0..len) |i| out[i] = src[i];
+    return @intCast(len);
+}
 /// Blocks whose first op has no translatable prefix (`compile` u == 0):
 /// entries, distinct decoded blocks, and interpreted instructions, by the
 /// first op. The last is what the block parks in the interpreter.
@@ -249,6 +264,7 @@ comptime {
         @export(&leadSseHistExport, .{ .name = "x86_jit_lead_sse_hist" });
         @export(&sseNameExport, .{ .name = "x86_jit_sse_name" });
         @export(&whyExport, .{ .name = "x86_jit_why" });
+        @export(&opSizeExport, .{ .name = "x86_jit_op_size" });
         @export(&thresholdExport, .{ .name = "x86_jit_threshold" });
         @export(&dbgExport, .{ .name = "x86_jit_dbg" });
     }
@@ -2029,6 +2045,8 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const m = sizeMask(sz);
     const rex = ins.pfx.rex != 0;
     const mem = ins.mem;
+    // A zero immediate is a no-op (no result store, no flags, no fault).
+    if (ins.form == 0 and (ins.imm & mask) == 0) return;
     // Count from CL (form 1) or the immediate, masked as x86 does.
     if (ins.form == 1) {
         getReg(e, 1, 1, false);
@@ -2209,15 +2227,42 @@ fn emitShift(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     e.op(W.@"else");
     e.k32(0);
     e.close();
-    // Defer the shift flags: store CF/OF (0/1) and materialise later.
-    e.op(W.i64_ext_u);
-    e.set(l_t2);
-    e.get(l_t0);
-    e.k64(1);
-    e.op(W.i64_and);
-    e.set(l_pcf);
-    e.pending = .shift;
-    e.pending_sz = sz;
+    if (ins.form == 1) {
+        // CL count: the runtime count==0 path skips all flag work, so the
+        // flags cannot be deferred (compile-time pending would be wrong on
+        // that path). Commit them eagerly; count 0 leaves the previous,
+        // already-materialised flags untouched.
+        flagOr(e, state.OF);
+        e.get(l_res);
+        e.k64(0xff);
+        e.op(W.i64_and);
+        e.op(W.i64_popcnt);
+        e.k64(1);
+        e.op(W.i64_and);
+        e.op(W.i64_eqz);
+        flagOr(e, state.PF);
+        e.get(l_res);
+        e.op(W.i64_eqz);
+        flagOr(e, state.ZF);
+        e.get(l_res);
+        e.k64(signBit(sz));
+        e.op(W.i64_and);
+        e.op(W.i64_eqz);
+        e.op(W.i32_eqz);
+        flagOr(e, state.SF);
+        updateFlags(e, arith_mask);
+        e.pending = .none;
+    } else {
+        // Nonzero immediate count: defer the shift flags.
+        e.op(W.i64_ext_u);
+        e.set(l_t2);
+        e.get(l_t0);
+        e.k64(1);
+        e.op(W.i64_and);
+        e.set(l_pcf);
+        e.pending = .shift;
+        e.pending_sz = sz;
+    }
     if (mem) {
         e.get(l_res);
         e.set(l_val);
@@ -2593,7 +2638,9 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize) ?usize {
         }
         e.close(); // end of case k
         e.link_call = link != null and k + 1 == u;
+        const op_before = e.pos;
         emitInsn(&e, &ctx, k);
+        noteOpSize(ctx.ins(k).op, e.pos - op_before);
         e.link_call = false;
         prev_fall = e.falls;
     }
