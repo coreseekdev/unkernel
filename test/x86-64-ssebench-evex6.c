@@ -61,7 +61,16 @@ __asm__(
 "  vpcmpud $2, (%rsi,%rax){1to16}, %zmm16, %k3\n"
 "  vmovdqu8 (%rsi,%rax), %zmm19{%k3}{z}\n"
 "  vmovdqu8 %zmm19, 704(%rdi,%rax){%k3}\n"
-"  add $768, %rax\n"
+"  vpermilps $0x1b, %zmm0, %zmm20\n"
+"  vmovdqu32 %zmm20, 768(%rdi,%rax)\n"
+"  vpermd %zmm1, %zmm2, %zmm21\n"
+"  vmovdqu32 %zmm21, 832(%rdi,%rax)\n"
+"  vandps %zmm1, %zmm2, %zmm22\n"
+"  vmovdqu32 %zmm22, 896(%rdi,%rax)\n"
+"  vptestmd %zmm1, %zmm22, %k4\n"
+"  vmovdqu32 %zmm22, %zmm23{%k4}{z}\n"
+"  vmovdqu32 %zmm23, 960(%rdi,%rax)\n"
+"  add $1024, %rax\n"
 "  cmp %r9, %rax\n"
 "  jb .loop\n"
 ".done:\n"
@@ -87,7 +96,7 @@ int main(void) {
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     for (int r = 0; r < ROUNDS; r++) {
         memset(out, 0, sizeof(out));
-        evex_loop(out, in, sizeof(out) - 768);
+        evex_loop(out, in, sizeof(out) - 1024);
         for (int i = 0; i < 4096; i++) h = mix(h ^ out[i]);
     }
     printf("evex6-h=%016llx\n", (unsigned long long)h);
