@@ -4533,6 +4533,31 @@ fn evex2Compress(s: St, ins: *const Insn) Error!Exit {
 
 fn evex2Bcast(s: St, ins: *const Insn) Error!Exit {
     const form = ins.form;
+    if (form >= 6) {
+        // VPBROADCASTD/Q from xmm/m32 or xmm/m64.
+        const elem: u8 = if (form == 7) 8 else 4;
+        const n = evexLanes(ins, elem);
+        const q: u64 = if (ins.mem)
+            try common.readMem(s, eaOf(s, ins), elem, ins.pfx.seg)
+        else blk: {
+            const rr = ins.evex_rm;
+            const lo = if (rr < 16) s.r.xmm[rr][0] else s.r.zmm16_lo[rr - 16][0];
+            break :blk if (elem == 8) lo else (lo & 0xffff_ffff);
+        };
+        const dst: u5 = @intCast(ins.evex_reg);
+        const old = zmmGet(s.r, dst);
+        var out = old;
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+                if (ins.evex_zero) lanePut(&out, i, elem, 0);
+                continue;
+            }
+            lanePut(&out, i, elem, q);
+        }
+        zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+        return .next;
+    }
     if (form >= 4) {
         const elem: u8 = if (form == 4) 8 else 4;
         const n = evexLanes(ins, elem);

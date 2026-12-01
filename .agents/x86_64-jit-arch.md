@@ -1050,6 +1050,19 @@ MIPS (8.2x), 100% compiled, Callgrind 256.72 -> 18.87 Ir/guest (13.6x),
 paired B/A 0.152 (6.6x). `ssebench-evex2` is 97.9% compiled and exact
 (one-shot suite is warm-up bound). 7-Zip 4G 612.1 MIPS, no regression.
 
+### Stage 4ah: closing the EVEX hand-back set (2026-12-01)
+
+Added EVEX 58/59 VPBROADCASTD/Q from xmm/mem (decode + interpreter +
+JIT), masked VMOVDQU8/16 via k-to-lane-mask expansion with merge/zero
+and per-element stores, registers 16..31 (memory-backed quarters 0/1,
+zmm_hi256/384 for 2/3), EVEX {1toN} memory broadcast for int/compare,
+and VPCMPGTD/Q plus signed/unsigned VPCMPD/Q immediate predicates.
+Fixed the mask-vector negation bug (`0 - (1<<bit)`) and the local
+declaration for blocks that use only high registers or k. Extended
+`ssebench-evex6.c`: 85.50M insns, 32.2 -> 254.7 MIPS (7.9x), 100%
+compiled, Callgrind 258.04 -> 21.23 Ir/guest (12.2x), paired B/A
+0.158 (6.3x). evex2 97.9% compiled; AVX2 99.63%; 7-Zip 4G 635.9 MIPS.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*

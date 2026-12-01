@@ -1194,9 +1194,12 @@ fn setReg(e: *Emit, r: u4, sz: u8, rex: bool) void {
 /// quarters; quarters 2/3 use the ABI's zmm_hi256/zmm_hi384 words), no
 /// memory broadcast/SAE.
 fn evexJitOk(ins: *const Insn) bool {
-    if (!ins.evex or ins.evex_ll > 2 or ins.evex_b) return false;
-    if (ins.evex_reg >= 16 or ins.evex_v >= 16) return false;
-    if (!ins.mem and ins.evex_rm >= 16) return false;
+    // Vector registers 0..31 are supported (0..15 use XMM/YMM locals,
+    // 16..31 the ABI's zmm16_lo/hi + zmm_hi256/384 words). GPR-source
+    // forms check their own rm separately.
+    if (!ins.evex or ins.evex_ll > 2) return false;
+    // {1toN} broadcast is only translated for the memory form.
+    if (ins.evex_b and !ins.mem) return false;
     return true;
 }
 
@@ -1477,9 +1480,9 @@ pub fn supported(ins: *const Insn) bool {
                 .vshufps,
                 => true,
                 .evex_int => evexJitOk(ins) and ins.form <= 9,
-                .evex_cmpk => evexJitOk(ins) and (ins.form == 0 or ins.form == 1),
-                .evex_mov_load, .evex_mov_store => evexJitOk(ins) and ins.form <= 7 and
-                    (ins.form >= 2 or ins.evex_mask == 0),
+                .evex_cmpk => evexJitOk(ins) and
+                    (ins.form <= 3 or (ins.form >= 10 and ins.form <= 13)),
+                .evex_mov_load, .evex_mov_store => evexJitOk(ins) and ins.form <= 7 and !ins.evex_b,
                 else => false,
             };
         },
@@ -1487,7 +1490,9 @@ pub fn supported(ins: *const Insn) bool {
             if (!simd_ok) break :blk false;
             const sub: decode.Evex2 = @enumFromInt(ins.aux);
             break :blk switch (sub) {
-                .bcast => evexJitOk(ins) and (ins.form == 2 or ins.form == 3),
+                .bcast => evexJitOk(ins) and
+                    (ins.form == 2 or ins.form == 3 or ins.form == 6 or ins.form == 7) and
+                    (ins.mem or ins.form >= 6 or ins.evex_rm < 16),
                 else => false,
             };
         },
@@ -4256,56 +4261,56 @@ fn avxMaskmovdqu(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
 // ABI's zmm_hi256/zmm_hi384 words (q2/q3). The low two use v128 locals;
 // q2/q3 are read/written through memory. Opmask k0..k7 are i64 locals.
 
-fn zmmQOff(reg: u4, q: u2) u64 {
+fn zmmQOff(reg: u5, q: u2) u64 {
+    if (reg >= 16) {
+        return switch (q) {
+            0 => @offsetOf(Regs, "zmm16_lo") + @as(u64, reg - 16) * 16,
+            1 => @offsetOf(Regs, "zmm16_hi") + @as(u64, reg - 16) * 16,
+            2 => @offsetOf(Regs, "zmm_hi256") + @as(u64, reg) * 16,
+            else => @offsetOf(Regs, "zmm_hi384") + @as(u64, reg) * 16,
+        };
+    }
     return switch (q) {
         2 => @offsetOf(Regs, "zmm_hi256") + @as(u64, reg) * 16,
         else => @offsetOf(Regs, "zmm_hi384") + @as(u64, reg) * 16,
     };
 }
 
-fn zmmQLoad(e: *Emit, reg: u4, q: u2, out: u32) void {
-    switch (q) {
-        0 => {
-            e.get(xmmLocal(reg));
-            e.set(out);
-        },
-        1 => {
-            e.get(ymmLocal(reg));
-            e.set(out);
-        },
-        else => {
-            e.get(l_x);
-            e.op(0xfd);
-            e.uleb(0x00); // v128.load
-            e.uleb(0);
-            e.uleb(zmmQOff(reg, q));
-            e.set(out);
-        },
+fn zmmQLoad(e: *Emit, reg: u5, q: u2, out: u32) void {
+    if (reg < 16 and q == 0) {
+        e.get(xmmLocal(@intCast(reg)));
+        e.set(out);
+    } else if (reg < 16 and q == 1) {
+        e.get(ymmLocal(@intCast(reg)));
+        e.set(out);
+    } else {
+        e.get(l_x);
+        e.op(0xfd);
+        e.uleb(0x00); // v128.load
+        e.uleb(0);
+        e.uleb(zmmQOff(reg, q));
+        e.set(out);
     }
 }
 
-fn zmmQStore(e: *Emit, reg: u4, q: u2, src: u32) void {
-    switch (q) {
-        0 => {
-            e.get(src);
-            e.set(xmmLocal(reg));
-        },
-        1 => {
-            e.get(src);
-            e.set(ymmLocal(reg));
-        },
-        else => {
-            e.get(l_x);
-            e.get(src);
-            e.op(0xfd);
-            e.uleb(0x0b); // v128.store
-            e.uleb(0);
-            e.uleb(zmmQOff(reg, q));
-        },
+fn zmmQStore(e: *Emit, reg: u5, q: u2, src: u32) void {
+    if (reg < 16 and q == 0) {
+        e.get(src);
+        e.set(xmmLocal(@intCast(reg)));
+    } else if (reg < 16 and q == 1) {
+        e.get(src);
+        e.set(ymmLocal(@intCast(reg)));
+    } else {
+        e.get(l_x);
+        e.get(src);
+        e.op(0xfd);
+        e.uleb(0x0b); // v128.store
+        e.uleb(0);
+        e.uleb(zmmQOff(reg, q));
     }
 }
 
-fn zmmQZero(e: *Emit, reg: u4, q: u2) void {
+fn zmmQZero(e: *Emit, reg: u5, q: u2) void {
     e.op(0xfd);
     e.uleb(0x0c);
     e.ops(&zero16);
@@ -4344,14 +4349,18 @@ fn evexElemMask(e: *Emit, kmask: u32, first: u32, elem: u8, out: u32) void {
         if (elem == 8) {
             e.k64(0);
             e.get(kmask);
-            e.k64(@as(u64, 1) << @intCast(first + j));
+            e.k64(@as(u64, first + j));
+            e.op(W.i64_shr_u);
+            e.k64(1);
             e.op(W.i64_and);
             e.op(W.i64_sub);
             e.set(l_t1);
         } else {
             e.k32(0);
             e.get(kmask);
-            e.k64(@as(u64, 1) << @intCast(first + j));
+            e.k64(@as(u64, first + j));
+            e.op(W.i64_shr_u);
+            e.k64(1);
             e.op(W.i64_and);
             e.op(W.i32_wrap);
             e.op(0x6b); // i32.sub
@@ -4360,8 +4369,13 @@ fn evexElemMask(e: *Emit, kmask: u32, first: u32, elem: u8, out: u32) void {
         }
         e.get(out);
         e.get(l_t1);
-        if (elem == 4) e.op(W.i32_wrap);
-        e.simd(if (elem == 8) 0x1e else 0x1c); // i64x2/i32x4.replace_lane
+        if (elem != 8) e.op(W.i32_wrap);
+        e.simd(switch (elem) {
+            1 => 0x17, // i8x16.replace_lane
+            2 => 0x1a, // i16x8.replace_lane
+            4 => 0x1c, // i32x4.replace_lane
+            else => 0x1e, // i64x2.replace_lane
+        });
         e.uleb(j);
         e.set(out);
     }
@@ -4393,28 +4407,113 @@ fn evexOpSub(form: u8) u32 {
     };
 }
 
+fn evexCmpVec(e: *Emit, pred: u8, unsigned: bool, elem: u8, a: u32, b: u32, out: u32) void {
+    if (pred == 3) {
+        e.op(0xfd);
+        e.uleb(0x0c);
+        e.ops(&zero16);
+        e.set(out);
+        return;
+    }
+    if (pred == 7) {
+        e.op(0xfd);
+        e.uleb(0x0c);
+        e.ops(&([_]u8{0xff} ** 16));
+        e.set(out);
+        return;
+    }
+    var opc: u32 = 0;
+    var flip = false;
+    const q = elem == 8;
+    switch (pred) {
+        0 => opc = if (q) 0xd6 else 0x37, // eq
+        4 => opc = if (q) 0xd7 else 0x38, // ne
+        1 => {
+            if (unsigned and q) {
+                flip = true;
+                opc = 0xd8;
+            } else opc = if (q) 0xd8 else if (unsigned) 0x3a else 0x39;
+        },
+        2 => {
+            if (unsigned and q) {
+                flip = true;
+                opc = 0xda;
+            } else opc = if (q) 0xda else if (unsigned) 0x3e else 0x3d;
+        },
+        5 => {
+            if (unsigned and q) {
+                flip = true;
+                opc = 0xdb;
+            } else opc = if (q) 0xdb else if (unsigned) 0x40 else 0x3f;
+        },
+        else => { // 6 gt
+            if (unsigned and q) {
+                flip = true;
+                opc = 0xd9;
+            } else opc = if (q) 0xd9 else if (unsigned) 0x3c else 0x3b;
+        },
+    }
+    const sign: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0x80 };
+    e.get(a);
+    if (flip) {
+        avxConst(e, sign);
+        e.op(0xfd);
+        e.uleb(0x51);
+    }
+    e.get(b);
+    if (flip) {
+        avxConst(e, sign);
+        e.op(0xfd);
+        e.uleb(0x51);
+    }
+    e.op(0xfd);
+    e.uleb(opc);
+    e.set(out);
+}
+
+fn evexLoadBcast(e: *Emit, ins: *const Insn, pc: u64, next: u64, elem: u8) void {
+    evexMemBase(e, ins, next);
+    evexQuarterAddr(e, 0);
+    tlbRead(e, pc, elem);
+    memLoad(e, elem);
+    if (elem == 4) e.op(W.i32_wrap);
+    e.op(0xfd);
+    e.uleb(if (elem == 8) 0x12 else 0x11); // i64x2/i32x4.splat
+    e.set(l_vtmp2);
+}
+
 fn emitEvexInt(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const ll = ins.evex_ll;
     const quarters = evexQuarters(ins);
     const elem: u8 = if (ins.form & 1 != 0) 8 else 4;
     const per_q: u32 = 16 / elem;
     const mask = ins.evex_mask;
-    const dst: u4 = @intCast(ins.evex_reg);
-    const a4: u4 = @intCast(ins.evex_v);
-    const b4: u4 = @intCast(ins.evex_rm);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const a4: u5 = @intCast(ins.evex_v);
+    const b4: u5 = @intCast(ins.evex_rm);
     const sub = evexOpSub(ins.form);
+    const bcast = ins.mem and ins.evex_b;
     if (ins.mem) {
-        evexMemBase(e, ins, next);
-        evexQuarterAddr(e, 0);
-        tlbRead(e, pc, @as(u8, 16) << @intCast(ll));
+        if (bcast) {
+            evexLoadBcast(e, ins, pc, next, elem);
+        } else {
+            evexMemBase(e, ins, next);
+            evexQuarterAddr(e, 0);
+            tlbRead(e, pc, @as(u8, 16) << @intCast(ll));
+        }
     }
     var q: u3 = 0;
     while (q < quarters) : (q += 1) {
         zmmQLoad(e, a4, @intCast(q), l_vtmp3);
         if (ins.mem) {
-            evexQuarterAddr(e, @intCast(q));
-            memLoad128(e);
-            e.set(l_vtmp4);
+            if (bcast) {
+                e.get(l_vtmp2);
+                e.set(l_vtmp4);
+            } else {
+                evexQuarterAddr(e, @intCast(q));
+                memLoad128(e);
+                e.set(l_vtmp4);
+            }
         } else zmmQLoad(e, b4, @intCast(q), l_vtmp4);
         e.get(l_vtmp3);
         e.get(l_vtmp4);
@@ -4439,14 +4538,32 @@ fn emitEvexInt(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
 fn emitEvexCmp(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const ll = ins.evex_ll;
     const quarters = evexQuarters(ins);
-    const elem: u8 = if (ins.form == 1) 8 else 4;
+    const form = ins.form;
+    const elem: u8 = if (form == 1 or form == 3 or form == 11 or form == 13) 8 else 4;
     const per_q: u32 = 16 / elem;
-    const a4: u4 = @intCast(ins.evex_v);
-    const b4: u4 = @intCast(ins.evex_rm);
+    const a4: u5 = @intCast(ins.evex_v);
+    const b4: u5 = @intCast(ins.evex_rm);
+    const bcast = ins.mem and ins.evex_b;
+    var pred: u8 = 0;
+    var unsigned = false;
+    switch (form) {
+        0, 1 => pred = 0,
+        2, 3 => pred = 6,
+        10, 11 => pred = @truncate(ins.imm & 7),
+        12, 13 => {
+            pred = @truncate(ins.imm & 7);
+            unsigned = true;
+        },
+        else => pred = 0,
+    }
     if (ins.mem) {
-        evexMemBase(e, ins, next);
-        evexQuarterAddr(e, 0);
-        tlbRead(e, pc, @as(u8, 16) << @intCast(ll));
+        if (bcast) {
+            evexLoadBcast(e, ins, pc, next, elem);
+        } else {
+            evexMemBase(e, ins, next);
+            evexQuarterAddr(e, 0);
+            tlbRead(e, pc, @as(u8, 16) << @intCast(ll));
+        }
     }
     e.k64(0);
     e.set(l_t0);
@@ -4454,14 +4571,17 @@ fn emitEvexCmp(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     while (q < quarters) : (q += 1) {
         zmmQLoad(e, a4, @intCast(q), l_vtmp3);
         if (ins.mem) {
-            evexQuarterAddr(e, @intCast(q));
-            memLoad128(e);
-            e.set(l_vtmp4);
+            if (bcast) {
+                e.get(l_vtmp2);
+                e.set(l_vtmp4);
+            } else {
+                evexQuarterAddr(e, @intCast(q));
+                memLoad128(e);
+                e.set(l_vtmp4);
+            }
         } else zmmQLoad(e, b4, @intCast(q), l_vtmp4);
-        e.get(l_vtmp3);
-        e.get(l_vtmp4);
-        e.op(0xfd);
-        e.uleb(if (elem == 8) 0xd6 else 0x37); // i64x2.eq / i32x4.eq
+        evexCmpVec(e, pred, unsigned, elem, l_vtmp3, l_vtmp4, l_vtmp5);
+        e.get(l_vtmp5);
         e.op(0xfd);
         e.uleb(if (elem == 8) 0xc4 else 0xa4); // i64x2/i32x4.bitmask
         e.op(W.i64_ext_u);
@@ -4485,19 +4605,30 @@ fn emitEvexCmp(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
 
 fn emitEvexBcast(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const quarters = evexQuarters(ins);
-    const elem: u8 = if (ins.form == 3) 8 else 4;
+    const elem: u8 = if (ins.form == 3 or ins.form == 7) 8 else 4;
     const per_q: u32 = 16 / elem;
     const mask = ins.evex_mask;
-    const dst: u4 = @intCast(ins.evex_reg);
+    const dst: u5 = @intCast(ins.evex_reg);
     if (ins.mem) {
         emitEa(e, ins, next, true);
         e.set(l_va);
         tlbRead(e, pc, elem);
         memLoad(e, elem);
         if (elem == 4) e.op(W.i32_wrap);
+    } else if (ins.form >= 6) {
+        // EVEX 0F38 58/59: broadcast the low element of an XMM register
+        // (registers 16..31 take the ABI's zmm16_lo word).
+        if (ins.evex_rm < 16) {
+            e.get(xmmLocal(@intCast(ins.evex_rm)));
+        } else {
+            zmmQLoad(e, @intCast(ins.evex_rm), 0, l_vtmp3);
+            e.get(l_vtmp3);
+        }
+        e.op(0xfd);
+        e.uleb(if (elem == 8) 0x1d else 0x1b);
+        e.uleb(0);
     } else {
-        // EVEX 0F38 7C/7D broadcast from a GPR (the xmm/mem 58/59 forms
-        // are not decoded by the interpreter yet).
+        // EVEX 0F38 7C/7D: broadcast from a GPR.
         getReg(e, @intCast(ins.evex_rm), elem, true);
         if (elem == 4) e.op(W.i32_wrap);
     }
@@ -4537,8 +4668,8 @@ fn emitEvexMove(e: *Emit, ins: *const Insn, pc: u64, next: u64, load: bool) void
     const per_q: u32 = 16 / elem;
     const mask = ins.evex_mask;
     const aligned = ins.form >= 4;
-    const reg4: u4 = @intCast(ins.evex_reg);
-    const rm4: u4 = @intCast(ins.evex_rm);
+    const reg4: u5 = @intCast(ins.evex_reg);
+    const rm4: u5 = @intCast(ins.evex_rm);
     if (ins.mem) {
         evexMemBase(e, ins, next);
         evexQuarterAddr(e, 0);
@@ -4611,9 +4742,10 @@ fn emitEvexMove(e: *Emit, ins: *const Insn, pc: u64, next: u64, load: bool) void
             e.get(l_vtmp3);
             e.op(0xfd);
             e.uleb(switch (elem) {
-                4 => 0x1b,
-                8 => 0x1d,
-                else => 0x16,
+                1 => 0x16, // i8x16.extract_lane_u
+                2 => 0x19, // i16x8.extract_lane_u
+                4 => 0x1b, // i32x4.extract_lane
+                else => 0x1d, // i64x2.extract_lane
             });
             e.uleb(idx);
             if (elem != 8) e.op(W.i64_ext_u);
@@ -6586,37 +6718,59 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 ymm_r |= 0xffff;
                 ymm_w |= 0xffff;
             } else {
-                // Conservative: some VEX group forms write VEX.vvvv (the
-                // immediate shifts) and use ModRM.reg as an opcode
-                // extension, so mark both as written. Over-approximating a
-                // write is safe (the local is loaded in the prologue).
-                var rbits: u16 = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
-                var wbits: u16 = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
-                if (!ins.mem) {
-                    rbits |= @as(u16, 1) << ins.rm;
-                    wbits |= @as(u16, 1) << ins.rm;
-                }
-                // VBLENDV* / VPBLENDVB encode the mask register in imm8[7:4].
-                if (sub == .vpblendvb or sub == .vblendvps or sub == .vblendvpd) {
-                    const mr: u4 = @truncate((ins.imm >> 4) & 0xf);
-                    rbits |= @as(u16, 1) << mr;
-                }
+                var rbits: u16 = 0;
+                var wbits: u16 = 0;
                 if (ins.evex) {
-                    // EVEX movements use the same 4-bit fields because
-                    // evexJitOk restricts every register to 0..15.
                     if (ins.evex_mask != 0)
                         k_r |= @as(u8, 1) << @intCast(ins.evex_mask & 7);
-                    if (sub == .evex_cmpk)
-                        k_w |= @as(u8, 1) << @intCast(ins.evex_reg & 7);
-                }
-                // VMASKMOVDQU stores through the implicit RDI base.
-                if (sub == .vmaskmovdqu) gprs |= @as(u16, 1) << 7;
-                // The lane-wise SSE reuse parks an aliased r/m in a spare
-                // register; make sure that register is loaded/stored.
-                if (!ins.mem and ins.reg == ins.rm) {
-                    const t = avxTempReg(ins.reg, ins.vvvv);
-                    rbits |= @as(u16, 1) << t;
-                    wbits |= @as(u16, 1) << t;
+                    const er: u5 = @intCast(ins.evex_reg);
+                    const ev: u5 = @intCast(ins.evex_v);
+                    const em: u5 = @intCast(ins.evex_rm);
+                    switch (sub) {
+                        .evex_cmpk => {
+                            if (ev < 16) rbits |= @as(u16, 1) << @intCast(ev);
+                            if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
+                            k_w |= @as(u8, 1) << @intCast(er & 7);
+                        },
+                        .evex_int => {
+                            if (ev < 16) rbits |= @as(u16, 1) << @intCast(ev);
+                            if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
+                            if (er < 16) wbits |= @as(u16, 1) << @intCast(er);
+                        },
+                        .evex_mov_load => {
+                            if (er < 16) wbits |= @as(u16, 1) << @intCast(er);
+                            if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
+                        },
+                        .evex_mov_store => {
+                            if (er < 16) rbits |= @as(u16, 1) << @intCast(er);
+                            if (!ins.mem and em < 16) wbits |= @as(u16, 1) << @intCast(em);
+                        },
+                        else => {},
+                    }
+                } else {
+                    // Conservative: some VEX group forms write VEX.vvvv
+                    // (the immediate shifts) and use ModRM.reg as an
+                    // opcode extension, so mark both as written.
+                    rbits = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
+                    wbits = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
+                    if (!ins.mem) {
+                        rbits |= @as(u16, 1) << ins.rm;
+                        wbits |= @as(u16, 1) << ins.rm;
+                    }
+                    // VBLENDV* / VPBLENDVB encode the mask register in imm8[7:4].
+                    if (sub == .vpblendvb or sub == .vblendvps or sub == .vblendvpd) {
+                        const mr: u4 = @truncate((ins.imm >> 4) & 0xf);
+                        rbits |= @as(u16, 1) << mr;
+                    }
+                    // VMASKMOVDQU stores through the implicit RDI base.
+                    if (sub == .vmaskmovdqu) gprs |= @as(u16, 1) << 7;
+                    // The lane-wise SSE reuse parks an aliased r/m in a spare
+                    // register; make sure that register is loaded/stored.
+                    if (!ins.mem and ins.reg == ins.rm) {
+                        const t = avxTempReg(ins.reg, ins.vvvv);
+                        rbits |= @as(u16, 1) << t;
+                        wbits |= @as(u16, 1) << t;
+                    }
                 }
                 xmm_r |= rbits;
                 xmm_w |= wbits;
@@ -6628,17 +6782,23 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 if (ins.has_index) gprs |= @as(u16, 1) << ins.index;
             }
         } else if (ins.op == .evex2) {
-            var rbits: u16 = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
-            var wbits: u16 = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
-            if (!ins.mem) {
-                rbits |= @as(u16, 1) << ins.rm;
-                wbits |= @as(u16, 1) << ins.rm;
-            }
+            var rbits: u16 = 0;
+            var wbits: u16 = 0;
             if (ins.evex_mask != 0)
                 k_r |= @as(u8, 1) << @intCast(ins.evex_mask & 7);
             const esub: decode.Evex2 = @enumFromInt(ins.aux);
-            if (esub == .bcast and (ins.form == 2 or ins.form == 3) and !ins.mem)
-                gprs |= @as(u16, 1) << ins.rm; // GPR broadcast source
+            if (esub == .bcast) {
+                const er: u5 = @intCast(ins.evex_reg);
+                const em: u5 = @intCast(ins.evex_rm);
+                if (er < 16) wbits |= @as(u16, 1) << @intCast(er);
+                if (!ins.mem) {
+                    if (ins.form == 2 or ins.form == 3) {
+                        gprs |= @as(u16, 1) << ins.rm; // GPR broadcast source
+                    } else if (em < 16) {
+                        rbits |= @as(u16, 1) << @intCast(em);
+                    }
+                }
+            }
             xmm_r |= rbits;
             xmm_w |= wbits;
             ymm_r |= rbits;
@@ -6720,7 +6880,10 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     const body = e.reserve();
     // locals: 32 i64 (4..35), 1 i32 (36), and the 16 reserved v128
     // (37..52) only when this module actually touches an XMM register.
-    if (simd_ok and (xmm_r | xmm_w) != 0) {
+    if (simd_ok) {
+        // The v128 scratch locals and the k0..k7 i64 locals are declared
+        // whenever SIMD is available; a block may touch only registers
+        // 16..31 (memory-backed) or only k.
         e.ops(&.{ 0x04, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm * 2 + 6, W.v128_t, 0x08, W.i64_t });
     } else {
         e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });

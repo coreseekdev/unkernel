@@ -2102,6 +2102,15 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 bcast_elem = 8;
                 matched = true;
             },
+            // VPBROADCASTD/Q from xmm/m32 or xmm/m64 (EVEX.66.0F38.W0/W1).
+            0x58, 0x59 => {
+                if (pp != 1 or w != (op == 0x59)) return common.invalid(d.s, d.raw);
+                if (ins.evex_v != 0) return common.invalid(d.s, d.raw);
+                form = 6 + @as(u8, @intFromBool(w));
+                evex2 = .bcast;
+                tuple_bytes = if (w) 8 else 4;
+                matched = true;
+            },
             else => {},
         }
     } else if (map == 3) {
