@@ -115,12 +115,10 @@ static uint64_t run_case(uint32_t av, uint32_t bv, uint32_t mx) {
     packed_run(out, a, b, mx);
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     // Hash the four f32 result lanes separately so NaN payload/sign
-    // differences stay visible (the interpreter should now match native
-    // except for the documented NaN payload residual).
+    // differences stay visible. The interpreter must match native exactly,
+    // including payloads.
     for (int i = 0; i < 512; i += 4) {
         uint32_t w = *(uint32_t *)(out + i);
-        if ((w & 0x7f800000u) == 0x7f800000u && (w & 0x007fffffu) != 0)
-            w = 0x7fc00000u;
         h = mix(h ^ w);
     }
     return h;

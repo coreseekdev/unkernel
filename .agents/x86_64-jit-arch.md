@@ -1135,6 +1135,20 @@ evexgather (single run 98.3% compiled). Loop: 99.36% compiled, B/A
 (~600-640 vs ~560-590 MIPS, 100% compiled). Remaining: packed FP and
 the VPBROADCASTB/W + k-broadcast forms.
 
+### Stage 4an: EVEX broadcasts and exact packed NaN payloads
+(2026-12-01)
+
+Added the last non-FP EVEX broadcasts: VPBROADCASTB/W from GPR/memory/
+xmm (decoder gained 0F38 78/79), VPBROADCASTD/Q from GPR/memory/xmm and
+VPBROADCASTMB2Q/MW2D, with the usual mask/broadcast semantics. Packed
+FP now propagates x86 NaN payloads/signs for ADD/SUB/MUL/DIV/SQRT/MIN/
+MAX in SSE/AVX/EVEX (SRC1-first quieting, MIN/MAX return SRC2, negative
+real-indefinite QNaN for invalid ops, SAE suppresses IE) via an x86-only
+post-op wrapper; fpu/A64 untouched. New oracle ssebench-nanpayload;
+packedfp/evex3 no longer normalize NaN bits. evexbcast loop: 99.57%
+compiled, B/A 0.550, Ir/guest 250.21 -> 32.56. No non-FP EVEX hand-backs
+remain; packed FP stays interpreted by policy.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
