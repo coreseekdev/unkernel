@@ -1477,6 +1477,10 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                             f = 8; // qq2pd
                             src_e = 8;
                             dst_e = 8;
+                        } else if (pp == 2 and !w) {
+                            f = 27; // dq2pd
+                            src_e = 4;
+                            dst_e = 8;
                         } else found = false;
                     },
                     0x79 => {

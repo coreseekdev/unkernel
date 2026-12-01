@@ -1509,6 +1509,7 @@ await buildAndMeasure("ssebench-evexbcast", "x86-64-ssebench-evexbcast.c", [], {
 await buildAndMeasure("ssebench-evexrange", "x86-64-ssebench-evexrange.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-packedfp", "x86-64-ssebench-packedfp.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-evexfp", "x86-64-ssebench-evexfp.c", [], { compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-cvt", "x86-64-ssebench-cvt.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-feat", "x86-64-ssebench-feat.c", [], { compareOut: true, nativeOracle: true });
 
 process.exit(failed === 0 ? 0 : 1);

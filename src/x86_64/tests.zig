@@ -5367,6 +5367,54 @@ test "x86_64: AVX-512 BW 128/256 forms" {
     }
 }
 
+test "x86_64: packed conversions round, flag and propagate NaN exactly" {
+    // EVEX VCVTDQ2PD was missing from the decode table.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet32(&m, 1, .{ 0, 1, 0xffff_ffff, 2, 0x8000_0000, 7, 100, 0xffff_fffe, 0, 0, 0, 0, 0, 0, 0, 0 });
+        m.code(0x1000, &[_]u8{ 0x62, 0xf1, 0x7e, 0x48, 0xe6, 0xc1 }); // vcvtdq2pd zmm1->zmm0
+        _ = m.run(1);
+        const z = testZmmGet(&m, 0);
+        try t.expectEqual(@as(u64, 0), z[0]);
+        try t.expectEqual(@as(u64, 0x3ff0_0000_0000_0000), z[1]); // 1.0
+        try t.expectEqual(@as(u64, 0xbff0_0000_0000_0000), z[2]); // -1.0
+        try t.expectEqual(@as(u64, 0x4000_0000_0000_0000), z[3]); // 2.0
+        try t.expectEqual(@as(u64, 0xc1e0_0000_0000_0000), z[4]); // -2^31
+        try t.expectEqual(@as(u64, 0x401c_0000_0000_0000), z[5]); // 7.0
+    }
+    // CVTPS2PD keeps the f32 NaN payload (left-aligned) and quiets an sNaN.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet(&m, 1, .{ (@as(u64, 0x7f80_0001) << 32) | 0x7fc0_0001, 0, 0, 0, 0, 0, 0, 0 });
+        m.code(0x1000, &[_]u8{ 0x0f, 0x5a, 0xc1 }); // cvtps2pd xmm1->xmm0
+        _ = m.run(1);
+        const z = testZmmGet(&m, 0);
+        try t.expectEqual(@as(u64, 0x7ff8_0000_2000_0000), z[0]);
+        try t.expectEqual(@as(u64, 0x7ff8_0000_2000_0000), z[1]);
+        try t.expectEqual(@as(u32, 0x01), m.regs.mxcsr & 0x01); // IE from the sNaN
+        try t.expectEqual(@as(u32, 0), m.regs.mxcsr & 0x02); // no DE
+    }
+    // Legacy CVTPS2DQ honours MXCSR.RC and reports PE but not DE.
+    {
+        var m = try Machine.init(t.allocator);
+        defer m.deinit();
+        testZmmSet32(&m, 1, .{ 0x4020_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }); // 2.5
+        m.regs.mxcsr = 0x1f80 | (2 << 13); // round up
+        m.code(0x1000, &[_]u8{ 0x66, 0x0f, 0x5b, 0xc1 }); // cvtps2dq xmm1->xmm0
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 3), testZmmGet32(&m, 0)[0]);
+        try t.expectEqual(@as(u32, 0x20), m.regs.mxcsr & 0x20); // PE
+        testZmmSet32(&m, 1, .{ 0x0000_0001, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }); // min denormal
+        m.regs.mxcsr = 0x1f80;
+        m.code(0x1000, &[_]u8{ 0x66, 0x0f, 0x5b, 0xc1 });
+        _ = m.run(1);
+        try t.expectEqual(@as(u32, 0), testZmmGet32(&m, 0)[0]);
+        try t.expectEqual(@as(u32, 0), m.regs.mxcsr & 0x02); // float->int never sets DE
+    }
+}
+
 test "x86_64: x87 fdivp exact division by one" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
