@@ -24,7 +24,9 @@ const thrArg = rest.find((a) => a.startsWith("--thr="));
 const thr = thrArg ? Number(thrArg.slice(6)) : 0;
 const physArg = rest.find((a) => a.startsWith("--phys="));
 const phys = physArg ? BigInt(physArg.slice(7)) : 0n; // GiB
-const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--scalar" && a !== "--no-scalar" && a !== "--progress" && !a.startsWith("--cap=") && !a.startsWith("--phys=") && !a.startsWith("--thr="));
+const isaArg = rest.find((a) => a.startsWith("--isa="));
+const isa = isaArg ? BigInt(isaArg.slice(6)) : 0n; // CPUID diagnostic mask
+const args = rest.filter((a) => a !== "--" && a !== "--nojit" && a !== "--eager" && a !== "--scalar" && a !== "--no-scalar" && a !== "--progress" && !a.startsWith("--cap=") && !a.startsWith("--phys=") && !a.startsWith("--thr=") && !a.startsWith("--isa="));
 if (!elfPath) {
   console.error("usage: node test/x86-64-7z-jit.mjs <prefix> <elf> [--nojit] [--eager] [--scalar] [--no-scalar] -- [args...]");
   process.exit(2);
@@ -70,6 +72,7 @@ new Uint8Array(mem.buffer, p + image.length, argv.length).set(argv, 0);
 if (cap !== 0n && ex.kwh_cap) ex.kwh_cap(cap);
 if (phys !== 0n && ex.kwh_phys) ex.kwh_phys(phys << 30n);
 if (thr !== 0 && ex.x86_jit_threshold) ex.x86_jit_threshold(thr);
+if (isa !== 0n && ex.kwh_isa) ex.kwh_isa(isa);
 if (scalar && ex.x86_jit_scalar) ex.x86_jit_scalar(1);
 if (noScalar && ex.x86_jit_scalar) ex.x86_jit_scalar(0);
 const t0 = performance.now();

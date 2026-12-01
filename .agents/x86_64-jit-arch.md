@@ -1016,6 +1016,25 @@ bounds the benefit of an incomplete VEX subset. 7-Zip md18 4G: 626.8
 MIPS, 100.00% compiled, 74,452 interpreted (no regression vs the
 615-655 MIPS baseline).
 
+### Stage 4af: AVX2 Tot bisect and broad VEX coverage (2026-12-01)
+
+The apparent full md18 `Tot 100/107` regression was host contention: the
+run shared the pinned core with Callgrind/paired jobs. Interleaved A/B
+on a quiet core (same ELF, harness CPUID mask `--isa=3`) gives
+178/178-180/180 (AVX advertised) vs 178/178-179/179 (AVX masked), with
+34.618G vs 34.626G guest instructions and 201.6 vs 201.6-202.5 MIPS.
+The 4G window is 626.8 vs 613.6 MIPS, both 100.00% compiled. Policy:
+keep the advertised bits; no CPUID gating; `--isa` is a diagnostic.
+
+Extended the VEX translator to nearly the entire `ssebench-avx2.c` set
+(compares, saturating, min/max, multiply-high, SAD, shifts, pack/unpack,
+blends, packed float, shufps/pd, permil, permq/pd/perm d/ps, broadcasts,
+movnt, pmovmskb, pmovsx/zx, vptest), reusing the SSE emitter per lane
+with `lane_hi` and an alias temp. Broad fixture: 94.58% compiled,
+Callgrind Ir/guest 393.75 -> 60.44 (6.5x), paired B/A 0.488 (2.05x).
+7-Zip md18 4G: 610.5 MIPS, 100.00% compiled, 96 AVX interpreted; full
+md18 Tot 178/178, AVX hand-backs 997 -> 54.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*

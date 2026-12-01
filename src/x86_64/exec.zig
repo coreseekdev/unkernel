@@ -1392,6 +1392,11 @@ fn enter(s: St, ins: *const Insn) Error!Exit {
 
 fn cpuid(s: St) Error!Exit {
     const leaf: u32 = @truncate(s.r.rax);
+    // Diagnostic feature mask (Priv.x86_64.isa, set through kw_set_isa by
+    // the test harness): bit0 hides AVX/AVX2/FMA, bit1 hides AVX-512.
+    // Default 0 advertises the implemented set. This is not part of the
+    // guest ABI; it exists to bisect CPUID-dependent guest dispatch.
+    const hide = s.priv().isa;
     var a: u32 = 0;
     var b: u32 = 0;
     var c: u32 = 0;
@@ -1411,9 +1416,9 @@ fn cpuid(s: St) Error!Exit {
             // of SSSE3 are not: MMX itself is not advertised.)
             // SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2,
             // POPCNT, AES-NI, XSAVE, OSXSAVE, AVX and F16C.
-            c = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 19) |
-                (1 << 20) | (1 << 23) | (1 << 25) | (1 << 26) | (1 << 27) | (1 << 28) |
-                (1 << 29);
+            c = (1 << 0) | (1 << 1) | (1 << 9) | (1 << 13) | (1 << 19) |
+                (1 << 20) | (1 << 23) | (1 << 25) | (1 << 26) | (1 << 27);
+            if (hide & 1 == 0) c |= (1 << 12) | (1 << 28) | (1 << 29);
             // Advertise only what is implemented completely for user mode:
             // TSC, PAE, CX8, PGE, CMOV, CLFSH, FXSR, SSE and SSE2.
             // FPU (x87) now decodes every encoding and is native-exact for
@@ -1435,8 +1440,10 @@ fn cpuid(s: St) Error!Exit {
             c = 0;
             d = 0;
             if (sub == 0) {
-                b = (1 << 3) | (1 << 5) | (1 << 8) | (1 << 16) | (1 << 17) | (1 << 19) | (1 << 28) | (1 << 29) | (1 << 30) | (1 << 31);
+                b = (1 << 3) | (1 << 8) | (1 << 19) | (1 << 29);
                 c = (1 << 8);
+                if (hide & 1 == 0) b |= (1 << 5);
+                if (hide & 2 == 0) b |= (1 << 16) | (1 << 17) | (1 << 28) | (1 << 30) | (1 << 31);
             }
         },
         0x0d => {
