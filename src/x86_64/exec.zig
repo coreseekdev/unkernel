@@ -1421,12 +1421,12 @@ fn cpuid(s: St) Error!Exit {
             if (hide & 1 == 0) c |= (1 << 12) | (1 << 28) | (1 << 29);
             // Advertise only what is implemented completely for user mode:
             // TSC, PAE, CX8, PGE, CMOV, CLFSH, FXSR, SSE and SSE2.
-            // FPU (x87) now decodes every encoding and is native-exact for
-            // the core in round-to-nearest mode, but bit-exact transcendental
-            // finite results, FCW.RC arithmetic and f80 denormal results are
-            // still open; MSR/SEP have no RDMSR/WRMSR or SYSENTER/SYSEXIT
-            // and the MMX register forms are not implemented, so those bits
-            // stay clear.
+            // FPU (x87) decodes every encoding and its add/sub/mul/div are
+            // native-exact for all FCW.RC modes and f80 denormal results,
+            // but the transcendental finite results, FIP/FDP and the 14-byte
+            // env format remain documented gaps; MSR/SEP have no RDMSR/WRMSR
+            // or SYSENTER/SYSEXIT and the MMX register forms are not
+            // implemented, so those bits stay clear.
             d = (1 << 4) | (1 << 6) | (1 << 8) | (1 << 13) | (1 << 15) |
                 (1 << 19) | (1 << 24) | (1 << 25) | (1 << 26);
         },
@@ -1727,6 +1727,40 @@ fn ftzF64(bits: u64, r: *Regs) u64 {
         return bits & 0x8000_0000_0000_0000;
     }
     return bits;
+}
+
+/// CVTPS2PD: f32 -> f64 with the exact x86 NaN rule (the 23-bit fraction is
+/// left-aligned, a signalling NaN is quieted and raises IE).
+fn cvtF32ToF64(bits: u32, fl: *u32) u64 {
+    const sign = @as(u64, bits >> 31) << 63;
+    const exp = (bits >> 23) & 0xff;
+    const frac = bits & 0x7f_ffff;
+    if (exp == 0xff and frac != 0) {
+        var f = @as(u64, frac) << 29;
+        if (frac & 0x40_0000 == 0) {
+            fl.* |= fpu.NV;
+            f |= @as(u64, 1) << 51;
+        }
+        return sign | (@as(u64, 0x7ff) << 52) | f;
+    }
+    return fpu.F64.fromOther(u32, bits, fpu.RNE, fl);
+}
+
+/// CVTPD2PS: f64 -> f32 with the exact x86 NaN rule (the top 23 fraction
+/// bits are kept, a signalling NaN is quieted and raises IE).
+fn cvtF64ToF32(bits: u64, rm: u32, fl: *u32) u32 {
+    const sign = @as(u32, @truncate(bits >> 63)) << 31;
+    const exp = (bits >> 52) & 0x7ff;
+    const frac = bits & 0x000f_ffff_ffff_ffff;
+    if (exp == 0x7ff and frac != 0) {
+        var f = frac;
+        if (frac & (@as(u64, 1) << 51) == 0) {
+            fl.* |= fpu.NV;
+            f |= @as(u64, 1) << 51;
+        }
+        return sign | 0x7f80_0000 | @as(u32, @truncate(f >> 29));
+    }
+    return fpu.F32.fromOther(u64, bits, rm, fl);
 }
 
 /// Fold the softfloat exception flags into MXCSR's sticky bits
@@ -2703,120 +2737,34 @@ inline fn u64s2(v: Vec) [2]u64 {
     return .{ v[0], v[1] };
 }
 
-fn f32FromI32(u: u32) f32 {
-    return @floatFromInt(@as(i32, @bitCast(u)));
-}
-fn f64FromI32(u: u32) f64 {
-    return @floatFromInt(@as(i32, @bitCast(u)));
-}
-fn f64FromF32(bits: u32) f64 {
-    return @floatCast(@as(f32, @bitCast(bits)));
-}
-fn f32FromF64(v: f64) f32 {
-    return @floatCast(v);
-}
-fn f32ToI32(bits: u32, trunc: bool) u32 {
-    const v: f32 = @bitCast(bits);
-    const t: f64 = if (trunc) @trunc(@as(f64, v)) else roundEven(@as(f64, v));
-    return @bitCast(@as(i32, if (std.math.isNan(v) or t >= 2147483648.0 or t < -2147483648.0)
-        std.math.minInt(i32)
-    else
-        @intFromFloat(t)));
-}
-fn f64ToI32(v: f64, trunc: bool) u32 {
-    const t: f64 = if (trunc) @trunc(v) else roundEven(v);
-    return @bitCast(@as(i32, if (std.math.isNan(v) or t >= 2147483648.0 or t < -2147483648.0)
-        std.math.minInt(i32)
-    else
-        @intFromFloat(t)));
-}
-
 const CvtRes = struct { out: Ymm, whi: bool };
 
-fn avxCvtPackedCompute(form: u8, hi: bool, src: Ymm) CvtRes {
-    var out: Ymm = .{ 0, 0, 0, 0 };
-    switch (form) {
-        0 => { // VCVTDQ2PS
-            const l = u32s(.{ src[0], src[1] });
-            const rl = fromF32s(.{ f32FromI32(l[0]), f32FromI32(l[1]), f32FromI32(l[2]), f32FromI32(l[3]) });
-            out[0] = rl[0];
-            out[1] = rl[1];
-            if (hi) {
-                const h = u32s(.{ src[2], src[3] });
-                const rh = fromF32s(.{ f32FromI32(h[0]), f32FromI32(h[1]), f32FromI32(h[2]), f32FromI32(h[3]) });
-                out[2] = rh[0];
-                out[3] = rh[1];
-            }
-            return .{ .out = out, .whi = hi };
-        },
-        1, 2 => { // VCVTPS2DQ / VCVTTPS2DQ
-            const trunc = form == 2;
-            const l = u32s(.{ src[0], src[1] });
-            const rl = fromU32s(.{ f32ToI32(l[0], trunc), f32ToI32(l[1], trunc), f32ToI32(l[2], trunc), f32ToI32(l[3], trunc) });
-            out[0] = rl[0];
-            out[1] = rl[1];
-            if (hi) {
-                const h = u32s(.{ src[2], src[3] });
-                const rh = fromU32s(.{ f32ToI32(h[0], trunc), f32ToI32(h[1], trunc), f32ToI32(h[2], trunc), f32ToI32(h[3], trunc) });
-                out[2] = rh[0];
-                out[3] = rh[1];
-            }
-            return .{ .out = out, .whi = hi };
-        },
-        3 => { // VCVTPS2PD
-            const l = u32s(.{ src[0], src[1] });
-            const rl = fromF64s(.{ f64FromF32(l[0]), f64FromF32(l[1]) });
-            out[0] = rl[0];
-            out[1] = rl[1];
-            if (hi) {
-                const rh = fromF64s(.{ f64FromF32(l[2]), f64FromF32(l[3]) });
-                out[2] = rh[0];
-                out[3] = rh[1];
-            }
-            return .{ .out = out, .whi = hi };
-        },
-        4 => { // VCVTPD2PS
-            const l = f64s(.{ src[0], src[1] });
-            if (hi) {
-                const h = f64s(.{ src[2], src[3] });
-                const r = fromF32s(.{ f32FromF64(l[0]), f32FromF64(l[1]), f32FromF64(h[0]), f32FromF64(h[1]) });
-                out[0] = r[0];
-                out[1] = r[1];
-            } else {
-                const r = fromF32s(.{ f32FromF64(l[0]), f32FromF64(l[1]), 0, 0 });
-                out[0] = r[0];
-                out[1] = r[1];
-            }
-            return .{ .out = out, .whi = false };
-        },
-        5 => { // VCVTDQ2PD
-            const l = u32s(.{ src[0], src[1] });
-            const rl = fromF64s(.{ f64FromI32(l[0]), f64FromI32(l[1]) });
-            out[0] = rl[0];
-            out[1] = rl[1];
-            if (hi) {
-                const rh = fromF64s(.{ f64FromI32(l[2]), f64FromI32(l[3]) });
-                out[2] = rh[0];
-                out[3] = rh[1];
-            }
-            return .{ .out = out, .whi = hi };
-        },
-        else => { // VCVTPD2DQ / VCVTTPD2DQ
-            const trunc = form == 7;
-            const l = f64s(.{ src[0], src[1] });
-            if (hi) {
-                const h = f64s(.{ src[2], src[3] });
-                const r = fromU32s(.{ f64ToI32(l[0], trunc), f64ToI32(l[1], trunc), f64ToI32(h[0], trunc), f64ToI32(h[1], trunc) });
-                out[0] = r[0];
-                out[1] = r[1];
-            } else {
-                const r = fromU32s(.{ f64ToI32(l[0], trunc), f64ToI32(l[1], trunc), 0, 0 });
-                out[0] = r[0];
-                out[1] = r[1];
-            }
-            return .{ .out = out, .whi = false };
-        },
+fn avxCvtPackedCompute(s: St, form: u8, hi: bool, src: Ymm, fl: *u32) CvtRes {
+    // VEX form -> the shared packed-conversion form used by evex2Cvt.
+    const cf: u8 = switch (form) {
+        0 => 0, // VCVTDQ2PS
+        1 => 1, // VCVTPS2DQ
+        2 => 2, // VCVTTPS2DQ
+        3 => 4, // VCVTPS2PD
+        4 => 3, // VCVTPD2PS
+        5 => 27, // VCVTDQ2PD
+        6 => 5, // VCVTPD2DQ
+        else => 6, // VCVTTPD2DQ
+    };
+    const src_e = cvtSrcElem(cf);
+    const dst_e = cvtDstElem(cf);
+    const mx: u8 = if (src_e > dst_e) src_e else dst_e;
+    const n: u32 = (@as(u32, 16) << @intFromBool(hi)) / mx;
+    const rm = if (cf == 2 or cf == 6) fpu.RTZ else mxcsrRm(s.r);
+    const sd: [8]u64 = .{ src[0], src[1], src[2], src[3], 0, 0, 0, 0 };
+    var out: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        lanePut(&out, i, dst_e, cvtLane(s, cf, laneGet(sd, i, src_e), rm, false, fl));
     }
+    // Forms whose destination is the low xmm never write the upper half.
+    const whi = if (form == 4 or form == 6 or form == 7) false else hi;
+    return .{ .out = .{ out[0], out[1], out[2], out[3] }, .whi = whi };
 }
 
 fn mpsadbwVec(a: Vec, b: Vec, imm: u8) Vec {
@@ -4340,11 +4288,9 @@ fn evex2ScalarCvt(s: St, ins: *const Insn) Error!Exit {
     var res: u64 = undefined;
     if (ss) {
         const a: u32 = @truncate(bits);
-        if (!(s.r.mxcsr & 0x40 != 0) and denormF32(a) and !nanF32(a)) s.r.mxcsr |= 0x02;
         const av = dazF32(a, s.r);
         res = if (sz == 8) fpu.F32.toInt(av, rm, false, 64, &lf) else fpu.F32.toInt(av, rm, false, 32, &lf);
     } else {
-        if (!(s.r.mxcsr & 0x40 != 0) and denormF64(bits) and !nanF64(bits)) s.r.mxcsr |= 0x02;
         const av = dazF64(bits, s.r);
         res = if (sz == 8) fpu.F64.toInt(av, rm, false, 64, &lf) else fpu.F64.toInt(av, rm, false, 32, &lf);
     }
@@ -4354,11 +4300,149 @@ fn evex2ScalarCvt(s: St, ins: *const Insn) Error!Exit {
     return .next;
 }
 
+fn cvtSrcElem(f: u8) u8 {
+    return if (f == 3 or f == 5 or f == 6 or f == 7 or f == 8 or f == 10 or f == 14) 8 else 4;
+}
+
+fn cvtDstElem(f: u8) u8 {
+    return if (f == 4 or f == 8 or f == 9 or f == 10 or f == 12 or f == 27) 8 else 4;
+}
+
+fn cvtFloatSrc(f: u8) bool {
+    return f == 1 or f == 2 or f == 3 or f == 4 or f == 5 or f == 6 or f == 9 or f == 10 or f == 13 or f == 14;
+}
+
+fn cvtFloatDst(f: u8) bool {
+    return f == 0 or f == 3 or f == 4 or f == 7 or f == 8 or f == 11 or f == 12 or f == 27;
+}
+
+/// One VCVT lane: `f` is the packed-conversion form shared by evex2Cvt's
+/// table (0 dq2ps, 1 ps2dq, 2 ttps2dq, 3 pd2ps, 4 ps2pd, 5 pd2dq,
+/// 6 ttpd2dq, 7 qq2ps, 8 qq2pd, 9 ps2qq, 10 pd2qq, 11 udq2ps, 12 udq2pd,
+/// 13 ps2udq, 14 pd2udq, 27 dq2pd). It applies DAZ to the source, the DE
+/// sticky bit, the integer-indefinite invalid result and FTZ to the result.
+fn cvtLane(s: St, f: u8, raw: u64, rm: u32, sae: bool, fl: *u32) u64 {
+    const src_e = cvtSrcElem(f);
+    const dst_e = cvtDstElem(f);
+    // x86 signals DE for a denormal float source only when the destination
+    // is floating point; float-to-integer conversions never set it.
+    if (cvtFloatSrc(f) and cvtFloatDst(f) and !sae and !(s.r.mxcsr & 0x40 != 0)) {
+        if (src_e == 4) {
+            const a: u32 = @truncate(raw);
+            if (denormF32(a) and !nanF32(a)) s.r.mxcsr |= 0x02;
+        } else {
+            if (denormF64(raw) and !nanF64(raw)) s.r.mxcsr |= 0x02;
+        }
+    }
+    var res: u64 = 0;
+    switch (f) {
+        0 => { // i32 -> f32
+            const a: u32 = @truncate(raw);
+            const neg = a >> 31 != 0;
+            res = fpu.F32.fromInt(neg, if (neg) @as(u64, 0 -% a) else a, rm, fl);
+        },
+        1, 2 => { // f32 -> i32 (round / truncate)
+            const a: u32 = @truncate(raw);
+            var lf: u32 = 0;
+            res = @as(u32, @truncate(fpu.F32.toInt(dazF32(a, s.r), rm, true, 32, &lf)));
+            if (lf & fpu.NV != 0) res = 0x8000_0000;
+            fl.* |= lf;
+        },
+        3 => { // f64 -> f32
+            res = cvtF64ToF32(dazF64(raw, s.r), rm, fl);
+        },
+        4 => { // f32 -> f64
+            res = cvtF32ToF64(dazF32(@truncate(raw), s.r), fl);
+        },
+        5, 6 => { // f64 -> i32 (round / truncate)
+            var lf: u32 = 0;
+            res = @as(u32, @truncate(fpu.F64.toInt(dazF64(raw, s.r), rm, true, 32, &lf)));
+            if (lf & fpu.NV != 0) res = 0x8000_0000;
+            fl.* |= lf;
+        },
+        7 => { // i64 -> f32
+            const neg = raw >> 63 != 0;
+            res = fpu.F32.fromInt(neg, if (neg) 0 -% raw else raw, rm, fl);
+        },
+        8 => { // i64 -> f64
+            const neg = raw >> 63 != 0;
+            res = fpu.F64.fromInt(neg, if (neg) 0 -% raw else raw, rm, fl);
+        },
+        9 => { // f32 -> i64
+            var lf: u32 = 0;
+            res = fpu.F32.toInt(dazF32(@truncate(raw), s.r), rm, true, 64, &lf);
+            if (lf & fpu.NV != 0) res = 0x8000_0000_0000_0000;
+            fl.* |= lf;
+        },
+        10 => { // f64 -> i64
+            var lf: u32 = 0;
+            res = fpu.F64.toInt(dazF64(raw, s.r), rm, true, 64, &lf);
+            if (lf & fpu.NV != 0) res = 0x8000_0000_0000_0000;
+            fl.* |= lf;
+        },
+        11 => { // u32 -> f32
+            res = fpu.F32.fromInt(false, @as(u32, @truncate(raw)), rm, fl);
+        },
+        12 => { // u32 -> f64
+            res = fpu.F64.fromInt(false, @as(u32, @truncate(raw)), rm, fl);
+        },
+        13 => { // f32 -> u32
+            var lf: u32 = 0;
+            res = @as(u32, @truncate(fpu.F32.toInt(dazF32(@truncate(raw), s.r), rm, false, 32, &lf)));
+            if (lf & fpu.NV != 0) res = 0xffff_ffff;
+            fl.* |= lf;
+        },
+        14 => { // f64 -> u32
+            var lf: u32 = 0;
+            res = @as(u32, @truncate(fpu.F64.toInt(dazF64(raw, s.r), rm, false, 32, &lf)));
+            if (lf & fpu.NV != 0) res = 0xffff_ffff;
+            fl.* |= lf;
+        },
+        27 => { // i32 -> f64
+            const a: u32 = @truncate(raw);
+            const neg = a >> 31 != 0;
+            res = fpu.F64.fromInt(neg, if (neg) @as(u64, 0 -% a) else a, rm, fl);
+        },
+        else => {},
+    }
+    if (cvtFloatDst(f)) {
+        if (dst_e == 4) {
+            var r: u32 = @truncate(res);
+            if (s.r.mxcsr & 0x8000 != 0 and denormF32(r)) {
+                r &= 0x8000_0000;
+                if (!sae) s.r.mxcsr |= 0x30;
+                res = r;
+            }
+        } else {
+            if (s.r.mxcsr & 0x8000 != 0 and denormF64(res)) {
+                res &= 0x8000_0000_0000_0000;
+                if (!sae) s.r.mxcsr |= 0x30;
+            }
+        }
+    }
+    return res;
+}
+
+fn sseCvtPacked(s: St, cf: u8, src: Vec, n: u32) Vec {
+    const src_e = cvtSrcElem(cf);
+    const dst_e = cvtDstElem(cf);
+    const rm = if (cf == 2 or cf == 6) fpu.RTZ else mxcsrRm(s.r);
+    const sd: [8]u64 = .{ src[0], src[1], 0, 0, 0, 0, 0, 0 };
+    var out: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var fl: u32 = 0;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        lanePut(&out, i, dst_e, cvtLane(s, cf, laneGet(sd, i, src_e), rm, false, &fl));
+    }
+    mxcsrFlags(s.r, fl);
+    return .{ out[0], out[1] };
+}
+
 fn evex2Cvt(s: St, ins: *const Insn) Error!Exit {
     const f = ins.form;
-    if (f >= 15) return evex2ScalarCvt(s, ins);
-    const src_e: u8 = if (f == 3 or f == 5 or f == 6 or f == 7 or f == 8 or f == 10 or f == 14) 8 else 4;
-    const dst_e: u8 = if (f == 4 or f == 8 or f == 9 or f == 10 or f == 12) 8 else 4;
+    if (f >= 15 and f <= 26) return evex2ScalarCvt(s, ins);
+    const src_e: u8 = cvtSrcElem(f);
+    const dst_e: u8 = cvtDstElem(f);
     const mx: u8 = if (src_e > dst_e) src_e else dst_e;
     const n: u32 = ((@as(u32, 16) << @as(u5, @intCast(ins.evex_ll))) / mx);
     const dst: u5 = @intCast(ins.evex_reg);
@@ -4388,96 +4472,7 @@ fn evex2Cvt(s: St, ins: *const Insn) Error!Exit {
             (if (ins.evex_b) bcache else try common.readMem(s, ea +% i * src_e, src_e, seg))
         else
             laneGet(zmmGet(s.r, @intCast(ins.evex_rm)), i, src_e);
-        var res: u64 = 0;
-        const is_fsrc = f == 1 or f == 2 or f == 3 or f == 4 or f == 5 or f == 6 or f == 9 or f == 10 or f == 13 or f == 14;
-        if (is_fsrc and !sae and !(s.r.mxcsr & 0x40 != 0)) {
-            if (src_e == 4) {
-                const a: u32 = @truncate(raw);
-                if (denormF32(a) and !nanF32(a)) s.r.mxcsr |= 0x02;
-            } else {
-                if (denormF64(raw) and !nanF64(raw)) s.r.mxcsr |= 0x02;
-            }
-        }
-        switch (f) {
-            0 => { // i32 -> f32
-                const a: u32 = @truncate(raw);
-                const neg = a >> 31 != 0;
-                res = fpu.F32.fromInt(neg, if (neg) @as(u64, 0 -% a) else a, rm, &fl);
-            },
-            1, 2 => { // f32 -> i32 (1 round, 2 trunc)
-                const a: u32 = @truncate(raw);
-                var lf: u32 = 0;
-                res = @as(u32, @truncate(fpu.F32.toInt(dazF32(a, s.r), rm, true, 32, &lf)));
-                if (lf & fpu.NV != 0) res = 0x8000_0000;
-                fl |= lf;
-            },
-            3 => { // f64 -> f32
-                res = fpu.F32.fromOther(u64, dazF64(raw, s.r), rm, &fl);
-            },
-            4 => { // f32 -> f64
-                res = fpu.F64.fromOther(u32, dazF32(@truncate(raw), s.r), fpu.RNE, &fl);
-            },
-            5, 6 => { // f64 -> i32
-                var lf: u32 = 0;
-                res = @as(u32, @truncate(fpu.F64.toInt(dazF64(raw, s.r), rm, true, 32, &lf)));
-                if (lf & fpu.NV != 0) res = 0x8000_0000;
-                fl |= lf;
-            },
-            7 => { // i64 -> f32
-                const neg = raw >> 63 != 0;
-                res = fpu.F32.fromInt(neg, if (neg) 0 -% raw else raw, rm, &fl);
-            },
-            8 => { // i64 -> f64
-                const neg = raw >> 63 != 0;
-                res = fpu.F64.fromInt(neg, if (neg) 0 -% raw else raw, rm, &fl);
-            },
-            9 => { // f32 -> i64
-                var lf: u32 = 0;
-                res = fpu.F32.toInt(dazF32(@truncate(raw), s.r), rm, true, 64, &lf);
-                if (lf & fpu.NV != 0) res = 0x8000_0000_0000_0000;
-                fl |= lf;
-            },
-            10 => { // f64 -> i64
-                var lf: u32 = 0;
-                res = fpu.F64.toInt(dazF64(raw, s.r), rm, true, 64, &lf);
-                if (lf & fpu.NV != 0) res = 0x8000_0000_0000_0000;
-                fl |= lf;
-            },
-            11 => { // u32 -> f32
-                res = fpu.F32.fromInt(false, @as(u32, @truncate(raw)), rm, &fl);
-            },
-            12 => { // u32 -> f64
-                res = fpu.F64.fromInt(false, @as(u32, @truncate(raw)), rm, &fl);
-            },
-            13 => { // f32 -> u32
-                var lf: u32 = 0;
-                res = @as(u32, @truncate(fpu.F32.toInt(dazF32(@truncate(raw), s.r), rm, false, 32, &lf)));
-                if (lf & fpu.NV != 0) res = 0xffff_ffff;
-                fl |= lf;
-            },
-            14 => { // f64 -> u32
-                var lf: u32 = 0;
-                res = @as(u32, @truncate(fpu.F64.toInt(dazF64(raw, s.r), rm, false, 32, &lf)));
-                if (lf & fpu.NV != 0) res = 0xffff_ffff;
-                fl |= lf;
-            },
-            else => {},
-        }
-        const dst_float = f == 0 or f == 3 or f == 4 or f == 7 or f == 8 or f == 11 or f == 12;
-        if (dst_float and dst_e == 4) {
-            var r: u32 = @truncate(res);
-            if (s.r.mxcsr & 0x8000 != 0 and denormF32(r)) {
-                r &= 0x8000_0000;
-                if (!sae) s.r.mxcsr |= 0x30;
-                res = r;
-            }
-        } else if (dst_float and dst_e == 8) {
-            if (s.r.mxcsr & 0x8000 != 0 and denormF64(res)) {
-                res &= 0x8000_0000_0000_0000;
-                if (!sae) s.r.mxcsr |= 0x30;
-            }
-        }
-        lanePut(&out, i, dst_e, res);
+        lanePut(&out, i, dst_e, cvtLane(s, f, raw, rm, sae, &fl));
     }
     if (!sae) mxcsrFlags(s.r, fl);
     var j = n;
@@ -6354,7 +6349,9 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
                     src = .{ try common.readMem(s, eaOf(s, ins), 8, ins.pfx.seg), 0, 0, 0 };
                 }
             } else src = ymmGet(r, ins.rm);
-            const res = avxCvtPackedCompute(form, hi, src);
+            var fl: u32 = 0;
+            const res = avxCvtPackedCompute(s, form, hi, src, &fl);
+            mxcsrFlags(s.r, fl);
             ymmPut(r, ins.reg, res.out, res.whi);
         },
         .vpsllv, .vpsrlv, .vpsrav => {
@@ -7708,41 +7705,17 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
             r[0] = @bitCast(ftzF32(@as(u32, @bitCast(sb)), s.r));
             dst.* = fromF32s(r);
         },
-        .cvtdq2ps => {
-            const a = u32s(try sseSrc(s, ins));
-            var r: [4]f32 = undefined;
-            inline for (0..4) |i| r[i] = @floatFromInt(@as(i32, @bitCast(a[i])));
-            dst.* = fromF32s(r);
-        },
+        .cvtdq2ps => dst.* = sseCvtPacked(s, 0, try sseSrc(s, ins), 4),
         .cvtps2dq, .cvttps2dq => {
-            const a = f32s(try sseSrc(s, ins));
-            var r: [4]u32 = undefined;
-            inline for (0..4) |i| {
-                const v = if (ins.sse == .cvttps2dq) @trunc(a[i]) else roundEven(a[i]);
-                r[i] = @bitCast(@as(i32, if (std.math.isNan(a[i]) or v >= 2147483648.0 or v < -2147483648.0) std.math.minInt(i32) else @intFromFloat(v)));
-            }
-            dst.* = fromU32s(r);
+            const cf: u8 = if (ins.sse == .cvttps2dq) 2 else 1;
+            dst.* = sseCvtPacked(s, cf, try sseSrc(s, ins), 4);
         },
-        .cvtps2pd => {
-            const a = f32s(try sseSrc(s, ins));
-            dst.* = fromF64s(.{ a[0], a[1] });
-        },
-        .cvtpd2ps => {
-            const a = f64s(try sseSrc(s, ins));
-            dst.* = fromF32s(.{ @floatCast(a[0]), @floatCast(a[1]), 0, 0 });
-        },
-        .cvtdq2pd => {
-            const a = u32s(try sseSrc(s, ins));
-            dst.* = fromF64s(.{ @floatFromInt(@as(i32, @bitCast(a[0]))), @floatFromInt(@as(i32, @bitCast(a[1]))) });
-        },
+        .cvtps2pd => dst.* = sseCvtPacked(s, 4, try sseSrc(s, ins), 2),
+        .cvtpd2ps => dst.* = sseCvtPacked(s, 3, try sseSrc(s, ins), 2),
+        .cvtdq2pd => dst.* = sseCvtPacked(s, 27, try sseSrc(s, ins), 2),
         .cvtpd2dq, .cvttpd2dq => {
-            const a = f64s(try sseSrc(s, ins));
-            var r: [4]u32 = .{ 0, 0, 0, 0 };
-            inline for (0..2) |i| {
-                const v = if (ins.sse == .cvttpd2dq) @trunc(a[i]) else roundEven(a[i]);
-                r[i] = @bitCast(@as(i32, if (std.math.isNan(a[i]) or v >= 2147483648.0 or v < -2147483648.0) std.math.minInt(i32) else @intFromFloat(v)));
-            }
-            dst.* = fromU32s(r);
+            const cf: u8 = if (ins.sse == .cvttpd2dq) 6 else 5;
+            dst.* = sseCvtPacked(s, cf, try sseSrc(s, ins), 2);
         },
         .ldmxcsr => {
             const v = try common.readMem(s, eaOf(s, ins), 4, ins.pfx.seg);
@@ -9153,61 +9126,6 @@ fn x87Neg(v: f80) f80 {
     return @bitCast(u);
 }
 
-fn x87MulInexact(a: f80, b: f80) bool {
-    if (a == 0 or b == 0) return false;
-    const p = fpu.mul64(x87Unpack(a).sig, x87Unpack(b).sig);
-    if (p.hi == 0 and p.lo == 0) return false;
-    const hi_idx: i32 = if (p.hi != 0)
-        127 - @as(i32, @clz(p.hi))
-    else
-        63 - @as(i32, @clz(p.lo));
-    const lo_idx: i32 = if (p.lo != 0) @as(i32, @ctz(p.lo)) else 64 + @as(i32, @ctz(p.hi));
-    return hi_idx - lo_idx + 1 > 64;
-}
-
-fn x87AddSubInexact(a: f80, b: f80) bool {
-    if (a == 0 or b == 0) return false;
-    var big = x87Unpack(a);
-    var small = x87Unpack(b);
-    const sa = x87Sign(a);
-    const sb = x87Sign(b);
-    if (small.e > big.e) {
-        const t = big;
-        big = small;
-        small = t;
-    }
-    const diff = big.e - small.e;
-    if (diff >= 64) return true;
-    const av: i128 = @as(i128, big.sig) << @intCast(diff);
-    const bv: i128 = @as(i128, small.sig);
-    const sv: i128 = if (sa == sb) av + bv else av - bv;
-    if (sv == 0) return false;
-    const mag: u128 = @bitCast(if (sv < 0) -sv else sv);
-    const hi_idx: i32 = 127 - @as(i32, @clz(mag));
-    const lo_idx: i32 = @as(i32, @ctz(mag));
-    return hi_idx - lo_idx + 1 > 64;
-}
-
-fn x87Gcd(x0: u64, y0: u64) u64 {
-    var x = x0;
-    var y = y0;
-    while (y != 0) {
-        const t = x % y;
-        x = y;
-        y = t;
-    }
-    return x;
-}
-
-fn x87DivInexact(a: f80, b: f80) bool {
-    if (a == 0) return false;
-    const ua = x87Unpack(a);
-    const ub = x87Unpack(b);
-    const g = x87Gcd(ua.sig, ub.sig);
-    const sb = ub.sig / g;
-    return (sb & (sb -% 1)) != 0;
-}
-
 fn x87SqrtInexact(v: f80) bool {
     if (v == 0 or std.math.isInf(v)) return false;
     const r = @sqrt(v);
@@ -9230,58 +9148,312 @@ fn x87SqrtInexact(v: f80) bool {
 
 const X87Arith = enum { add, sub, mul, div };
 
-fn x87Finish(r: *Regs, a: f80, b: f80, res: f80, muldiv: bool) f80 {
-    if (std.math.isInf(res)) {
-        if (!std.math.isInf(a) and !std.math.isInf(b)) x87Exc(r, X87_OE | X87_PE);
-    } else if (x87IsDenorm(res)) {
-        x87Exc(r, X87_UE | X87_PE);
-    } else if (res == 0 and a != 0 and b != 0 and muldiv and
-        !std.math.isInf(a) and !std.math.isInf(b))
-    {
-        x87Exc(r, X87_UE | X87_PE);
+// ---- exact binary80 arithmetic (x87 only; FCW.RC and denormal results) ----
+//
+// The vendored f80 compiler-rt helpers round to nearest and flush denormal
+// results. x87 needs all four FCW rounding modes and exact denormal results,
+// so the four arithmetic operations are implemented here on the integer
+// significand/exponent representation. fpu/A64 are untouched.
+
+const X87Dec = struct { s: bool, e: i32, m: u64 };
+
+fn x87Decode(v: f80) X87Dec {
+    const u: u80 = @bitCast(v);
+    const E: u16 = @as(u16, @truncate(u >> 64)) & 0x7fff;
+    const sig: u64 = @truncate(u);
+    const s = (u >> 79) & 1 != 0;
+    const e: i32 = @as(i32, if (E == 0) @as(u16, 1) else E) - 16383 - 63;
+    return .{ .s = s, .e = e, .m = sig };
+}
+
+fn x87ZeroSign(s: bool) f80 {
+    return @bitCast(@as(u80, if (s) 0x8000_0000_0000_0000_0000 else 0));
+}
+
+fn x87InfSign(s: bool) f80 {
+    return @bitCast((if (s) @as(u80, 1) << 79 else 0) |
+        (@as(u80, 0x7fff) << 64) | @as(u80, 0x8000_0000_0000_0000));
+}
+
+fn x87MaxFinite(s: bool) f80 {
+    var u: u80 = (@as(u80, 0x7ffe) << 64) | @as(u80, 0xffff_ffff_ffff_ffff);
+    if (s) u |= @as(u80, 1) << 79;
+    return @bitCast(u);
+}
+
+fn x87Bits(s: bool, E: u16, sig: u64) f80 {
+    return @bitCast((if (s) @as(u80, 1) << 79 else 0) |
+        (@as(u80, E) << 64) | @as(u80, sig));
+}
+
+fn x87Overflow(s: bool, rm: u32, fl: *u32) f80 {
+    fl.* |= fpu.OF | fpu.NX;
+    const to_inf = switch (rm) {
+        fpu.RNE, fpu.RMM => true,
+        fpu.RUP => !s,
+        fpu.RDN => s,
+        else => false,
+    };
+    return if (to_inf) x87InfSign(s) else x87MaxFinite(s);
+}
+
+fn x87RoundInc(rm: u32, s: bool, lsb: u64, rem: u64, half: u64) bool {
+    return switch (rm) {
+        fpu.RNE => rem > half or (rem == half and lsb & 1 != 0),
+        fpu.RTZ => false,
+        fpu.RDN => s and rem != 0,
+        fpu.RUP => !s and rem != 0,
+        else => rem >= half,
+    };
+}
+
+/// Round the integer/guard value `m * 2^e` (plus a sticky bit below bit 0 of
+/// m) to an 80-bit result. `m` may have any width up to 128 bits.
+fn x87RoundPack(s: bool, e0: i32, m0: u128, sticky: bool, rm: u32, fl: *u32) f80 {
+    var m = m0;
+    var e = e0;
+    if (m == 0) {
+        if (!sticky) return x87ZeroSign(s);
+        // A value strictly between zero and the smallest representable
+        // magnitude: directed modes may round to the minimum denormal.
+        fl.* |= fpu.NX | fpu.UF;
+        return switch (rm) {
+            fpu.RUP => if (s) x87ZeroSign(s) else x87Bits(false, 0, 1),
+            fpu.RDN => if (s) x87Bits(true, 0, 1) else x87ZeroSign(s),
+            else => x87ZeroSign(s),
+        };
     }
-    return res;
+    const lz: u32 = @intCast(@clz(m));
+    m <<= @intCast(lz);
+    e -= @as(i32, @intCast(lz));
+    var q: u64 = @truncate(m >> 64);
+    var rem: u64 = @truncate(m);
+    if (sticky) rem |= 1;
+    var exr: i32 = e + 127; // unbiased exponent of q's leading bit (q bit63 = 1)
+    const half: u64 = @as(u64, 1) << 63;
+    if (exr >= -16382) {
+        // Normal result (or overflow).
+        const inc = x87RoundInc(rm, s, q, rem, half);
+        if (inc) {
+            q +%= 1;
+            if (q == 0) {
+                q = half;
+                exr += 1;
+            }
+        }
+        if (rem != 0) fl.* |= fpu.NX;
+        if (exr + 16383 >= 0x7fff) return x87Overflow(s, rm, fl);
+        return x87Bits(s, @intCast(exr + 16383), q);
+    }
+    // Denormal result: sig = round(q * 2^(exr+16382)) in units of 2^-16445.
+    const dsh: i32 = -(exr + 16382); // >= 1
+    var sig: u64 = 0;
+    var inexact = false;
+    if (dsh >= 64) {
+        if (dsh == 64) {
+            inexact = q != 0 or rem != 0;
+            const qj: u64 = q | @intFromBool(rem != 0);
+            const inc = x87RoundInc(rm, s, 0, qj, half);
+            if (inc) sig = 1;
+        } else {
+            inexact = q != 0 or rem != 0;
+            const inc = switch (rm) {
+                fpu.RUP => !s and inexact,
+                fpu.RDN => s and inexact,
+                else => false,
+            };
+            if (inc) sig = 1;
+        }
+    } else {
+        const sh: u6 = @intCast(dsh);
+        sig = q >> sh;
+        const lost: u64 = q << @intCast(64 - dsh);
+        const remq: u64 = (rem >> sh) | @intFromBool((rem & ((@as(u64, 1) << sh) - 1)) != 0);
+        const rr: u64 = lost | remq;
+        inexact = rr != 0;
+        const inc = x87RoundInc(rm, s, sig, rr, half);
+        sig +%= @intFromBool(inc);
+    }
+    if (inexact) {
+        fl.* |= fpu.NX | fpu.UF;
+    }
+    if (sig & (@as(u64, 1) << 63) != 0) return x87Bits(s, 1, sig);
+    return x87Bits(s, 0, sig);
+}
+
+fn x87CmpAbs(a: X87Dec, b: X87Dec) i2 {
+    if (a.m == 0) return if (b.m == 0) 0 else -1;
+    if (b.m == 0) return 1;
+    const ta = a.e + 63 - @as(i32, @clz(a.m));
+    const tb = b.e + 63 - @as(i32, @clz(b.m));
+    if (ta != tb) return if (ta > tb) 1 else -1;
+    const d = a.e - b.e;
+    if (d == 0) return if (a.m > b.m) 1 else if (a.m < b.m) -1 else 0;
+    if (d > 0) {
+        const va = @as(u128, a.m) << @intCast(d);
+        return if (va > b.m) 1 else if (va < b.m) -1 else 0;
+    }
+    const vb = @as(u128, b.m) << @intCast(-d);
+    return if (a.m > vb) 1 else if (a.m < vb) -1 else 0;
+}
+
+/// a + b (b already has the sign required by the instruction).
+fn x87CoreAdd(a: f80, b: f80, rm: u32, fl: *u32) f80 {
+    const ua = x87Decode(a);
+    const ub = x87Decode(b);
+    if (ua.m == 0 and ub.m == 0) {
+        if (ua.s != ub.s) return x87ZeroSign(rm == fpu.RDN);
+        return x87ZeroSign(ua.s);
+    }
+    if (ua.m == 0) return b;
+    if (ub.m == 0) return a;
+    var big = ua;
+    var small = ub;
+    if (x87CmpAbs(ua, ub) < 0) {
+        big = ub;
+        small = ua;
+    }
+    const s = big.s;
+    const same = big.s == small.s;
+    const d: i32 = big.e - small.e;
+    const A = @as(u128, big.m) << 64;
+    var B: u128 = 0;
+    if (d <= 64) {
+        B = @as(u128, small.m) << @intCast(64 - d);
+    } else {
+        const rs: i32 = d - 64;
+        if (rs >= 64) {
+            B = 1;
+        } else {
+            const lost = (small.m & ((@as(u64, 1) << @intCast(rs)) - 1)) != 0;
+            B = (@as(u128, small.m) >> @intCast(rs)) | @intFromBool(lost);
+        }
+    }
+    var ex: i32 = big.e - 64;
+    var M: u128 = 0;
+    if (same) {
+        const sum = A +% B;
+        if (sum < A) {
+            const st = sum & 1 != 0;
+            M = (sum >> 1) | (@as(u128, 1) << 127) | @intFromBool(st);
+            ex += 1;
+        } else M = sum;
+    } else {
+        M = A -% B;
+        if (M == 0) return x87ZeroSign(rm == fpu.RDN);
+    }
+    return x87RoundPack(s, ex, M, false, rm, fl);
+}
+
+fn x87CoreMul(a: f80, b: f80, rm: u32, fl: *u32) f80 {
+    const ua = x87Decode(a);
+    const ub = x87Decode(b);
+    const s = ua.s != ub.s;
+    if (ua.m == 0 or ub.m == 0) return x87ZeroSign(s);
+    const p = fpu.mul64(ua.m, ub.m);
+    const M = (@as(u128, p.hi) << 64) | @as(u128, p.lo);
+    return x87RoundPack(s, ua.e + ub.e, M, false, rm, fl);
+}
+
+fn x87CoreDiv(a: f80, b: f80, rm: u32, fl: *u32) f80 {
+    const ua = x87Decode(a);
+    const ub = x87Decode(b);
+    const s = ua.s != ub.s;
+    if (ua.m == 0) return x87ZeroSign(s);
+    var x: u128 = ua.m;
+    var d: u128 = ub.m;
+    var e: i32 = ua.e - ub.e;
+    const sx: u32 = @clz(ua.m);
+    const sd: u32 = @clz(ub.m);
+    x <<= @intCast(sx);
+    d <<= @intCast(sd);
+    e -= @as(i32, @intCast(sx));
+    e += @as(i32, @intCast(sd));
+    if (x < d) {
+        x <<= 1;
+        e -= 1;
+    }
+    // Generate 128 quotient bits: the top 64 form the significand and the
+    // low 64 the guard/round/sticky field.
+    var q: u128 = 0;
+    var i: u32 = 0;
+    while (i < 128) : (i += 1) {
+        q <<= 1;
+        if (x >= d) {
+            x -= d;
+            q |= 1;
+        }
+        x <<= 1;
+    }
+    if (x != 0) q |= 1;
+    return x87RoundPack(s, e - 127, q, false, rm, fl);
+}
+
+fn x87CoreExc(r: *Regs, fl: u32) void {
+    var x: u16 = 0;
+    if (fl & fpu.NX != 0) x |= X87_PE;
+    if (fl & fpu.UF != 0) x |= X87_UE;
+    if (fl & fpu.OF != 0) x |= X87_OE;
+    if (fl & fpu.DZ != 0) x |= X87_ZE;
+    if (fl & fpu.NV != 0) x |= X87_IE;
+    if (x != 0) x87Exc(r, x);
 }
 
 fn x87Bin(r: *Regs, a: f80, b: f80, op: X87Arith) f80 {
-    if (x87IsNan(a)) {
-        if (x87IsSnan(a)) x87Exc(r, X87_IE);
-        return x87Quiet(a);
-    }
-    if (x87IsNan(b)) {
-        if (x87IsSnan(b)) x87Exc(r, X87_IE);
-        return x87Quiet(b);
-    }
-    if (x87IsDenorm(a) or x87IsDenorm(b)) x87Exc(r, X87_DE);
-    const ainf = std.math.isInf(a);
-    const binf = std.math.isInf(b);
-    switch (op) {
-        .add => {
-            if (ainf and binf and (x87Sign(a) != x87Sign(b))) return x87Invalid(r);
-            if (!ainf and !binf and x87AddSubInexact(a, b)) x87Exc(r, X87_PE);
-            return x87Finish(r, a, b, a + b, false);
-        },
-        .sub => {
-            if (ainf and binf and (x87Sign(a) == x87Sign(b))) return x87Invalid(r);
-            if (!ainf and !binf and x87AddSubInexact(a, x87Neg(b))) x87Exc(r, X87_PE);
-            return x87Finish(r, a, b, a - b, false);
-        },
-        .mul => {
-            if ((ainf and b == 0) or (binf and a == 0)) return x87Invalid(r);
-            if (!ainf and !binf and x87MulInexact(a, b)) x87Exc(r, X87_PE);
-            return x87Finish(r, a, b, a * b, true);
-        },
-        .div => {
-            if (ainf and binf) return x87Invalid(r);
-            if (b == 0) {
-                if (a == 0) return x87Invalid(r);
-                x87Exc(r, X87_ZE);
-                return if (x87Sign(a) != x87Sign(b)) -std.math.inf(f80) else std.math.inf(f80);
+    if (x87IsSnan(a) or x87IsSnan(b)) x87Exc(r, X87_IE);
+    if (x87IsNan(a)) return x87Quiet(a);
+    if (x87IsNan(b)) return x87Quiet(b);
+    if ((x87IsDenorm(a) or x87IsDenorm(b)) and !(op == .div and b == 0))
+        x87Exc(r, X87_DE);
+    const rm = x87Rm(r);
+    var fl: u32 = 0;
+    const res: f80 = switch (op) {
+        .add, .sub => blk: {
+            const bb = if (op == .sub) x87Neg(b) else b;
+            const ainf = std.math.isInf(a);
+            const binf = std.math.isInf(bb);
+            if (ainf or binf) {
+                if (ainf and binf) {
+                    if (x87Sign(a) != x87Sign(bb)) break :blk x87Invalid(r);
+                    break :blk a;
+                }
+                break :blk if (ainf) a else bb;
             }
-            if (!ainf and !binf and x87DivInexact(a, b)) x87Exc(r, X87_PE);
-            return x87Finish(r, a, b, a / b, true);
+            break :blk x87CoreAdd(a, bb, rm, &fl);
         },
-    }
+        .mul => blk: {
+            const ainf = std.math.isInf(a);
+            const binf = std.math.isInf(b);
+            if ((ainf and b == 0) or (binf and a == 0)) break :blk x87Invalid(r);
+            if (ainf or binf) {
+                const s = x87Sign(a) != x87Sign(b);
+                break :blk x87InfSign(s);
+            }
+            break :blk x87CoreMul(a, b, rm, &fl);
+        },
+        .div => blk: {
+            const ainf = std.math.isInf(a);
+            const binf = std.math.isInf(b);
+            if (ainf and binf) break :blk x87Invalid(r);
+            if (binf) {
+                const s = x87Sign(a) != x87Sign(b);
+                break :blk x87ZeroSign(s);
+            }
+            if (ainf) {
+                const s = x87Sign(a) != x87Sign(b);
+                break :blk x87InfSign(s);
+            }
+            if (b == 0) {
+                if (a == 0) break :blk x87Invalid(r);
+                x87Exc(r, X87_ZE);
+                const s = x87Sign(a) != x87Sign(b);
+                break :blk x87InfSign(s);
+            }
+            break :blk x87CoreDiv(a, b, rm, &fl);
+        },
+    };
+    x87CoreExc(r, fl);
+    return res;
 }
 
 fn x87RoundEven(v: f80) f80 {

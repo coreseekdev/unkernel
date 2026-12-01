@@ -692,14 +692,17 @@ the abridged tag word; the harness starts with FNINIT state
 `test/x86-64-ssebench-x87.c` is a native-oracle fixture for arithmetic,
 conversions in all rounding modes, comparisons, stack/tag/overflow/
 underflow, env/BCD, FXTRACT/FPREM/FPREM1/FSCALE/FRNDINT/FSQRT and
-integer loads; native == interpreter == JIT. `tests.zig` adds a
-decode/execute regression covering one encoding per x87 family.
+integer loads, and `test/x86-64-ssebench-x87arith.c` exercises the
+add/sub/mul/div matrix in all four FCW.RC modes; native == interpreter ==
+JIT. `tests.zig` adds a decode/execute regression covering one encoding
+per x87 family and an exact-division case (the 1-ulp `1/(1/3)` result).
 
-**CPUID:** FPU stays **clear**. The remaining gaps are bit-exact
-transcendental finite-argument results, FCW.RC for arithmetic (results
-are round-to-nearest-even), f80 denormal arithmetic results (flushed to
-zero by the vendored soft-float), best-effort FIP/FDP and the 14-byte
-env format. These are documented in `.agents/x86_64-isa.md`.
+**CPUID:** FPU stays **clear**. The arithmetic core (add/sub/mul/div and
+the integer/reverse/pop forms) now matches the hardware oracle bit for
+bit in every FCW.RC mode, including f80 denormal results. The remaining
+gaps are bit-exact transcendental finite-argument results, best-effort
+FIP/FDP and the 14-byte env format. These are documented in
+`.agents/x86_64-isa.md`.
 
 ### Stage 4p: SSE3/SSSE3/SSE4.1/SSE4.2 completeness (2026-11-30)
 
@@ -1149,29 +1152,41 @@ packedfp/evex3 no longer normalize NaN bits. evexbcast loop: 99.57%
 compiled, B/A 0.550, Ir/guest 250.21 -> 32.56. No non-FP EVEX hand-backs
 remain; packed FP stays interpreted by policy.
 
+### Stage 4ap: packed conversion exactness (2026-12-01)
+
+`cvtLane` is the single lane implementation for the packed conversion
+forms (dq2ps, ps2dq, ttps2dq, pd2ps, ps2pd, pd2dq, ttpd2dq, qq2ps,
+qq2pd, ps2qq, pd2qq, udq2ps, udq2pd, ps2udq, pd2udq, dq2pd). It applies
+DAZ, the DE sticky bit only when the destination is floating point
+(float-to-integer never sets DE), the integer-indefinite invalid result,
+RC (MXCSR or embedded), SAE suppression and FTZ. f32<->f64 conversions
+use the x86 NaN rules (payload left-aligned or truncated, sNaN quieted)
+instead of the shared canonical qNaN. EVEX runs it per lane; the VEX
+path and the legacy SSE packed conversions call it too. `evex2Cvt`
+gained form 27, EVEX `VCVTDQ2PD` (pp=2, W0, 0F E6), which was
+undecoded. Scalar EVEX signed `VCVTSS/SD` conversions remain the
+documented gap.
+
+New oracle `test/x86-64-ssebench-cvt.c` (VEX/EVEX/legacy, 2,400 cases
+over RC/DAZ/FTZ with NaN/denormal/inf inputs) passes native ==
+interpreter == JIT. No JIT changes; conversions stay interpreted.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
-- **DE (input-denormal) sticky bit:** *done (Stage 4i)* with the x86-only
-  wrapper; fpu/A64 unchanged. DAZ/FTZ are handled in Stage 4j for the
-  scalar tier (packed remains unmodeled).
-- **NaN payloads:** the tier canonicalizes NaNs to 0x7fc00000; hardware
-  propagates the qNaN operand's payload (both orders) and quiets sNaN
-  payloads. Measured: only the payload bits differ for ADD/SUB/MUL/DIV/
-  SQRT; flags match. MIN/MAX results already use the second operand.
-  Fixing this touches every `fpu` arithmetic/conversion path (and every
-  packed op to be consistent), so it is a deliberate large change; the
-  denorm fixture canonicalizes payloads to keep the native oracle
-  meaningful.
+- **DE (input-denormal) sticky bit:** *done (Stage 4i/4ap)* with the
+  x86-only wrapper; fpu/A64 unchanged. DAZ/FTZ are handled in Stage 4j
+  for the scalar tier and Stage 4ap for the packed conversions.
+- **NaN payloads:** *done (Stage 4an/4ap).* Packed arithmetic propagates
+  the SRC1/SRC2 qNaN and quiets sNaN; f32<->f64 conversions left-align or
+  truncate the payload exactly. The shared `fpu` still canonicalizes, so
+  the override stays in the x86-only wrappers.
 - **COMISS/UCOMISS and CMPSS NaN flags:** *done (Stage 4j)* for the
   scalar tier.
-- **DAZ/FTZ:** *done for the scalar tier and narrow helper (Stage 4j)*;
-  packed remains unmodeled with the packed-float project.
-- **Packed-float flags/rounding/DAZ/FTZ:** the tier uses plain wasm
-  f32x4 (RNE, no MXCSR flags/RC/DAZ/FTZ) for ADDPS/...; hardware uses
-  MXCSR.RC/flags/modes. Exactness needs per-lane softfloat or a vector
-  softfloat path, which would erase the packed-float win. Decoded-tier
-  project.
+- **DAZ/FTZ:** *done for the scalar tier (Stage 4j), packed arithmetic
+  (Stage 4aj) and packed conversions (Stage 4ap).*
+- **Packed-float flags/rounding/DAZ/FTZ:** *done in the interpreter*
+  (Stage 4aj/4an); the JIT keeps packed FP out by exactness policy.
 
 ## 3. Decisions
 
