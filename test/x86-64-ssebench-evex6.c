@@ -54,7 +54,14 @@ __asm__(
 "  vmovdqu32 (%rsi,%rax), %xmm15{%k1}{z}\n"
 "  vpaddd %xmm12, %xmm15, %xmm15\n"
 "  vmovdqu32 %xmm15, 512(%rdi,%rax){%k1}\n"
-"  add $576, %rax\n"
+"  vpaddd (%rsi,%rax){1to16}, %zmm1, %zmm16\n"
+"  vmovdqu32 %zmm16, 576(%rdi,%rax)\n"
+"  vpbroadcastd %xmm1, %zmm17\n"
+"  vmovdqu32 %zmm17, 640(%rdi,%rax)\n"
+"  vpcmpud $2, (%rsi,%rax){1to16}, %zmm16, %k3\n"
+"  vmovdqu8 (%rsi,%rax), %zmm19{%k3}{z}\n"
+"  vmovdqu8 %zmm19, 704(%rdi,%rax){%k3}\n"
+"  add $768, %rax\n"
 "  cmp %r9, %rax\n"
 "  jb .loop\n"
 ".done:\n"
@@ -80,7 +87,7 @@ int main(void) {
     uint64_t h = 0x9e3779b97f4a7c15ULL;
     for (int r = 0; r < ROUNDS; r++) {
         memset(out, 0, sizeof(out));
-        evex_loop(out, in, sizeof(out) - 576);
+        evex_loop(out, in, sizeof(out) - 768);
         for (int i = 0; i < 4096; i++) h = mix(h ^ out[i]);
     }
     printf("evex6-h=%016llx\n", (unsigned long long)h);
