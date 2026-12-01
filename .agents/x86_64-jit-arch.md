@@ -1063,6 +1063,19 @@ declaration for blocks that use only high registers or k. Extended
 compiled, Callgrind 258.04 -> 21.23 Ir/guest (12.2x), paired B/A
 0.158 (6.3x). evex2 97.9% compiled; AVX2 99.63%; 7-Zip 4G 635.9 MIPS.
 
+### Stage 4ai: EVEX FP-logical, permutes and VPTESTM (2026-12-01)
+
+Translated EVEX FP logical PS/PD (AND/ANDN/OR/XOR, exact), VPERMILPS/
+PD immediate/variable, VPERMD/Q/PS/PD (256/512), and VPTESTM/NM B/W/D/Q
+to k, with masking/merge/zero and broadcast. EVEX FP arithmetic, sqrt,
+FP compares and SAE/rounding stay in the interpreter: they set MXCSR
+flags and honor embedded rounding, so JIT translation would change the
+documented packed-float exactness. VPERMI2/T2, VSHUFF/VSHUFI, VALIGN,
+VINSERT/EXTRACT, compress/expand and VPMOV*2M remain. Extended loop:
+85.39M insns, 33.6 -> 250.7 MIPS (7.5x), 99.96% compiled, Callgrind
+266.41 -> 28.50 Ir/guest (9.35x), paired B/A 0.168 (5.95x). evex2
+97.9%; AVX2 99.63%; 7-Zip 4G 630.4 MIPS.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
