@@ -2208,6 +2208,104 @@ fn vecShiftBytes(v: Vec, off: u32) Vec {
 
 // ---- AVX/AVX2 scalar and packed floating point (Stage AVX-3) ----------------
 
+/// Exact packed F32 lane: RC, DAZ, DE, FTZ, and sticky flags, matching
+/// the scalar path. `op`: 0 add, 1 sub, 2 mul, 3 div, 4 min, 5 max, 6 sqrt.
+fn fp32LaneExact(r: *Regs, op: u8, ab: u32, bb: u32) u32 {
+    const daz = r.mxcsr & 0x40 != 0;
+    const a0 = dazF32(ab, r);
+    const b0 = dazF32(bb, r);
+    if (op == 4 or op == 5) {
+        if (!daz and (denormF32(ab) or denormF32(bb)) and
+            !nanF32(ab) and !nanF32(bb)) r.mxcsr |= 0x02;
+        const res = if (op == 4)
+            @as(u32, @bitCast(minx(@as(f32, @bitCast(a0)), @as(f32, @bitCast(b0)))))
+        else
+            @as(u32, @bitCast(maxx(@as(f32, @bitCast(a0)), @as(f32, @bitCast(b0)))));
+        if (nanF32(ab) or nanF32(bb)) r.mxcsr |= 0x01;
+        return res;
+    }
+    const den = if (op == 6) denormF32(bb) else (denormF32(ab) or denormF32(bb));
+    if (!daz and den and !(if (op == 6) nanF32(bb) else (nanF32(ab) or nanF32(bb))) and
+        !(op == 3 and (bb & 0x7fff_ffff) == 0)) r.mxcsr |= 0x02;
+    var f: u32 = 0;
+    const rm = mxcsrRm(r);
+    const res = switch (op) {
+        0 => fpu.F32.add(a0, b0, rm, &f),
+        1 => fpu.F32.sub(a0, b0, rm, &f),
+        2 => fpu.F32.mul(a0, b0, rm, &f),
+        3 => fpu.F32.div(a0, b0, rm, &f),
+        else => fpu.F32.sqrt(b0, rm, &f),
+    };
+    mxcsrFlags(r, f);
+    var out = res;
+    if (r.mxcsr & 0x8000 != 0 and denormF32(out)) {
+        out &= 0x8000_0000;
+        r.mxcsr |= 0x30;
+    }
+    return out;
+}
+
+fn fp64LaneExact(r: *Regs, op: u8, ab: u64, bb: u64) u64 {
+    const daz = r.mxcsr & 0x40 != 0;
+    const a0 = dazF64(ab, r);
+    const b0 = dazF64(bb, r);
+    if (op == 4 or op == 5) {
+        if (!daz and (denormF64(ab) or denormF64(bb)) and
+            !nanF64(ab) and !nanF64(bb)) r.mxcsr |= 0x02;
+        const res = if (op == 4)
+            @as(u64, @bitCast(minxD(@as(f64, @bitCast(a0)), @as(f64, @bitCast(b0)))))
+        else
+            @as(u64, @bitCast(maxxD(@as(f64, @bitCast(a0)), @as(f64, @bitCast(b0)))));
+        if (nanF64(ab) or nanF64(bb)) r.mxcsr |= 0x01;
+        return res;
+    }
+    const den = if (op == 6) denormF64(bb) else (denormF64(ab) or denormF64(bb));
+    if (!daz and den and !(if (op == 6) nanF64(bb) else (nanF64(ab) or nanF64(bb))) and
+        !(op == 3 and (bb << 1) == 0)) r.mxcsr |= 0x02;
+    var f: u32 = 0;
+    const rm = mxcsrRm(r);
+    const res = switch (op) {
+        0 => fpu.F64.add(a0, b0, rm, &f),
+        1 => fpu.F64.sub(a0, b0, rm, &f),
+        2 => fpu.F64.mul(a0, b0, rm, &f),
+        3 => fpu.F64.div(a0, b0, rm, &f),
+        else => fpu.F64.sqrt(b0, rm, &f),
+    };
+    mxcsrFlags(r, f);
+    var out = res;
+    if (r.mxcsr & 0x8000 != 0 and denormF64(out)) {
+        out &= 0x8000_0000_0000_0000;
+        r.mxcsr |= 0x30;
+    }
+    return out;
+}
+
+fn cmp32LaneExact(r: *Regs, pred: u8, ab: u32, bb: u32) bool {
+    const daz = r.mxcsr & 0x40 != 0;
+    const a0 = dazF32(ab, r);
+    const b0 = dazF32(bb, r);
+    if (!daz and (denormF32(ab) or denormF32(bb)) and !nanF32(ab) and !nanF32(bb))
+        r.mxcsr |= 0x02;
+    const p = pred & 7;
+    const sig = p == 1 or p == 2 or p == 5 or p == 6;
+    if (snanF32(ab) or snanF32(bb) or ((nanF32(ab) or nanF32(bb)) and sig))
+        r.mxcsr |= 0x01;
+    return cmpF32(pred, @bitCast(a0), @bitCast(b0));
+}
+
+fn cmp64LaneExact(r: *Regs, pred: u8, ab: u64, bb: u64) bool {
+    const daz = r.mxcsr & 0x40 != 0;
+    const a0 = dazF64(ab, r);
+    const b0 = dazF64(bb, r);
+    if (!daz and (denormF64(ab) or denormF64(bb)) and !nanF64(ab) and !nanF64(bb))
+        r.mxcsr |= 0x02;
+    const p = pred & 7;
+    const sig = p == 1 or p == 2 or p == 5 or p == 6;
+    if (snanF64(ab) or snanF64(bb) or ((nanF64(ab) or nanF64(bb)) and sig))
+        r.mxcsr |= 0x01;
+    return cmpF64(pred, @bitCast(a0), @bitCast(b0)) != 0;
+}
+
 fn vf32Op(op: u8, x: f32, y: f32) f32 {
     return switch (op) {
         0 => x + y,
@@ -2235,20 +2333,28 @@ fn vf64Op(op: u8, x: f64, y: f64) f64 {
     };
 }
 
-fn vf32Lane(op: u8, a: Vec, b: Vec) Vec {
-    const x = f32s(a);
-    const y = f32s(b);
-    var r: [4]f32 = undefined;
-    inline for (0..4) |i| r[i] = vf32Op(op, x[i], y[i]);
-    return fromF32s(r);
+fn vf32Lane(r: *Regs, op: u8, a: Vec, b: Vec) Vec {
+    const x = u32s(a);
+    const y = u32s(b);
+    var out: [4]u32 = undefined;
+    inline for (0..4) |i| {
+        out[i] = if (op <= 6)
+            fp32LaneExact(r, op, x[i], y[i])
+        else
+            @bitCast(vf32Op(op, @bitCast(x[i]), @bitCast(y[i])));
+    }
+    return fromU32s(out);
 }
 
-fn vf64Lane(op: u8, a: Vec, b: Vec) Vec {
-    const x = f64s(a);
-    const y = f64s(b);
-    var r: [2]f64 = undefined;
-    inline for (0..2) |i| r[i] = vf64Op(op, x[i], y[i]);
-    return fromF64s(r);
+fn vf64Lane(r: *Regs, op: u8, a: Vec, b: Vec) Vec {
+    var out: [2]u64 = undefined;
+    inline for (0..2) |i| {
+        out[i] = if (op <= 6)
+            fp64LaneExact(r, op, a[i], b[i])
+        else
+            @bitCast(vf64Op(op, @bitCast(a[i]), @bitCast(b[i])));
+    }
+    return out;
 }
 
 fn avxUnpck(sub: decode.Avx, a: Vec, b: Vec) Vec {
@@ -2268,27 +2374,30 @@ fn avxUnpck(sub: decode.Avx, a: Vec, b: Vec) Vec {
     };
 }
 
-fn dppsVec(a: Vec, b: Vec, imm: u8) Vec {
-    const x = f32s(a);
-    const y = f32s(b);
-    var t: [4]f32 = undefined;
-    inline for (0..4) |i| t[i] = if (imm & (@as(u8, 0x10) << @intCast(i)) != 0) x[i] * y[i] else 0;
-    const sum: f32 = (t[0] + t[1]) + (t[2] + t[3]);
-    var r: [4]f32 = undefined;
-    inline for (0..4) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) sum else 0;
-    return fromF32s(r);
+fn dppsVec(r: *Regs, a: Vec, b: Vec, imm: u8) Vec {
+    const x = u32s(a);
+    const y = u32s(b);
+    var t: [4]u32 = .{ 0, 0, 0, 0 };
+    inline for (0..4) |i| {
+        if (imm & (@as(u8, 0x10) << @intCast(i)) != 0)
+            t[i] = fp32LaneExact(r, 2, x[i], y[i]);
+    }
+    const s0 = fp32LaneExact(r, 0, t[0], t[1]);
+    const s1 = fp32LaneExact(r, 0, t[2], t[3]);
+    const sum = fp32LaneExact(r, 0, s0, s1);
+    var out: [4]u32 = undefined;
+    inline for (0..4) |i| out[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) sum else 0;
+    return fromU32s(out);
 }
 
-fn dppdVec(a: Vec, b: Vec, imm: u8) Vec {
-    const x = f64s(a);
-    const y = f64s(b);
-    const t0: f64 = if (imm & 0x10 != 0) x[0] * y[0] else 0;
-    const t1: f64 = if (imm & 0x20 != 0) x[1] * y[1] else 0;
-    const sum = t0 + t1;
-    return fromF64s(.{
+fn dppdVec(r: *Regs, a: Vec, b: Vec, imm: u8) Vec {
+    const t0: u64 = if (imm & 0x10 != 0) fp64LaneExact(r, 2, a[0], b[0]) else 0;
+    const t1: u64 = if (imm & 0x20 != 0) fp64LaneExact(r, 2, a[1], b[1]) else 0;
+    const sum = fp64LaneExact(r, 0, t0, t1);
+    return .{
         if (imm & 1 != 0) sum else 0,
         if (imm & 2 != 0) sum else 0,
-    });
+    };
 }
 
 fn avxCmpBase(rel: u3, a: f64, b: f64) bool {
@@ -5272,12 +5381,30 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
         .vaddps, .vsubps, .vmulps, .vdivps => {
             const a = ymmGet(r, ins.vvvv);
             const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
-            const lo = psBin(sub, .{ a[0], a[1] }, .{ b[0], b[1] });
-            var out: Ymm = .{ lo[0], lo[1], 0, 0 };
+            const op: u8 = switch (sub) {
+                .vaddps => 0,
+                .vsubps => 1,
+                .vmulps => 2,
+                else => 3,
+            };
+            var out: Ymm = .{ 0, 0, 0, 0 };
+            const al = u32s(.{ a[0], a[1] });
+            const bl = u32s(.{ b[0], b[1] });
+            const r0 = fp32LaneExact(r, op, al[0], bl[0]);
+            const r1 = fp32LaneExact(r, op, al[1], bl[1]);
+            const r2 = fp32LaneExact(r, op, al[2], bl[2]);
+            const r3 = fp32LaneExact(r, op, al[3], bl[3]);
+            out[0] = @as(u64, r0) | (@as(u64, r1) << 32);
+            out[1] = @as(u64, r2) | (@as(u64, r3) << 32);
             if (hi) {
-                const h = psBin(sub, .{ a[2], a[3] }, .{ b[2], b[3] });
-                out[2] = h[0];
-                out[3] = h[1];
+                const ah = u32s(.{ a[2], a[3] });
+                const bh = u32s(.{ b[2], b[3] });
+                const h0 = fp32LaneExact(r, op, ah[0], bh[0]);
+                const h1 = fp32LaneExact(r, op, ah[1], bh[1]);
+                const h2 = fp32LaneExact(r, op, ah[2], bh[2]);
+                const h3 = fp32LaneExact(r, op, ah[3], bh[3]);
+                out[2] = @as(u64, h0) | (@as(u64, h1) << 32);
+                out[3] = @as(u64, h2) | (@as(u64, h3) << 32);
             }
             ymmPut(r, ins.reg, out, hi);
         },
@@ -5890,20 +6017,20 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
             var out: Ymm = .{ 0, 0, 0, 0 };
             if (pd) {
-                const lo = vf64Lane(fop, .{ a[0], a[1] }, .{ b[0], b[1] });
+                const lo = vf64Lane(s.r, fop, .{ a[0], a[1] }, .{ b[0], b[1] });
                 out[0] = lo[0];
                 out[1] = lo[1];
                 if (hi) {
-                    const h = vf64Lane(fop, .{ a[2], a[3] }, .{ b[2], b[3] });
+                    const h = vf64Lane(s.r, fop, .{ a[2], a[3] }, .{ b[2], b[3] });
                     out[2] = h[0];
                     out[3] = h[1];
                 }
             } else {
-                const lo = vf32Lane(fop, .{ a[0], a[1] }, .{ b[0], b[1] });
+                const lo = vf32Lane(s.r, fop, .{ a[0], a[1] }, .{ b[0], b[1] });
                 out[0] = lo[0];
                 out[1] = lo[1];
                 if (hi) {
-                    const h = vf32Lane(fop, .{ a[2], a[3] }, .{ b[2], b[3] });
+                    const h = vf32Lane(s.r, fop, .{ a[2], a[3] }, .{ b[2], b[3] });
                     out[2] = h[0];
                     out[3] = h[1];
                 }
@@ -6038,10 +6165,10 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
             const a = ymmGet(r, ins.vvvv);
             const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
             const imm: u8 = @truncate(ins.imm);
-            const lo = dppsVec(.{ a[0], a[1] }, .{ b[0], b[1] }, imm);
+            const lo = dppsVec(s.r, .{ a[0], a[1] }, .{ b[0], b[1] }, imm);
             var out: Ymm = .{ lo[0], lo[1], 0, 0 };
             if (hi) {
-                const h = dppsVec(.{ a[2], a[3] }, .{ b[2], b[3] }, imm);
+                const h = dppsVec(s.r, .{ a[2], a[3] }, .{ b[2], b[3] }, imm);
                 out[2] = h[0];
                 out[3] = h[1];
             }
@@ -6050,7 +6177,7 @@ fn avxOp(s: St, ins: *const Insn) Error!Exit {
         .vdppd => {
             const a = ymmGet(r, ins.vvvv);
             const b = if (ins.mem) try avxReadMem(s, ins) else ymmGet(r, ins.rm);
-            const lo = dppdVec(.{ a[0], a[1] }, .{ b[0], b[1] }, @truncate(ins.imm));
+            const lo = dppdVec(s.r, .{ a[0], a[1] }, .{ b[0], b[1] }, @truncate(ins.imm));
             ymmPut(r, ins.reg, .{ lo[0], lo[1], 0, 0 }, false);
         },
         .vcvtsi2f => {
@@ -7243,50 +7370,48 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
             dst.* = fromU16s(.{ a[imm & 3], a[(imm >> 2) & 3], a[(imm >> 4) & 3], a[(imm >> 6) & 3], 0, 0, 0, 0 });
         },
         .addps, .subps, .mulps, .divps, .minps, .maxps, .sqrtps, .cmpps => {
-            const a = f32s(dst.*);
-            const b = f32s(try sseSrc(s, ins));
+            const ab = u32s(dst.*);
+            const bb = u32s(try sseSrc(s, ins));
+            const op: u8 = switch (ins.sse) {
+                .addps => 0,
+                .subps => 1,
+                .mulps => 2,
+                .divps => 3,
+                .minps => 4,
+                .maxps => 5,
+                else => 6,
+            };
             if (ins.sse == .cmpps) {
                 var rb: [4]u32 = undefined;
-                inline for (0..4) |i| rb[i] = if (cmpF32(imm, a[i], b[i])) 0xffff_ffff else 0;
+                inline for (0..4) |i| rb[i] = if (cmp32LaneExact(s.r, imm, ab[i], bb[i])) 0xffff_ffff else 0;
                 dst.* = fromU32s(rb);
                 return .next;
             }
-            var r: [4]f32 = undefined;
-            inline for (0..4) |i| {
-                r[i] = switch (ins.sse) {
-                    .addps => a[i] + b[i],
-                    .subps => a[i] - b[i],
-                    .mulps => a[i] * b[i],
-                    .divps => a[i] / b[i],
-                    .minps => minx(a[i], b[i]),
-                    .maxps => maxx(a[i], b[i]),
-                    else => @sqrt(b[i]),
-                };
-            }
-            dst.* = fromF32s(r);
+            var r: [4]u32 = undefined;
+            inline for (0..4) |i| r[i] = fp32LaneExact(s.r, op, ab[i], bb[i]);
+            dst.* = fromU32s(r);
         },
         .addpd, .subpd, .mulpd, .divpd, .minpd, .maxpd, .sqrtpd, .cmppd => {
-            const a = f64s(dst.*);
-            const b = f64s(try sseSrc(s, ins));
+            const ab = dst.*;
+            const bb = try sseSrc(s, ins);
+            const op: u8 = switch (ins.sse) {
+                .addpd => 0,
+                .subpd => 1,
+                .mulpd => 2,
+                .divpd => 3,
+                .minpd => 4,
+                .maxpd => 5,
+                else => 6,
+            };
             if (ins.sse == .cmppd) {
                 var rb: [2]u64 = undefined;
-                inline for (0..2) |i| rb[i] = if (cmpF64(imm, a[i], b[i]) != 0) 0xffff_ffff_ffff_ffff else 0;
+                inline for (0..2) |i| rb[i] = if (cmp64LaneExact(s.r, imm, ab[i], bb[i])) ~@as(u64, 0) else 0;
                 dst.* = rb;
                 return .next;
             }
-            var r: [2]f64 = undefined;
-            inline for (0..2) |i| {
-                r[i] = switch (ins.sse) {
-                    .addpd => a[i] + b[i],
-                    .subpd => a[i] - b[i],
-                    .mulpd => a[i] * b[i],
-                    .divpd => a[i] / b[i],
-                    .minpd => minxD(a[i], b[i]),
-                    .maxpd => maxxD(a[i], b[i]),
-                    else => @sqrt(b[i]),
-                };
-            }
-            dst.* = fromF64s(r);
+            var r: [2]u64 = undefined;
+            inline for (0..2) |i| r[i] = fp64LaneExact(s.r, op, ab[i], bb[i]);
+            dst.* = r;
         },
         .addss, .subss, .mulss, .divss, .minss, .maxss, .sqrtss, .cmpss => {
             const a = f32s(dst.*);
@@ -7736,29 +7861,8 @@ fn sseOp(s: St, ins: *const Insn) Error!Exit {
             }
             dst.* = fromU16s(r);
         },
-        .dpps => {
-            const b = f32s(try sseSrc(s, ins));
-            const a = f32s(dst.*);
-            var t: [4]f32 = undefined;
-            inline for (0..4) |i| {
-                t[i] = if (imm & (@as(u8, 0x10) << @intCast(i)) != 0) a[i] * b[i] else 0;
-            }
-            const sum: f32 = (t[0] + t[1]) + (t[2] + t[3]);
-            var r: [4]f32 = undefined;
-            inline for (0..4) |i| r[i] = if (imm & (@as(u8, 1) << @intCast(i)) != 0) sum else 0;
-            dst.* = fromF32s(r);
-        },
-        .dppd => {
-            const b = f64s(try sseSrc(s, ins));
-            const a = f64s(dst.*);
-            const t0: f64 = if (imm & 0x10 != 0) a[0] * b[0] else 0;
-            const t1: f64 = if (imm & 0x20 != 0) a[1] * b[1] else 0;
-            const sum = t0 + t1;
-            dst.* = fromF64s(.{
-                if (imm & 1 != 0) sum else 0,
-                if (imm & 2 != 0) sum else 0,
-            });
-        },
+        .dpps => dst.* = dppsVec(s.r, dst.*, try sseSrc(s, ins), imm),
+        .dppd => dst.* = dppdVec(s.r, dst.*, try sseSrc(s, ins), imm),
         .pminsb, .pminsd, .pminuw, .pminud, .pmaxsb, .pmaxsd, .pmaxuw, .pmaxud => {
             dst.* = packMinMax(ins.sse, dst.*, try sseSrc(s, ins));
         },
