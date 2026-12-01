@@ -57,6 +57,10 @@ __asm__(
 "  vpackuswb %ymm2, %ymm1, %ymm0\n  vmovdqu64 %ymm0, 1824(%r8)\n"
 "  vpsadbw %xmm2, %xmm1, %xmm0\n  vmovdqu64 %xmm0, 1856(%r8)\n"
 "  vfpclassps $0x0f, %ymm1, %k2\n  kmovq %k2, %rax\n  mov %rax, 1872(%r8)\n"
+"  /* VDBPSADBW (imm-selected byte SAD) */\n"
+"  vdbpsadbw $0x1b, %zmm2, %zmm1, %zmm0\n  vmovdqu64 %zmm0, 1888(%r8)\n"
+"  vdbpsadbw $0xe4, %zmm2, %zmm1, %zmm0{%k1}{z}\n  vmovdqu64 %zmm0, 1952(%r8)\n"
+"  vdbpsadbw $0x4e, %ymm2, %ymm1, %ymm0\n  vmovdqu64 %ymm0, 2016(%r8)\n"
 "  vzeroupper\n"
 "  ret\n.size evex_int3,.-evex_int3\n"
 );
@@ -64,7 +68,7 @@ __asm__(
 extern void evex_int3(uint8_t *out, const uint8_t *in);
 
 static uint8_t in[256] __attribute__((aligned(64)));
-static uint8_t out[1920] __attribute__((aligned(64)));
+static uint8_t out[2048] __attribute__((aligned(64)));
 
 static uint64_t mix(uint64_t x) {
     x ^= x >> 33;

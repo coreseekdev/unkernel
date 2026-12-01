@@ -1119,6 +1119,22 @@ evexint2/evexint3/evexmov2/evexrange. Loop measurements: evexint2
 48.77; capped 7-Zip 630.9 MIPS at 100%. Still out: gather/scatter,
 VPDPBUSD, VPERMI2 aliasing and packed FP.
 
+### Stage 4am: EVEX gather/scatter and last non-FP gaps (2026-12-01)
+
+Translated VPGATHERDD/DQ/QD/QQ and VPSCATTERDD/DQ/QD/QQ at 128/256/512
+with VSIB scale/disp, per-element mask-bit clearing, merge semantics,
+destination zeroing above the gathered count, and fault suppression. A
+no-state-change pre-check pass uses tlbRead/tlbWriteCheck; any miss,
+page-straddle or code page hands back so the interpreter produces the
+precise partial state/fault. Also translated the VPERMI2/T2 aliasing
+encodings via the l_vtmp7..10 destination snapshot, VBLENDM (PS/PD/D/Q/
+B/W, broadcast), and VDBPSADBW. Interpreter fix: gather zeroes bytes
+above the gathered count (QD was leaving old bytes). New oracle
+evexgather (single run 98.3% compiled). Loop: 99.36% compiled, B/A
+0.498, Ir/guest 250.09 -> 52.93. 7-Zip 4G A/B shows no regression
+(~600-640 vs ~560-590 MIPS, 100% compiled). Remaining: packed FP and
+the VPBROADCASTB/W + k-broadcast forms.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*

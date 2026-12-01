@@ -4824,7 +4824,13 @@ fn evex2GatherScatter(s: St, ins: *const Insn, scatter: bool) Error!Exit {
         mask &= ~bit;
         if (mask_reg != 0) s.r.k[mask_reg] = mask;
     }
-    if (!scatter) zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    if (!scatter) {
+        // The destination register is zeroed above the gathered element
+        // count, even when that count is narrower than VL (VPGATHERQD).
+        var z = n;
+        while (z < 64 / data_e) : (z += 1) lanePut(&out, z, data_e, 0);
+        zmmPut(s.r, dst, out);
+    }
     return .next;
 }
 
