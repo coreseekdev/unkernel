@@ -1104,6 +1104,21 @@ Aliasing destination/table encodings and the remaining non-FP groups
 (shift/ternlog/abs/sat/madd/gather/scatter/conflict/lzcnt/fpclass/
 range/narrowing) still hand back.
 
+### Stage 4al: EVEX shifts, ternlog, masks, narrowing (2026-12-01)
+
+Translated VFPCLASSPS/PD (DAZ-aware), VPCONFLICTD/Q, VPLZCNTD/Q,
+VRANGEPS/PD + scalar (normal path exact; hands back on NaN/denormal
+because MXCSR IE/DE are not modelled), immediate/register/variable
+shifts and rotates, VPTERNLOG, VPABS, saturating add/sub, VPMADDWD,
+VPMADDUBSW, VPSADBW, VPSHUFD, the byte/word bin/pack/unpack/align/shuf
+group, and VPMOV narrowing/extending families with exact memory sizes.
+Fixed the interpreter's byte-narrowing disp8*N tuple. New oracles
+evexint2/evexint3/evexmov2/evexrange. Loop measurements: evexint2
+99.88% compiled, B/A 0.357, Ir/guest 277.03 -> 41.68; evexint3
+99.72%, 0.432, 279.03 -> 35.46; evexmov2 99.82%, 0.373, 275.21 ->
+48.77; capped 7-Zip 630.9 MIPS at 100%. Still out: gather/scatter,
+VPDPBUSD, VPERMI2 aliasing and packed FP.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
