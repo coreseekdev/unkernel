@@ -49,6 +49,14 @@ export fn kwh_buf(len: usize) ?[*]u8 {
     return if (len <= scratch.len) &scratch else null;
 }
 
+/// Diagnostic CPUID feature mask: bit0 hides AVX/AVX2/FMA, bit1 hides
+/// AVX-512. Applied through kw_set_isa before the guest runs; default 0
+/// advertises the implemented set. Test-harness only (not guest ABI).
+var isa_mask: u64 = 0;
+export fn kwh_isa(n: u64) void {
+    isa_mask = n;
+}
+
 export fn kwh_run(elf_len: usize, args_len: usize, flags: u32) i32 {
     if (phys) |p| @memset(p[0..phys_used], 0) else {
         const pages = phys_size / 65536;
@@ -70,6 +78,7 @@ export fn kwh_run(elf_len: usize, args_len: usize, flags: u32) i32 {
         .stats = flags & 1 != 0,
         .verbose = flags & 2 != 0,
     }, phys.?, &cpu_block);
+    _ = kw.kw_set_isa(m.cpu, isa_mask);
     m.load(scratch[0..elf_len], argv[0..argc], &.{ "HOME=/", "PATH=/bin", "TERM=dumb" }) catch |e| {
         hostWrite(2, @errorName(e));
         hostWrite(2, ": cannot load guest\n");

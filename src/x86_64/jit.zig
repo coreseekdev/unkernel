@@ -659,6 +659,8 @@ const l_vtmp = l_ymm0 + n_xmm;
 const l_vtmp2 = l_vtmp + 1;
 const l_vtmp3 = l_vtmp2 + 1;
 const l_vtmp4 = l_vtmp3 + 1;
+const l_vtmp5 = l_vtmp4 + 1;
+const l_vtmp6 = l_vtmp5 + 1;
 const l_idx = 36; // i32
 const n_i64_locals = 32; // locals 4..35
 
@@ -1059,10 +1061,17 @@ fn getReg(e: *Emit, r: u4, sz: u8, rex: bool) void {
     }
 }
 
+/// While emitting the upper 128-bit half of a 256-bit VEX instruction,
+/// `xmmLocal` addresses the ymm_hi v128 locals instead of the XMM locals.
+/// Reset to false outside that emission.
+var lane_hi: bool = false;
+
 /// XMM0..15 live in v128 locals 37..52; the memory image is
-/// Regs.xmm[16][2]u64 (16 bytes per register).
+/// Regs.xmm[16][2]u64 (16 bytes per register). In high-lane mode the same
+/// index names the ymm_hi local.
 inline fn xmmLocal(i: u4) u32 {
-    return @as(u32, l_xmm0) + @as(u32, i);
+    const base: u32 = if (lane_hi) l_ymm0 else l_xmm0;
+    return base + @as(u32, i);
 }
 
 inline fn xmmOff(i: u4) u64 {
@@ -1278,12 +1287,6 @@ pub fn supported(ins: *const Insn) bool {
                 .vmovdqu_store,
                 .vmovdqa_load,
                 .vmovdqa_store,
-                .vpxor,
-                .vpand,
-                .vpor,
-                .vandps,
-                .vorps,
-                .vxorps,
                 .vpaddb,
                 .vpaddw,
                 .vpaddd,
@@ -1292,7 +1295,6 @@ pub fn supported(ins: *const Insn) bool {
                 .vpsubw,
                 .vpsubd,
                 .vpsubq,
-                .vpcmpeqd,
                 .vpshufb,
                 .vpshufd,
                 .vperm2i128,
@@ -1302,6 +1304,135 @@ pub fn supported(ins: *const Insn) bool {
                 .vextracti128,
                 .vbroadcastss,
                 .vpbroadcastb,
+                .vpand,
+                .vpor,
+                .vpxor,
+                .vpandn,
+                .vandps,
+                .vandnps,
+                .vorps,
+                .vxorps,
+                .vpaddsb,
+                .vpaddsw,
+                .vpaddusb,
+                .vpaddusw,
+                .vpsubsb,
+                .vpsubsw,
+                .vpsubusb,
+                .vpsubusw,
+                .vpcmpeqb,
+                .vpcmpeqw,
+                .vpcmpeqd,
+                .vpcmpeqq,
+                .vpcmpgtb,
+                .vpcmpgtw,
+                .vpcmpgtd,
+                .vpcmpgtq,
+                .vpminub,
+                .vpminsb,
+                .vpminsw,
+                .vpminuw,
+                .vpminsd,
+                .vpminud,
+                .vpmaxub,
+                .vpmaxsb,
+                .vpmaxsw,
+                .vpmaxuw,
+                .vpmaxsd,
+                .vpmaxud,
+                .vpavgb,
+                .vpavgw,
+                .vpmullw,
+                .vpmulld,
+                .vpmuludq,
+                .vpmuldq,
+                .vpmaddwd,
+                .vpmaddubsw,
+                .vpabsb,
+                .vpabsw,
+                .vpabsd,
+                .vpacksswb,
+                .vpackuswb,
+                .vpackssdw,
+                .vpackusdw,
+                .vpunpcklbw,
+                .vpunpckhbw,
+                .vpunpcklwd,
+                .vpunpckhwd,
+                .vpunpckldq,
+                .vpunpckhdq,
+                .vpunpcklqdq,
+                .vpunpckhqdq,
+                .vpsllw,
+                .vpsrlw,
+                .vpsraw,
+                .vpslld,
+                .vpsrld,
+                .vpsrad,
+                .vpsllq,
+                .vpsrlq,
+                .vpslldq,
+                .vpsrldq,
+                .vpbroadcastw,
+                .vpbroadcastd,
+                .vpbroadcastq,
+                .vbroadcastsd,
+                .vbroadcastf128,
+                .vbroadcasti128,
+                .vblendps,
+                .vblendpd,
+                .vpblendd,
+                .vpblendvb,
+                .vblendvps,
+                .vblendvpd,
+                .vshufpd,
+                .vpermilps,
+                .vpermilpd,
+                .vpermq,
+                .vpermpd,
+                .vperm2f128,
+                .vmovntps,
+                .vmovntpd,
+                .vmovntdq,
+                .vmovntdqa,
+                .vptest,
+                .vpmovmskb,
+                .vpmovsxbw,
+                .vpmovsxbd,
+                .vpmovsxbq,
+                .vpmovsxwd,
+                .vpmovsxwq,
+                .vpmovsxdq,
+                .vpmovzxbw,
+                .vpmovzxbd,
+                .vpmovzxbq,
+                .vpmovzxwd,
+                .vpmovzxwq,
+                .vpmovzxdq,
+                .vpermd,
+                .vpermps,
+                .vpmulhw,
+                .vpmulhuw,
+                .vpmulhrsw,
+                .vpsadbw,
+                .vpshufhw,
+                .vpshuflw,
+                .vpalignr,
+                .vpblendw,
+                .vphaddw,
+                .vphaddd,
+                .vphaddsw,
+                .vphsubw,
+                .vphsubd,
+                .vphsubsw,
+                .vpsignb,
+                .vpsignw,
+                .vpsignd,
+                .vaddps,
+                .vsubps,
+                .vmulps,
+                .vdivps,
+                .vshufps,
                 => true,
                 else => false,
             };
@@ -2165,6 +2296,21 @@ fn emitSseBinary(e: *Emit, ins: *const Insn, pc: u64, next: u64, sub: u32) void 
     e.set(xmmLocal(ins.reg));
 }
 
+/// SSE ANDNPS/ANDNPD: dst = ~dst & src. Wasm `v128.andnot` is a & ~b, so
+/// push the source first and the destination second.
+fn emitSseAndn(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.get(xmmLocal(ins.reg));
+    e.op(0xfd);
+    e.uleb(0x4f);
+    e.set(xmmLocal(ins.reg));
+}
+
 fn emitSseShuffle(e: *Emit, ins: *const Insn, pc: u64, next: u64, mask: [16]u8) void {
     e.get(xmmLocal(ins.reg));
     if (ins.mem) {
@@ -2901,23 +3047,43 @@ fn emitSsePalignr(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         return;
     }
     var mask: [16]u8 = undefined;
-    inline for (0..16) |i| {
-        const k = @as(u16, imm) + i;
-        mask[i] = if (k < 16) @intCast(16 + k) else @intCast(k - 16);
+    if (imm >= 32) {
+        e.simd(0x0c);
+        e.ops(&zero16);
+        e.set(xmmLocal(ins.reg));
+        return;
     }
-    const src_local = if (ins.mem) blk: {
-        emitEa(e, ins, next, true);
-        e.set(l_va);
-        tlbRead(e, pc, 16);
-        memLoad128(e);
-        e.set(l_vtmp);
-        break :blk l_vtmp;
-    } else xmmLocal(ins.rm);
-    e.get(xmmLocal(ins.reg));
-    e.get(src_local);
-    e.simd(0x0d);
-    e.ops(&mask);
-    e.set(xmmLocal(ins.reg));
+    if (imm < 16) {
+        inline for (0..16) |i| {
+            const k = @as(u16, imm) + i;
+            mask[i] = if (k < 16) @intCast(16 + k) else @intCast(k - 16);
+        }
+        const src_local = if (ins.mem) blk: {
+            emitEa(e, ins, next, true);
+            e.set(l_va);
+            tlbRead(e, pc, 16);
+            memLoad128(e);
+            e.set(l_vtmp);
+            break :blk l_vtmp;
+        } else xmmLocal(ins.rm);
+        e.get(xmmLocal(ins.reg));
+        e.get(src_local);
+        e.simd(0x0d);
+        e.ops(&mask);
+        e.set(xmmLocal(ins.reg));
+    } else {
+        // imm 16..31: result is dst shifted right by (imm-16), zero-filled.
+        inline for (0..16) |i| {
+            const k = imm - 16 + i;
+            mask[i] = if (k < 16) @intCast(k) else 16;
+        }
+        e.get(xmmLocal(ins.reg));
+        e.simd(0x0c);
+        e.ops(&zero16);
+        e.simd(0x0d);
+        e.ops(&mask);
+        e.set(xmmLocal(ins.reg));
+    }
 }
 
 fn emitSsePmuldq(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
@@ -3112,6 +3278,32 @@ fn avxStoreRm(e: *Emit, ins: *const Insn, pc: u64, next: u64, hi: bool, lo: u32,
 
 /// Lane-wise binary op: dst = vvvv OP r/m, with an exact upper-zero for
 /// VEX.128. `op` is the wasm SIMD subopcode.
+/// Lane-wise binary op with the operand order reversed for wasm's
+/// `v128.andnot` (which is a & ~b, while x86 ANDN is ~a & b).
+fn emitAvxLaneBinSwap(e: *Emit, ins: *const Insn, pc: u64, next: u64, op: u32) void {
+    const hi = ins.vex_l;
+    const dst = ins.reg;
+    var b_lo: u32 = xmmLocal(ins.rm);
+    var b_hi: u32 = ymmLocal(ins.rm);
+    if (ins.mem) {
+        avxRmLocals(e, ins, pc, next, hi, l_vtmp, l_vtmp2, false);
+        b_lo = l_vtmp;
+        b_hi = l_vtmp2;
+    }
+    e.get(b_lo);
+    e.get(xmmLocal(ins.vvvv));
+    e.op(0xfd);
+    e.uleb(op);
+    e.set(xmmLocal(dst));
+    if (hi) {
+        e.get(b_hi);
+        e.get(ymmLocal(ins.vvvv));
+        e.op(0xfd);
+        e.uleb(op);
+        e.set(ymmLocal(dst));
+    } else zeroV128Local(e, ymmLocal(dst));
+}
+
 fn emitAvxLaneBin(e: *Emit, ins: *const Insn, pc: u64, next: u64, op: u32) void {
     const hi = ins.vex_l;
     const dst = ins.reg;
@@ -3147,6 +3339,719 @@ fn avxSwizzle(e: *Emit) void {
 }
 
 /// VPShufB: dst = vvvv shuffled by the r/m byte indices, per 128-bit lane.
+/// Load the low 64 bits of the r/m shift-count operand into l_idx (i32).
+fn avxShiftCount(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+    } else e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0x1d); // i64x2.extract_lane
+    e.uleb(0);
+    e.op(W.i32_wrap);
+    e.set(l_idx);
+}
+
+/// Clamp an immediate shift to x86 semantics: count >= width clears the
+/// lane (logical) or fills it with the sign (arithmetic). Wasm shifts
+/// mask the count modulo the width, so the >=width case is special.
+fn avxShiftLaneImm(e: *Emit, data: u32, dst: u32, width: u8, sub: u32, sar_sub: u32, sar: bool, imm: u8) void {
+    const cnt = imm & 0x7f;
+    if (cnt >= width) {
+        if (sar) {
+            e.get(data);
+            e.k32(@intCast(width - 1));
+            e.op(0xfd);
+            e.uleb(sar_sub);
+        } else {
+            e.op(0xfd);
+            e.uleb(0x0c);
+            e.ops(&zero16);
+        }
+    } else {
+        e.get(data);
+        e.k32(cnt);
+        e.op(0xfd);
+        e.uleb(if (sar) sar_sub else sub);
+    }
+    e.set(dst);
+}
+
+/// Runtime-count shift: l_idx holds the count. Use a wasm if/else so a
+/// count >= width clears (logical) or sign-fills (arithmetic).
+fn avxShiftLaneVar(e: *Emit, data: u32, dst: u32, width: u8, sub: u32, sar_sub: u32, sar: bool) void {
+    e.get(l_idx);
+    e.k32(width);
+    e.op(0x4f); // i32.ge_u
+    e.open(0x04, W.v128_t);
+    if (sar) {
+        e.get(data);
+        e.k32(@intCast(width - 1));
+        e.op(0xfd);
+        e.uleb(sar_sub);
+    } else {
+        e.op(0xfd);
+        e.uleb(0x0c);
+        e.ops(&zero16);
+    }
+    e.op(0x05); // else
+    e.get(data);
+    e.get(l_idx);
+    e.op(0xfd);
+    e.uleb(if (sar) sar_sub else sub);
+    e.close();
+    e.set(dst);
+}
+
+fn avxByteShiftLane(e: *Emit, src: u32, dst: u32, left: bool, imm: u8) void {
+    if (imm >= 16) {
+        zeroV128Local(e, dst);
+        return;
+    }
+    var mask: [16]u8 = undefined;
+    for (0..16) |i| {
+        mask[i] = if (left)
+            (if (i >= imm) @as(u8, @intCast(i - imm)) else 16)
+        else
+            (if (i + imm < 16) @as(u8, @intCast(i + imm)) else 16);
+    }
+    e.get(src);
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&mask);
+    e.set(dst);
+}
+
+fn emitAvxShift(e: *Emit, ins: *const Insn, pc: u64, next: u64, width: u8, sub: u32, sar_sub: u32, sar: bool) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    if (ins.form == 1) {
+        // Immediate: destination is VEX.vvvv, source is r/m.
+        avxShiftLaneImm(e, bp.lo, xmmLocal(ins.vvvv), width, sub, sar_sub, sar, @truncate(ins.imm));
+        if (hi) {
+            avxShiftLaneImm(e, bp.hi, ymmLocal(ins.vvvv), width, sub, sar_sub, sar, @truncate(ins.imm));
+        } else zeroV128Local(e, ymmLocal(ins.vvvv));
+    } else {
+        avxShiftCount(e, ins, pc, next);
+        avxShiftLaneVar(e, xmmLocal(ins.vvvv), xmmLocal(ins.reg), width, sub, sar_sub, sar);
+        if (hi) {
+            avxShiftLaneVar(e, ymmLocal(ins.vvvv), ymmLocal(ins.reg), width, sub, sar_sub, sar);
+        } else zeroV128Local(e, ymmLocal(ins.reg));
+    }
+}
+
+fn emitAvxByteShift(e: *Emit, ins: *const Insn, pc: u64, next: u64, left: bool) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    const imm: u8 = @truncate(ins.imm);
+    avxByteShiftLane(e, bp.lo, xmmLocal(ins.vvvv), left, imm);
+    if (hi) {
+        avxByteShiftLane(e, bp.hi, ymmLocal(ins.vvvv), left, imm);
+    } else zeroV128Local(e, ymmLocal(ins.vvvv));
+}
+
+fn avxConst(e: *Emit, bytes: [16]u8) void {
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&bytes);
+}
+
+/// x86-style blend: choose `b` where `mask` is all ones, `a` elsewhere.
+/// Wasm `v128.bitselect` is (a & c) | (b & ~c), i.e. it chooses its first
+/// operand where the mask is set, so push b before a.
+fn avxBitselect(e: *Emit, a: u32, b: u32, mask: [16]u8, dst: u32) void {
+    e.get(b);
+    e.get(a);
+    avxConst(e, mask);
+    e.op(0xfd);
+    e.uleb(0x52); // v128.bitselect(a=b, b=a, c=mask)
+    e.set(dst);
+}
+
+fn avxSplatRm(e: *Emit, ins: *const Insn, pc: u64, next: u64, elem: u8, splat: u32, hi: bool) void {
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, elem);
+        memLoad(e, elem);
+        if (elem != 8) e.op(W.i32_wrap);
+    } else {
+        e.get(xmmLocal(ins.rm));
+        e.op(0xfd);
+        e.uleb(switch (elem) {
+            2 => 0x19, // i16x8.extract_lane_u
+            4 => 0x1b, // i32x4.extract_lane
+            else => 0x1d, // i64x2.extract_lane
+        });
+        e.uleb(0);
+    }
+    e.op(0xfd);
+    e.uleb(splat);
+    e.set(l_vtmp3);
+    e.get(l_vtmp3);
+    e.set(xmmLocal(ins.reg));
+    if (hi) {
+        e.get(l_vtmp3);
+        e.set(ymmLocal(ins.reg));
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn avxBcast128(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    emitEa(e, ins, next, true);
+    e.set(l_va);
+    tlbRead(e, pc, 16);
+    memLoad128(e);
+    e.set(l_vtmp3);
+    e.get(l_vtmp3);
+    e.set(xmmLocal(ins.reg));
+    e.get(l_vtmp3);
+    e.set(ymmLocal(ins.reg));
+}
+
+fn blendMaskDword(bits: u8) [16]u8 {
+    var m: [16]u8 = @splat(0);
+    for (0..4) |i| if (bits >> @intCast(i) & 1 != 0) {
+        for (0..4) |k| m[4 * i + k] = 0xff;
+    };
+    return m;
+}
+
+fn blendMaskQword(bits: u8) [16]u8 {
+    var m: [16]u8 = @splat(0);
+    for (0..2) |i| if (bits >> @intCast(i) & 1 != 0) {
+        for (0..8) |k| m[8 * i + k] = 0xff;
+    };
+    return m;
+}
+
+fn blendMaskWord(bits: u8) [16]u8 {
+    var m: [16]u8 = @splat(0);
+    for (0..8) |i| if (bits >> @intCast(i) & 1 != 0) {
+        m[2 * i] = 0xff;
+        m[2 * i + 1] = 0xff;
+    };
+    return m;
+}
+
+fn emitAvxBlendImm(e: *Emit, ins: *const Insn, pc: u64, next: u64, kind: u8) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    const imm: u8 = @truncate(ins.imm);
+    const m0: [16]u8 = switch (kind) {
+        0 => blendMaskDword(imm & 0x0f),
+        1 => blendMaskQword(imm & 0x03),
+        else => blendMaskWord(imm),
+    };
+    avxBitselect(e, xmmLocal(ins.vvvv), bp.lo, m0, xmmLocal(ins.reg));
+    if (hi) {
+        const m1: [16]u8 = switch (kind) {
+            0 => blendMaskDword((imm >> 4) & 0x0f),
+            1 => blendMaskQword((imm >> 2) & 0x03),
+            else => blendMaskWord(imm),
+        };
+        avxBitselect(e, ymmLocal(ins.vvvv), bp.hi, m1, ymmLocal(ins.reg));
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn avxExpandSignMask(e: *Emit, mask_local: u32, kind: u8) void {
+    e.get(mask_local);
+    avxConst(e, [_]u8{0} ** 16);
+    e.op(0xfd);
+    e.uleb(switch (kind) {
+        0 => 0x25, // i8x16.lt_s
+        1 => 0x39, // i32x4.lt_s
+        else => 0xd8, // i64x2.lt_s
+    });
+}
+
+fn emitAvxBlendVar(e: *Emit, ins: *const Insn, pc: u64, next: u64, kind: u8) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    const mr: u4 = @truncate((ins.imm >> 4) & 0xf);
+    e.get(bp.lo);
+    e.get(xmmLocal(ins.vvvv));
+    avxExpandSignMask(e, xmmLocal(mr), kind);
+    e.op(0xfd);
+    e.uleb(0x52);
+    e.set(xmmLocal(ins.reg));
+    if (hi) {
+        e.get(bp.hi);
+        e.get(ymmLocal(ins.vvvv));
+        avxExpandSignMask(e, ymmLocal(mr), kind);
+        e.op(0xfd);
+        e.uleb(0x52);
+        e.set(ymmLocal(ins.reg));
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn shufpdMask(bits: u8) [16]u8 {
+    // SHUFPD: result qword 0 selects src1[bit0], qword 1 selects src2[bit1].
+    var m: [16]u8 = undefined;
+    const b0: u8 = if (bits & 1 != 0) 8 else 0;
+    const b1: u8 = 16 + (if (bits & 2 != 0) @as(u8, 8) else 0);
+    for (0..8) |k| m[k] = b0 + @as(u8, @intCast(k));
+    for (0..8) |k| m[8 + k] = b1 + @as(u8, @intCast(k));
+    return m;
+}
+
+fn permilpsMask(imm: u8) [16]u8 {
+    var m: [16]u8 = undefined;
+    for (0..4) |i| {
+        const sel = (imm >> @intCast(2 * i)) & 3;
+        for (0..4) |k| m[4 * i + k] = @intCast(4 * sel + k);
+    }
+    return m;
+}
+
+fn permilpdMask(imm: u8) [16]u8 {
+    var m: [16]u8 = undefined;
+    for (0..2) |i| {
+        const sel = (imm >> @intCast(i)) & 1;
+        for (0..8) |k| m[8 * i + k] = @intCast(8 * sel + k);
+    }
+    return m;
+}
+
+fn avxSwizzleIndices(e: *Emit, ctrl: u32, elem: u8) void {
+    // Broadcast the low byte of each dword/qword to all its bytes.
+    const bmask: [16]u8 = if (elem == 4)
+        .{ 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12 }
+    else
+        .{ 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8 };
+    e.get(ctrl);
+    e.get(ctrl);
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&bmask);
+    // VPERMILPS uses control bits 1:0; VPERMILPD uses bit 1 (not bit 0).
+    const andv: [16]u8 = @splat(if (elem == 4) 0x03 else 0x02);
+    avxConst(e, andv);
+    e.op(0xfd);
+    e.uleb(0x4e); // and
+    e.k32(2); // *4 -> (PS sel)*4, (PD bit1)*8
+    e.op(0xfd);
+    e.uleb(0x6b); // i8x16.shl
+    const addv: [16]u8 = if (elem == 4)
+        .{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 }
+    else
+        .{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 };
+    avxConst(e, addv);
+    e.op(0xfd);
+    e.uleb(0x6e); // i8x16.add
+}
+
+fn avxPermilLane(e: *Emit, data: u32, ctrl: u32, dst: u32, is_pd: bool) void {
+    e.get(data);
+    avxSwizzleIndices(e, ctrl, if (is_pd) 8 else 4);
+    e.op(0xfd);
+    e.uleb(0x0e); // i8x16.swizzle
+    e.set(dst);
+}
+
+fn emitAvxPermilVar(e: *Emit, ins: *const Insn, pc: u64, next: u64, is_pd: bool) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    avxPermilLane(e, xmmLocal(ins.vvvv), bp.lo, xmmLocal(ins.reg), is_pd);
+    if (hi) {
+        avxPermilLane(e, ymmLocal(ins.vvvv), bp.hi, ymmLocal(ins.reg), is_pd);
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn emitAvxPmovmskb(e: *Emit, ins: *const Insn) void {
+    const hi = ins.vex_l;
+    e.get(xmmLocal(ins.rm));
+    e.op(0xfd);
+    e.uleb(0x64); // i8x16.bitmask
+    e.op(W.i64_ext_u);
+    e.set(l_t0);
+    if (hi) {
+        e.get(ymmLocal(ins.rm));
+        e.op(0xfd);
+        e.uleb(0x64);
+        e.op(W.i64_ext_u);
+        e.k64(16);
+        e.op(W.i64_shl);
+        e.get(l_t0);
+        e.op(W.i64_or);
+    } else e.get(l_t0);
+    setReg(e, ins.reg, 4, false);
+}
+
+fn emitAvxPtest(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const hi = ins.vex_l;
+    var b_lo: u32 = xmmLocal(ins.rm);
+    var b_hi: u32 = ymmLocal(ins.rm);
+    if (ins.mem) {
+        avxRmLocals(e, ins, pc, next, hi, l_vtmp, l_vtmp2, false);
+        b_lo = l_vtmp;
+        b_hi = l_vtmp2;
+    }
+    e.k64(0);
+    e.set(l_t0);
+    e.get(xmmLocal(ins.reg));
+    e.get(b_lo);
+    e.op(0xfd);
+    e.uleb(0x4e);
+    if (hi) {
+        e.get(ymmLocal(ins.reg));
+        e.get(b_hi);
+        e.op(0xfd);
+        e.uleb(0x4e);
+        e.op(0xfd);
+        e.uleb(0x50);
+    }
+    e.op(0xfd);
+    e.uleb(0x53);
+    e.op(W.i32_eqz);
+    flagOr(e, state.ZF);
+    e.get(xmmLocal(ins.reg));
+    e.op(0xfd);
+    e.uleb(0x4d);
+    e.get(b_lo);
+    e.op(0xfd);
+    e.uleb(0x4e);
+    if (hi) {
+        e.get(ymmLocal(ins.reg));
+        e.op(0xfd);
+        e.uleb(0x4d);
+        e.get(b_hi);
+        e.op(0xfd);
+        e.uleb(0x4e);
+        e.op(0xfd);
+        e.uleb(0x50);
+    }
+    e.op(0xfd);
+    e.uleb(0x53);
+    e.op(W.i32_eqz);
+    flagOr(e, state.CF);
+    updateFlags(e, arith_mask);
+}
+
+fn emitAvxPermQ(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const bp = avxRmPair(e, ins, pc, next, true);
+    const imm: u8 = @truncate(ins.imm);
+    var m_lo: [16]u8 = undefined;
+    var m_hi: [16]u8 = undefined;
+    for (0..2) |j| {
+        const q0 = (imm >> @intCast(2 * j)) & 3;
+        const q1 = (imm >> @intCast(2 * (j + 2))) & 3;
+        const base0: u8 = @intCast(8 * q0);
+        const base1: u8 = @intCast(8 * q1);
+        for (0..8) |k| m_lo[8 * j + k] = base0 + @as(u8, @intCast(k));
+        for (0..8) |k| m_hi[8 * j + k] = base1 + @as(u8, @intCast(k));
+    }
+    e.get(bp.lo);
+    e.get(bp.hi);
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&m_lo);
+    e.set(xmmLocal(ins.reg));
+    e.get(bp.lo);
+    e.get(bp.hi);
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&m_hi);
+    e.set(ymmLocal(ins.reg));
+}
+
+fn emitAvxShufpd(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    const imm: u8 = @truncate(ins.imm);
+    e.get(xmmLocal(ins.vvvv));
+    e.get(bp.lo);
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&shufpdMask(imm & 3));
+    e.set(xmmLocal(ins.reg));
+    if (hi) {
+        e.get(ymmLocal(ins.vvvv));
+        e.get(bp.hi);
+        e.op(0xfd);
+        e.uleb(0x0d);
+        e.ops(&shufpdMask((imm >> 2) & 3));
+        e.set(ymmLocal(ins.reg));
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn avxLoadExact(e: *Emit, ins: *const Insn, pc: u64, next: u64, total: u8, out: u32) void {
+    if (total == 16) {
+        emitEa(e, ins, next, true);
+        e.set(l_va);
+        tlbRead(e, pc, 16);
+        memLoad128(e);
+        e.set(out);
+        return;
+    }
+    emitEa(e, ins, next, true);
+    e.set(l_va);
+    tlbRead(e, pc, total);
+    memLoad(e, total);
+    e.set(l_t0);
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.get(l_t0);
+    e.op(0xfd);
+    e.uleb(0x1e); // i64x2.replace_lane
+    e.uleb(0);
+    e.set(out);
+}
+
+fn pmovApply(e: *Emit, src: u32, out: u32, seq: []const u32) void {
+    e.get(src);
+    for (seq) |sub| e.simd(sub);
+    e.set(out);
+}
+
+/// VPMOVSX*/VPMOVZX*: the 128-bit form reads `size` source bytes; the
+/// 256-bit form reads 2*size bytes and widens the upper half into the high
+/// result lane. Memory is read exactly (no over-read).
+fn emitAvxPmov(e: *Emit, ins: *const Insn, pc: u64, next: u64, size: u8, seq: []const u32) void {
+    const hi = ins.vex_l;
+    if (ins.mem) {
+        avxLoadExact(e, ins, pc, next, if (hi) size * 2 else size, l_vtmp);
+    } else {
+        e.get(xmmLocal(ins.rm));
+        e.set(l_vtmp);
+    }
+    pmovApply(e, l_vtmp, xmmLocal(ins.reg), seq);
+    if (hi) {
+        var mask: [16]u8 = undefined;
+        for (0..16) |i| mask[i] = if (i < size) @intCast(size + i) else 0;
+        e.get(l_vtmp);
+        e.get(l_vtmp);
+        e.op(0xfd);
+        e.uleb(0x0d);
+        e.ops(&mask);
+        e.set(l_vtmp2);
+        pmovApply(e, l_vtmp2, ymmLocal(ins.reg), seq);
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn avxBitselectV(e: *Emit, a: u32, b: u32, mask: u32, dst: u32) void {
+    e.get(b);
+    e.get(a);
+    e.get(mask);
+    e.op(0xfd);
+    e.uleb(0x52);
+    e.set(dst);
+}
+
+/// Build per-byte swizzle indices for VPERMD/VPERMPS: each output dword
+/// takes data dword (ctrl & 7), selected across the two 128-bit data
+/// halves. Leaves idx bytes in `idx` and the half-select mask in `mask`.
+fn avxDwordIdxAndMask(e: *Emit, ctrl: u32, idx: u32, mask: u32) void {
+    const bmask: [16]u8 = .{ 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12 };
+    e.get(ctrl);
+    e.get(ctrl);
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&bmask);
+    e.set(l_vtmp5);
+    // (idx & 3) * 4 + {0,1,2,3}
+    e.get(l_vtmp5);
+    const and3: [16]u8 = @splat(0x03);
+    avxConst(e, and3);
+    e.op(0xfd);
+    e.uleb(0x4e);
+    e.k32(2);
+    e.op(0xfd);
+    e.uleb(0x6b);
+    const addv: [16]u8 = .{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 };
+    avxConst(e, addv);
+    e.op(0xfd);
+    e.uleb(0x6e);
+    e.set(idx);
+    // mask = (idx & 4) != 0, i.e. bit 2 of the low index byte. Using
+    // >=4 would treat unrelated high bytes as a half select.
+    e.get(l_vtmp5);
+    const four: [16]u8 = @splat(0x04);
+    avxConst(e, four);
+    e.op(0xfd);
+    e.uleb(0x4e); // and
+    avxConst(e, [_]u8{0} ** 16);
+    e.op(0xfd);
+    e.uleb(0x24); // i8x16.ne
+    e.set(mask);
+}
+
+fn emitAvxPermD(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    // Indices in VEX.vvvv, data in r/m (256-bit only).
+    const bp = avxRmPair(e, ins, pc, next, true);
+    const a_lo = xmmLocal(ins.vvvv);
+    const a_hi = ymmLocal(ins.vvvv);
+    // Low output lane.
+    avxDwordIdxAndMask(e, a_lo, l_vtmp3, l_vtmp4);
+    e.get(bp.lo);
+    e.get(l_vtmp3);
+    e.op(0xfd);
+    e.uleb(0x0e);
+    e.set(l_vtmp5);
+    e.get(bp.hi);
+    e.get(l_vtmp3);
+    e.op(0xfd);
+    e.uleb(0x0e);
+    e.set(l_vtmp6);
+    avxBitselectV(e, l_vtmp5, l_vtmp6, l_vtmp4, xmmLocal(ins.reg));
+    // High output lane.
+    avxDwordIdxAndMask(e, a_hi, l_vtmp3, l_vtmp4);
+    e.get(bp.lo);
+    e.get(l_vtmp3);
+    e.op(0xfd);
+    e.uleb(0x0e);
+    e.set(l_vtmp5);
+    e.get(bp.hi);
+    e.get(l_vtmp3);
+    e.op(0xfd);
+    e.uleb(0x0e);
+    e.set(l_vtmp6);
+    avxBitselectV(e, l_vtmp5, l_vtmp6, l_vtmp4, ymmLocal(ins.reg));
+}
+
+fn avxMulHLane(e: *Emit, a: u32, b: u32, dst: u32, kind: u8) void {
+    const ext_lo: u32 = if (kind == 2) 0xbc else if (kind == 0) 0xbc else 0xbe; // signed/unsigned
+    const ext_hi: u32 = if (kind == 2) 0xbd else if (kind == 0) 0xbd else 0xbf;
+    e.get(a);
+    e.get(b);
+    e.simd(ext_lo);
+    if (kind == 2) {
+        const c: [16]u8 = .{ 0, 0x40, 0, 0, 0, 0x40, 0, 0, 0, 0x40, 0, 0, 0, 0x40, 0, 0 };
+        avxConst(e, c);
+        e.op(0xfd);
+        e.uleb(0xae); // i32x4.add
+    }
+    e.k32(if (kind == 2) 15 else 16);
+    e.op(0xfd);
+    e.uleb(if (kind == 2) 0xac else 0xad); // i32x4.shr_s / shr_u
+    e.set(l_vtmp5);
+    e.get(a);
+    e.get(b);
+    e.simd(ext_hi);
+    if (kind == 2) {
+        const c: [16]u8 = .{ 0, 0x40, 0, 0, 0, 0x40, 0, 0, 0, 0x40, 0, 0, 0, 0x40, 0, 0 };
+        avxConst(e, c);
+        e.op(0xfd);
+        e.uleb(0xae);
+    }
+    e.k32(if (kind == 2) 15 else 16);
+    e.op(0xfd);
+    e.uleb(if (kind == 2) 0xac else 0xad);
+    e.set(l_vtmp6);
+    e.get(l_vtmp5);
+    e.get(l_vtmp6);
+    e.op(0xfd);
+    e.uleb(if (kind == 2) 0x85 else 0x86); // narrow s / u
+    e.set(dst);
+}
+
+fn emitAvxMulH(e: *Emit, ins: *const Insn, pc: u64, next: u64, kind: u8) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    avxMulHLane(e, xmmLocal(ins.vvvv), bp.lo, xmmLocal(ins.reg), kind);
+    if (hi) {
+        avxMulHLane(e, ymmLocal(ins.vvvv), bp.hi, ymmLocal(ins.reg), kind);
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn avxSadLane(e: *Emit, a: u32, b: u32, dst: u32) void {
+    e.get(a);
+    e.get(b);
+    e.op(0xfd);
+    e.uleb(0x79); // i8x16.max_u
+    e.get(a);
+    e.get(b);
+    e.op(0xfd);
+    e.uleb(0x77); // i8x16.min_u
+    e.op(0xfd);
+    e.uleb(0x71); // i8x16.sub
+    e.set(l_vtmp5);
+    // sum group 0 into l_t0, group 1 into l_t1
+    inline for (0..2) |g| {
+        e.k32(0);
+        for (0..8) |k| {
+            e.get(l_vtmp5);
+            e.op(0xfd);
+            e.uleb(0x16);
+            e.uleb(g * 8 + k);
+            e.op(0x6a);
+        }
+        e.op(W.i64_ext_u);
+        e.set(if (g == 0) l_t0 else l_t1);
+    }
+    e.op(0xfd);
+    e.uleb(0x0c);
+    e.ops(&zero16);
+    e.set(l_vtmp3);
+    inline for (0..2) |g| {
+        e.get(l_vtmp3);
+        e.get(if (g == 0) l_t0 else l_t1);
+        e.op(W.i32_wrap);
+        e.op(0xfd);
+        e.uleb(0x1a); // i16x8.replace_lane
+        e.uleb(g * 4); // qword g, word 0
+        e.set(l_vtmp3);
+    }
+    e.get(l_vtmp3);
+    e.set(dst);
+}
+
+fn emitAvxSad(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    avxSadLane(e, xmmLocal(ins.vvvv), bp.lo, xmmLocal(ins.reg));
+    if (hi) {
+        avxSadLane(e, ymmLocal(ins.vvvv), bp.hi, ymmLocal(ins.reg));
+    } else zeroV128Local(e, ymmLocal(ins.reg));
+}
+
+fn emitAvxPalignr(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    const imm: u8 = @truncate(ins.imm);
+    inline for (0..2) |lane| {
+        if (lane == 0 or hi) {
+            const a: u32 = if (lane == 0) xmmLocal(ins.vvvv) else ymmLocal(ins.vvvv);
+            const b: u32 = if (lane == 0) bp.lo else bp.hi;
+            const d: u32 = if (lane == 0) xmmLocal(ins.reg) else ymmLocal(ins.reg);
+            var mask: [16]u8 = undefined;
+            if (imm >= 32) {
+                zeroV128Local(e, d);
+            } else if (imm < 16) {
+                inline for (0..16) |i| {
+                    const k = @as(u16, imm) + i;
+                    mask[i] = if (k < 16) @intCast(16 + k) else @intCast(k - 16);
+                }
+                e.get(a);
+                e.get(b);
+                e.op(0xfd);
+                e.uleb(0x0d);
+                e.ops(&mask);
+                e.set(d);
+            } else {
+                inline for (0..16) |i| {
+                    const k = imm - 16 + i;
+                    mask[i] = if (k < 16) @intCast(k) else 16;
+                }
+                e.get(a);
+                e.op(0xfd);
+                e.uleb(0x0c);
+                e.ops(&zero16);
+                e.op(0xfd);
+                e.uleb(0x0d);
+                e.ops(&mask);
+                e.set(d);
+            }
+        }
+    }
+    if (!hi) zeroV128Local(e, ymmLocal(ins.reg));
+}
+
 fn emitAvxPshufb(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const hi = ins.vex_l;
     const dst = ins.reg;
@@ -3204,6 +4109,28 @@ fn avxCopyPick(e: *Emit, sel: u8, a_lo: u32, a_hi: u32, b_lo: u32, b_hi: u32, ou
         else => b_hi,
     });
     e.set(out);
+}
+
+fn emitAvxPermilImm(e: *Emit, ins: *const Insn, pc: u64, next: u64, is_pd: bool) void {
+    const hi = ins.vex_l;
+    const bp = avxRmPair(e, ins, pc, next, hi);
+    const imm: u8 = @truncate(ins.imm);
+    const m0: [16]u8 = if (is_pd) permilpdMask(imm) else permilpsMask(imm);
+    e.get(bp.lo);
+    e.get(bp.lo);
+    e.op(0xfd);
+    e.uleb(0x0d);
+    e.ops(&m0);
+    e.set(xmmLocal(ins.reg));
+    if (hi) {
+        const m1: [16]u8 = if (is_pd) permilpdMask((imm >> 2) & 3) else permilpsMask(imm);
+        e.get(bp.hi);
+        e.get(bp.hi);
+        e.op(0xfd);
+        e.uleb(0x0d);
+        e.ops(&m1);
+        e.set(ymmLocal(ins.reg));
+    } else zeroV128Local(e, ymmLocal(ins.reg));
 }
 
 /// VPERM2I128: cross-lane select of a/b halves, zeroing per imm3/imm7.
@@ -3350,6 +4277,99 @@ fn emitAvxZero(e: *Emit, all: bool) void {
     }
 }
 
+fn avxTempReg(reg: u4, vvvv: u4) u4 {
+    var t: u4 = 0;
+    while (t == reg or t == vvvv) : (t += 1) {}
+    return t;
+}
+
+const AvxPair = struct { lo: u32, hi: u32 };
+
+/// Locate the r/m operand's two 128-bit halves: guest locals for a
+/// register operand, scratch locals for memory (loaded via the TLB path).
+fn avxRmPair(e: *Emit, ins: *const Insn, pc: u64, next: u64, hi: bool) AvxPair {
+    if (!ins.mem) return .{ .lo = xmmLocal(ins.rm), .hi = ymmLocal(ins.rm) };
+    avxRmLocals(e, ins, pc, next, hi, l_vtmp, l_vtmp2, false);
+    return .{ .lo = l_vtmp, .hi = l_vtmp2 };
+}
+
+const AvxVia = struct {
+    /// Copy VEX.vvvv into the destination before each lane's two-operand
+    /// SSE emit (the destructive + m form).
+    copy_src1: bool = true,
+    /// The instruction writes VEX.reg (VPTEST does not).
+    writes: bool = true,
+    /// Byte displacement from the low lane's r/m to the high lane's.
+    mem_step: i64 = 16,
+};
+
+/// Reuse the 128-bit SSE emitter for a lane-wise VEX instruction: the low
+/// lane runs with lane_hi=false, the high lane with lane_hi=true, and a
+/// memory r/m advances by one 128-bit lane. SSE's destructive operand form
+/// gets a copy of VEX.vvvv first.
+fn emitAvxViaSse(e: *Emit, ins: *const Insn, pc: u64, next: u64, sse: decode.Sse, cfg: AvxVia) void {
+    const hi = ins.vex_l;
+    var s = ins.*;
+    s.op = .sse;
+    s.sse = sse;
+    s.vex_l = false;
+    // dst == r/m: the destructive SSE form needs the original r/m, so park
+    // it in a spare guest register and present that as the second operand.
+    const alias = cfg.copy_src1 and !ins.mem and ins.reg == ins.rm;
+    const tmp = avxTempReg(ins.reg, ins.vvvv);
+    lane_hi = false;
+    if (alias) {
+        e.get(xmmLocal(tmp));
+        e.set(l_vtmp3);
+        e.get(xmmLocal(ins.rm));
+        e.set(xmmLocal(tmp));
+        s.rm = tmp;
+    }
+    if (cfg.copy_src1) {
+        e.get(xmmLocal(ins.vvvv));
+        e.set(xmmLocal(ins.reg));
+    }
+    s.mem = ins.mem;
+    s.disp = ins.disp;
+    emitSse(e, &s, pc, next);
+    if (alias) {
+        e.get(l_vtmp3);
+        e.set(xmmLocal(tmp));
+    }
+    if (hi) {
+        lane_hi = true;
+        if (alias) {
+            e.get(xmmLocal(tmp));
+            e.set(l_vtmp4);
+            e.get(xmmLocal(ins.rm));
+            e.set(xmmLocal(tmp));
+            s.rm = tmp;
+        }
+        if (cfg.copy_src1) {
+            e.get(xmmLocal(ins.vvvv));
+            e.set(xmmLocal(ins.reg));
+        }
+        s.mem = ins.mem;
+        s.disp = ins.disp + cfg.mem_step;
+        emitSse(e, &s, pc, next);
+        if (alias) {
+            e.get(l_vtmp4);
+            e.set(xmmLocal(tmp));
+        }
+        lane_hi = false;
+    } else if (cfg.writes) {
+        zeroV128Local(e, ymmLocal(ins.reg));
+    }
+}
+
+fn emitAvxBinSse(e: *Emit, ins: *const Insn, pc: u64, next: u64, sse: decode.Sse) void {
+    emitAvxViaSse(e, ins, pc, next, sse, .{});
+}
+
+fn emitAvxUnSse(e: *Emit, ins: *const Insn, pc: u64, next: u64, sse: decode.Sse) void {
+    emitAvxViaSse(e, ins, pc, next, sse, .{ .copy_src1 = false });
+}
+
 fn emitAvx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const sub: decode.Avx = @enumFromInt(ins.aux);
     const hi = ins.vex_l;
@@ -3372,9 +4392,6 @@ fn emitAvx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .vmovups_store, .vmovupd_store, .vmovdqu_store, .vmovaps_store, .vmovapd_store, .vmovdqa_store => {
             avxStoreRm(e, ins, pc, next, hi, xmmLocal(dst), ymmLocal(dst), aligned);
         },
-        .vpxor, .vxorps => emitAvxLaneBin(e, ins, pc, next, 0x51),
-        .vpand, .vandps => emitAvxLaneBin(e, ins, pc, next, 0x4e),
-        .vpor, .vorps => emitAvxLaneBin(e, ins, pc, next, 0x50),
         .vpaddb => emitAvxLaneBin(e, ins, pc, next, 0x6e),
         .vpaddw => emitAvxLaneBin(e, ins, pc, next, 0x8e),
         .vpaddd => emitAvxLaneBin(e, ins, pc, next, 0xae),
@@ -3383,7 +4400,6 @@ fn emitAvx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .vpsubw => emitAvxLaneBin(e, ins, pc, next, 0x91),
         .vpsubd => emitAvxLaneBin(e, ins, pc, next, 0xb1),
         .vpsubq => emitAvxLaneBin(e, ins, pc, next, 0xd1),
-        .vpcmpeqd => emitAvxLaneBin(e, ins, pc, next, 0x37),
         .vpshufb => emitAvxPshufb(e, ins, pc, next),
         .vpshufd => emitAvxShuf(e, ins, pc, next, pshufdMask(@truncate(ins.imm))),
         .vperm2i128 => emitAvxPerm2(e, ins, pc, next),
@@ -3391,6 +4407,141 @@ fn emitAvx(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .vextractf128, .vextracti128 => emitAvxExtract(e, ins, pc, next),
         .vbroadcastss => emitAvxBcast32(e, ins, pc, next),
         .vpbroadcastb => emitAvxBcast8(e, ins, pc, next),
+        .vpsllw => emitAvxShift(e, ins, pc, next, 16, 0x8b, 0, false),
+        .vpsrlw => emitAvxShift(e, ins, pc, next, 16, 0x8d, 0, false),
+        .vpsraw => emitAvxShift(e, ins, pc, next, 16, 0, 0x8c, true),
+        .vpslld => emitAvxShift(e, ins, pc, next, 32, 0xab, 0, false),
+        .vpsrld => emitAvxShift(e, ins, pc, next, 32, 0xad, 0, false),
+        .vpsrad => emitAvxShift(e, ins, pc, next, 32, 0, 0xac, true),
+        .vpsllq => emitAvxShift(e, ins, pc, next, 64, 0xcb, 0, false),
+        .vpsrlq => emitAvxShift(e, ins, pc, next, 64, 0xcd, 0, false),
+        .vpslldq => emitAvxByteShift(e, ins, pc, next, true),
+        .vpsrldq => emitAvxByteShift(e, ins, pc, next, false),
+        .vpbroadcastw => avxSplatRm(e, ins, pc, next, 2, 0x10, ins.vex_l),
+        .vpbroadcastd => avxSplatRm(e, ins, pc, next, 4, 0x11, ins.vex_l),
+        .vpbroadcastq => avxSplatRm(e, ins, pc, next, 8, 0x12, ins.vex_l),
+        .vbroadcastsd => avxSplatRm(e, ins, pc, next, 8, 0x12, true),
+        .vbroadcastf128, .vbroadcasti128 => avxBcast128(e, ins, pc, next),
+        .vblendps, .vpblendd => emitAvxBlendImm(e, ins, pc, next, 0),
+        .vblendpd => emitAvxBlendImm(e, ins, pc, next, 1),
+        .vpblendvb => emitAvxBlendVar(e, ins, pc, next, 0),
+        .vblendvps => emitAvxBlendVar(e, ins, pc, next, 1),
+        .vblendvpd => emitAvxBlendVar(e, ins, pc, next, 2),
+        .vshufpd => emitAvxShufpd(e, ins, pc, next),
+        .vpermilps => if (ins.form == 1) emitAvxPermilImm(e, ins, pc, next, false) else emitAvxPermilVar(e, ins, pc, next, false),
+        .vpermilpd => if (ins.form == 1) emitAvxPermilImm(e, ins, pc, next, true) else emitAvxPermilVar(e, ins, pc, next, true),
+        .vpermq, .vpermpd => emitAvxPermQ(e, ins, pc, next),
+        .vperm2f128 => emitAvxPerm2(e, ins, pc, next),
+        .vmovntps, .vmovntpd => avxStoreRm(e, ins, pc, next, ins.vex_l, xmmLocal(ins.reg), ymmLocal(ins.reg), false),
+        .vmovntdq => avxStoreRm(e, ins, pc, next, ins.vex_l, xmmLocal(ins.reg), ymmLocal(ins.reg), true),
+        .vmovntdqa => blk: {
+            avxRmLocals(e, ins, pc, next, ins.vex_l, l_vtmp3, l_vtmp4, true);
+            e.get(l_vtmp3);
+            e.set(xmmLocal(ins.reg));
+            if (ins.vex_l) {
+                e.get(l_vtmp4);
+                e.set(ymmLocal(ins.reg));
+            } else zeroV128Local(e, ymmLocal(ins.reg));
+            break :blk;
+        },
+        .vptest => emitAvxPtest(e, ins, pc, next),
+        .vpmovmskb => emitAvxPmovmskb(e, ins),
+        .vpmovsxbw => emitAvxPmov(e, ins, pc, next, 8, &[_]u32{0x87}),
+        .vpmovsxbd => emitAvxPmov(e, ins, pc, next, 4, &[_]u32{ 0x87, 0xa7 }),
+        .vpmovsxbq => emitAvxPmov(e, ins, pc, next, 2, &[_]u32{ 0x87, 0xa7, 0xc7 }),
+        .vpmovsxwd => emitAvxPmov(e, ins, pc, next, 8, &[_]u32{0xa7}),
+        .vpmovsxwq => emitAvxPmov(e, ins, pc, next, 4, &[_]u32{ 0xa7, 0xc7 }),
+        .vpmovsxdq => emitAvxPmov(e, ins, pc, next, 8, &[_]u32{0xc7}),
+        .vpmovzxbw => emitAvxPmov(e, ins, pc, next, 8, &[_]u32{0x89}),
+        .vpmovzxbd => emitAvxPmov(e, ins, pc, next, 4, &[_]u32{ 0x89, 0xa9 }),
+        .vpmovzxbq => emitAvxPmov(e, ins, pc, next, 2, &[_]u32{ 0x89, 0xa9, 0xc9 }),
+        .vpmovzxwd => emitAvxPmov(e, ins, pc, next, 8, &[_]u32{0xa9}),
+        .vpmovzxwq => emitAvxPmov(e, ins, pc, next, 4, &[_]u32{ 0xa9, 0xc9 }),
+        .vpmovzxdq => emitAvxPmov(e, ins, pc, next, 8, &[_]u32{0xc9}),
+        .vpermd, .vpermps => emitAvxPermD(e, ins, pc, next),
+        .vpmulhw => emitAvxMulH(e, ins, pc, next, 0),
+        .vpmulhuw => emitAvxMulH(e, ins, pc, next, 1),
+        .vpmulhrsw => emitAvxMulH(e, ins, pc, next, 2),
+        .vpsadbw => emitAvxSad(e, ins, pc, next),
+        // Lane-wise forms shared with the SSE emitter. The low/high halves
+        // use the XMM/YMM locals; memory advances by 16 bytes per lane.
+        .vpand => emitAvxBinSse(e, ins, pc, next, .pand),
+        .vpor => emitAvxBinSse(e, ins, pc, next, .por),
+        .vpxor => emitAvxBinSse(e, ins, pc, next, .pxor),
+        .vpandn => emitAvxLaneBinSwap(e, ins, pc, next, 0x4f),
+        .vandps => emitAvxBinSse(e, ins, pc, next, .andps),
+        .vandnps => emitAvxLaneBinSwap(e, ins, pc, next, 0x4f),
+        .vorps => emitAvxBinSse(e, ins, pc, next, .orps),
+        .vxorps => emitAvxBinSse(e, ins, pc, next, .xorps),
+        .vpaddsb => emitAvxBinSse(e, ins, pc, next, .paddsb),
+        .vpaddsw => emitAvxBinSse(e, ins, pc, next, .paddsw),
+        .vpaddusb => emitAvxBinSse(e, ins, pc, next, .paddusb),
+        .vpaddusw => emitAvxBinSse(e, ins, pc, next, .paddusw),
+        .vpsubsb => emitAvxBinSse(e, ins, pc, next, .psubsb),
+        .vpsubsw => emitAvxBinSse(e, ins, pc, next, .psubsw),
+        .vpsubusb => emitAvxBinSse(e, ins, pc, next, .psubusb),
+        .vpsubusw => emitAvxBinSse(e, ins, pc, next, .psubusw),
+        .vpcmpeqb => emitAvxBinSse(e, ins, pc, next, .pcmpeqb),
+        .vpcmpeqw => emitAvxBinSse(e, ins, pc, next, .pcmpeqw),
+        .vpcmpeqd => emitAvxBinSse(e, ins, pc, next, .pcmpeqd),
+        .vpcmpeqq => emitAvxBinSse(e, ins, pc, next, .pcmpeqq),
+        .vpcmpgtb => emitAvxBinSse(e, ins, pc, next, .pcmpgtb),
+        .vpcmpgtw => emitAvxBinSse(e, ins, pc, next, .pcmpgtw),
+        .vpcmpgtd => emitAvxBinSse(e, ins, pc, next, .pcmpgtd),
+        .vpcmpgtq => emitAvxBinSse(e, ins, pc, next, .pcmpgtq),
+        .vpminub => emitAvxBinSse(e, ins, pc, next, .pminub),
+        .vpminsb => emitAvxBinSse(e, ins, pc, next, .pminsb),
+        .vpminsw => emitAvxBinSse(e, ins, pc, next, .pminsw),
+        .vpminuw => emitAvxBinSse(e, ins, pc, next, .pminuw),
+        .vpminsd => emitAvxBinSse(e, ins, pc, next, .pminsd),
+        .vpminud => emitAvxBinSse(e, ins, pc, next, .pminud),
+        .vpmaxub => emitAvxBinSse(e, ins, pc, next, .pmaxub),
+        .vpmaxsb => emitAvxBinSse(e, ins, pc, next, .pmaxsb),
+        .vpmaxsw => emitAvxBinSse(e, ins, pc, next, .pmaxsw),
+        .vpmaxuw => emitAvxBinSse(e, ins, pc, next, .pmaxuw),
+        .vpmaxsd => emitAvxBinSse(e, ins, pc, next, .pmaxsd),
+        .vpmaxud => emitAvxBinSse(e, ins, pc, next, .pmaxud),
+        .vpavgb => emitAvxBinSse(e, ins, pc, next, .pavgb),
+        .vpavgw => emitAvxBinSse(e, ins, pc, next, .pavgw),
+        .vpmullw => emitAvxBinSse(e, ins, pc, next, .pmullw),
+        .vpmulld => emitAvxBinSse(e, ins, pc, next, .pmulld),
+        .vpmuludq => emitAvxBinSse(e, ins, pc, next, .pmuludq),
+        .vpmuldq => emitAvxBinSse(e, ins, pc, next, .pmuldq),
+        .vpmaddwd => emitAvxBinSse(e, ins, pc, next, .pmaddwd),
+        .vpmaddubsw => emitAvxBinSse(e, ins, pc, next, .pmaddubsw),
+        .vpabsb => emitAvxUnSse(e, ins, pc, next, .pabsb),
+        .vpabsw => emitAvxUnSse(e, ins, pc, next, .pabsw),
+        .vpabsd => emitAvxUnSse(e, ins, pc, next, .pabsd),
+        .vpacksswb => emitAvxBinSse(e, ins, pc, next, .packsswb),
+        .vpackuswb => emitAvxBinSse(e, ins, pc, next, .packuswb),
+        .vpackssdw => emitAvxBinSse(e, ins, pc, next, .packssdw),
+        .vpackusdw => emitAvxBinSse(e, ins, pc, next, .packusdw),
+        .vpunpcklbw => emitAvxBinSse(e, ins, pc, next, .punpcklbw),
+        .vpunpckhbw => emitAvxBinSse(e, ins, pc, next, .punpckhbw),
+        .vpunpcklwd => emitAvxBinSse(e, ins, pc, next, .punpcklwd),
+        .vpunpckhwd => emitAvxBinSse(e, ins, pc, next, .punpckhwd),
+        .vpunpckldq => emitAvxBinSse(e, ins, pc, next, .punpckldq),
+        .vpunpckhdq => emitAvxBinSse(e, ins, pc, next, .punpckhdq),
+        .vpunpcklqdq => emitAvxBinSse(e, ins, pc, next, .punpcklqdq),
+        .vpunpckhqdq => emitAvxBinSse(e, ins, pc, next, .punpckhqdq),
+        .vpshufhw => emitAvxUnSse(e, ins, pc, next, .pshufhw),
+        .vpshuflw => emitAvxUnSse(e, ins, pc, next, .pshuflw),
+        .vpalignr => emitAvxPalignr(e, ins, pc, next),
+        .vpblendw => emitAvxBinSse(e, ins, pc, next, .pblendw),
+        .vphaddw => emitAvxBinSse(e, ins, pc, next, .phaddw),
+        .vphaddd => emitAvxBinSse(e, ins, pc, next, .phaddd),
+        .vphaddsw => emitAvxBinSse(e, ins, pc, next, .phaddsw),
+        .vphsubw => emitAvxBinSse(e, ins, pc, next, .phsubw),
+        .vphsubd => emitAvxBinSse(e, ins, pc, next, .phsubd),
+        .vphsubsw => emitAvxBinSse(e, ins, pc, next, .phsubsw),
+        .vpsignb => emitAvxBinSse(e, ins, pc, next, .psignb),
+        .vpsignw => emitAvxBinSse(e, ins, pc, next, .psignw),
+        .vpsignd => emitAvxBinSse(e, ins, pc, next, .psignd),
+        .vaddps => emitAvxBinSse(e, ins, pc, next, .addps),
+        .vsubps => emitAvxBinSse(e, ins, pc, next, .subps),
+        .vmulps => emitAvxBinSse(e, ins, pc, next, .mulps),
+        .vdivps => emitAvxBinSse(e, ins, pc, next, .divps),
+        .vshufps => emitAvxBinSse(e, ins, pc, next, .shufps),
         else => unreachable,
     }
 }
@@ -3472,10 +4623,24 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .pmaxub => emitSseBinary(e, ins, pc, next, 0x79),
         .pminsw => emitSseBinary(e, ins, pc, next, 0x96),
         .pmaxsw => emitSseBinary(e, ins, pc, next, 0x98),
+        .pminsb => emitSseBinary(e, ins, pc, next, 0x76),
+        .pminsd => emitSseBinary(e, ins, pc, next, 0xb6),
+        .pminuw => emitSseBinary(e, ins, pc, next, 0x97),
+        .pminud => emitSseBinary(e, ins, pc, next, 0xb7),
+        .pmaxsb => emitSseBinary(e, ins, pc, next, 0x78),
+        .pmaxsd => emitSseBinary(e, ins, pc, next, 0xb8),
+        .pmaxuw => emitSseBinary(e, ins, pc, next, 0x99),
+        .pmaxud => emitSseBinary(e, ins, pc, next, 0xb9),
+        .pavgb => emitSseBinary(e, ins, pc, next, 0x7b),
+        .pavgw => emitSseBinary(e, ins, pc, next, 0x9b),
+        .paddsb => emitSseBinary(e, ins, pc, next, 0x6f),
         .paddusb => emitSseBinary(e, ins, pc, next, 0x70),
         .paddsw => emitSseBinary(e, ins, pc, next, 0x8f),
+        .paddusw => emitSseBinary(e, ins, pc, next, 0x90),
+        .psubsb => emitSseBinary(e, ins, pc, next, 0x72),
         .psubusb => emitSseBinary(e, ins, pc, next, 0x73),
         .psubsw => emitSseBinary(e, ins, pc, next, 0x92),
+        .psubusw => emitSseBinary(e, ins, pc, next, 0x93),
         .pmullw => emitSseBinary(e, ins, pc, next, 0x95),
         .pmaddwd => emitSseBinary(e, ins, pc, next, 0xba),
         .packsswb => emitSseBinary(e, ins, pc, next, 0x65),
@@ -3536,7 +4701,7 @@ fn emitSse(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         .cvtss2sd => emitSseCvtSs2sd(e, ins, pc, next),
         .cvtsd2ss => emitSseCvtSd2ss(e, ins, pc, next),
         .andps => emitSseBinary(e, ins, pc, next, 0x4e),
-        .andnps => emitSseBinary(e, ins, pc, next, 0x4f),
+        .andnps => emitSseAndn(e, ins, pc, next),
         .orps => emitSseBinary(e, ins, pc, next, 0x50),
         .xorps => emitSseBinary(e, ins, pc, next, 0x51),
         else => unreachable,
@@ -4674,6 +5839,16 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 .pmaxub,
                 .pminsw,
                 .pmaxsw,
+                .pminsb,
+                .pminsd,
+                .pminuw,
+                .pminud,
+                .pmaxsb,
+                .pmaxsd,
+                .pmaxuw,
+                .pmaxud,
+                .pavgb,
+                .pavgw,
                 .paddusb,
                 .paddsw,
                 .psubusb,
@@ -4819,11 +5994,27 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                 ymm_r |= 0xffff;
                 ymm_w |= 0xffff;
             } else {
+                // Conservative: some VEX group forms write VEX.vvvv (the
+                // immediate shifts) and use ModRM.reg as an opcode
+                // extension, so mark both as written. Over-approximating a
+                // write is safe (the local is loaded in the prologue).
                 var rbits: u16 = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
-                var wbits: u16 = @as(u16, 1) << ins.reg;
+                var wbits: u16 = (@as(u16, 1) << ins.reg) | (@as(u16, 1) << ins.vvvv);
                 if (!ins.mem) {
                     rbits |= @as(u16, 1) << ins.rm;
                     wbits |= @as(u16, 1) << ins.rm;
+                }
+                // VBLENDV* / VPBLENDVB encode the mask register in imm8[7:4].
+                if (sub == .vpblendvb or sub == .vblendvps or sub == .vblendvpd) {
+                    const mr: u4 = @truncate((ins.imm >> 4) & 0xf);
+                    rbits |= @as(u16, 1) << mr;
+                }
+                // The lane-wise SSE reuse parks an aliased r/m in a spare
+                // register; make sure that register is loaded/stored.
+                if (!ins.mem and ins.reg == ins.rm) {
+                    const t = avxTempReg(ins.reg, ins.vvvv);
+                    rbits |= @as(u16, 1) << t;
+                    wbits |= @as(u16, 1) << t;
                 }
                 xmm_r |= rbits;
                 xmm_w |= wbits;
@@ -4908,7 +6099,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
     // locals: 32 i64 (4..35), 1 i32 (36), and the 16 reserved v128
     // (37..52) only when this module actually touches an XMM register.
     if (simd_ok and (xmm_r | xmm_w) != 0) {
-        e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm * 2 + 4, W.v128_t });
+        e.ops(&.{ 0x03, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm * 2 + 6, W.v128_t });
     } else {
         e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });
     }

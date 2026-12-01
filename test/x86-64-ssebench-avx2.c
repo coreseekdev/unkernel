@@ -8,7 +8,7 @@
 #include <string.h>
 
 #ifndef WORK
-#define WORK 1
+#define WORK 4096
 #endif
 
 __asm__(
