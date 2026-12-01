@@ -1035,6 +1035,21 @@ Callgrind Ir/guest 393.75 -> 60.44 (6.5x), paired B/A 0.488 (2.05x).
 7-Zip md18 4G: 610.5 MIPS, 100.00% compiled, 96 AVX interpreted; full
 md18 Tot 178/178, AVX hand-backs 997 -> 54.
 
+### Stage 4ag: masked moves and a first EVEX JIT subset (2026-12-01)
+
+VEX masked moves are translated (per-element active loads, pre-checked
+stores, zeroed masked-off lanes, implicit-RDI VMASKMOVDQU); the broad
+AVX2 fixture reaches 99.63% compiled. EVEX now has a narrow JIT subset:
+VL=128/256/512, regs 0..15, k0..7 as i64 locals, VMOVDQU8/16/32/64,
+VMOVUPS/UPD, VPADDD/Q, VPSUBD/Q, VPAND/OR/XOR d/q, VPCMPEQD/Q to k,
+VPBROADCASTD/Q (GPR), masked merge/zero for d/q and upper-quarter
+zeroing. ZMM quarters 2/3 use the ABI zmm_hi256/zmm_hi384 words.
+Masked DQU8/16, EVEX 58/59 memory broadcast, SAE and regs 16..31 hand
+back. `test/x86-64-ssebench-evex6.c` (85.57M insns): 34.8 -> 284.3
+MIPS (8.2x), 100% compiled, Callgrind 256.72 -> 18.87 Ir/guest (13.6x),
+paired B/A 0.152 (6.6x). `ssebench-evex2` is 97.9% compiled and exact
+(one-shot suite is warm-up bound). 7-Zip 4G 612.1 MIPS, no regression.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
