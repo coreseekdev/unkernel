@@ -1498,6 +1498,7 @@ await buildAndMeasure("ssebench-cd", "x86-64-ssebench-cd.c", [], { compareOut: t
 await buildAndMeasure("ssebench-dq", "x86-64-ssebench-dq.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-bw", "x86-64-ssebench-bw.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-evex6", "x86-64-ssebench-evex6.c", [], { compareOut: true, nativeOracle: true });
+await buildAndMeasure("ssebench-evexperm2", "x86-64-ssebench-evexperm2.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-packedfp", "x86-64-ssebench-packedfp.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-evexfp", "x86-64-ssebench-evexfp.c", [], { compareOut: true, nativeOracle: true });
 await buildAndMeasure("ssebench-feat", "x86-64-ssebench-feat.c", [], { compareOut: true, nativeOracle: true });

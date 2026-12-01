@@ -433,6 +433,7 @@ pub const Evex2 = enum(u8) {
     permw,
     bwnarrow,
     dbpsad,
+    shuf,
 };
 
 /// SHA1/SHA256 extensions (legacy 0F 38 / 0F 3A encodings).
@@ -1561,6 +1562,16 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 allow_round = true;
                 allow_bcast = true;
                 bcast_elem = if (w) 8 else 4;
+                matched = true;
+            },
+            0xc6 => {
+                if (pp == 0 and !w) {
+                    form = 0; // vshufps
+                } else if (pp == 1 and w) {
+                    form = 1; // vshufpd
+                } else return common.invalid(d.s, d.raw);
+                evex2 = .shuf;
+                need_imm = true;
                 matched = true;
             },
             0xc2 => {

@@ -661,8 +661,13 @@ const l_vtmp3 = l_vtmp2 + 1;
 const l_vtmp4 = l_vtmp3 + 1;
 const l_vtmp5 = l_vtmp4 + 1;
 const l_vtmp6 = l_vtmp5 + 1;
+/// Extra v128 scratch for snapshotting a destination table (VPERMT2).
+const l_vtmp7 = l_vtmp6 + 1;
+const l_vtmp8 = l_vtmp7 + 1;
+const l_vtmp9 = l_vtmp8 + 1;
+const l_vtmp10 = l_vtmp9 + 1;
 /// Opmask k0..k7 as i64 locals, appended after the v128 group.
-const l_k0 = l_vtmp6 + 1;
+const l_k0 = l_vtmp10 + 1;
 const l_idx = 36; // i32
 const n_i64_locals = 32; // locals 4..35
 
@@ -1479,7 +1484,8 @@ pub fn supported(ins: *const Insn) bool {
                 .evex_fp => evexJitOk(ins) and ins.form >= 12 and ins.form <= 19,
                 .evex_cmpk => evexJitOk(ins) and
                     (ins.form <= 3 or (ins.form >= 10 and ins.form <= 14) or
-                        (ins.form >= 15 and ins.form <= 21)),
+                        (ins.form >= 15 and ins.form <= 21) or
+                        (ins.form >= 22 and ins.form <= 25)),
                 .evex_mov_load, .evex_mov_store => evexJitOk(ins) and ins.form <= 7 and !ins.evex_b,
                 else => false,
             };
@@ -1491,7 +1497,15 @@ pub fn supported(ins: *const Insn) bool {
                 .bcast => evexJitOk(ins) and
                     (ins.form == 2 or ins.form == 3 or ins.form == 6 or ins.form == 7) and
                     (ins.mem or ins.form >= 6 or ins.evex_rm < 16),
-                .perm => evexJitOk(ins) and ins.form <= 7,
+                .perm => evexJitOk(ins) and ins.form <= 21,
+                .permi2 => evexJitOk(ins) and ins.form <= 11 and
+                    (ins.mem or ins.evex_rm != ins.evex_reg) and
+                    (ins.form >= 6 or ins.evex_v != ins.evex_reg),
+                .permw => evexJitOk(ins) and ins.form == 0,
+                .pshufb => evexJitOk(ins) and ins.form == 0,
+                .pmovm => evexJitOk(ins) and ins.evex_rm < 8 and ins.form <= 3,
+                .shuf => evexJitOk(ins) and ins.form <= 1,
+                .expand, .compress => evexJitOk(ins) and ins.form <= 3,
                 else => false,
             };
         },
@@ -4606,6 +4620,59 @@ fn emitEvexCmp(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const ll = ins.evex_ll;
     const quarters = evexQuarters(ins);
     const form = ins.form;
+    if (form >= 22) {
+        // VPMOVB2M/W2M/D2M/Q2M: k[i] = sign bit of the r/m lane.
+        const melem: u8 = switch (form) {
+            22 => 1,
+            23 => 2,
+            24 => 4,
+            else => 8,
+        };
+        const mper: u32 = 16 / melem;
+        const b4: u5 = @intCast(ins.evex_rm);
+        if (ins.mem) {
+            evexMemBase(e, ins, next);
+            evexQuarterAddr(e, 0);
+            tlbRead(e, pc, @as(u8, 16) << @intCast(ll));
+        }
+        e.k64(0);
+        e.set(l_t0);
+        var mq: u3 = 0;
+        while (mq < quarters) : (mq += 1) {
+            if (ins.mem) {
+                evexQuarterAddr(e, @intCast(mq));
+                memLoad128(e);
+                e.set(l_vtmp3);
+            } else zmmQLoad(e, b4, @intCast(mq), l_vtmp3);
+            e.get(l_vtmp3);
+            avxConst(e, [_]u8{0} ** 16);
+            e.op(0xfd);
+            e.uleb(switch (melem) {
+                1 => 0x25, // i8x16.lt_s
+                2 => 0x2f, // i16x8.lt_s
+                4 => 0x39, // i32x4.lt_s
+                else => 0xd8, // i64x2.lt_s
+            });
+            e.op(0xfd);
+            e.uleb(switch (melem) {
+                1 => 0x64, // i8x16.bitmask
+                2 => 0x84, // i16x8.bitmask
+                4 => 0xa4, // i32x4.bitmask
+                else => 0xc4, // i64x2.bitmask
+            });
+            e.op(W.i64_ext_u);
+            if (mq != 0) {
+                e.k64(@as(u64, mq) * mper);
+                e.op(W.i64_shl);
+            }
+            e.get(l_t0);
+            e.op(W.i64_or);
+            e.set(l_t0);
+        }
+        e.get(l_t0);
+        e.set(kLocal(@intCast(ins.evex_reg & 7)));
+        return;
+    }
     const is_test = form >= 14 and form <= 21;
     const elem: u8 = if (is_test)
         switch (form) {
@@ -4956,6 +5023,735 @@ fn emitEvexPermD(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
 }
 
+/// Source selector for the shared per-quarter EVEX permute engine.
+const EvexPermSrc = union(enum) { old_dst, reg: u5, mem, snap: u32 };
+
+fn evexSrcQuarter(e: *Emit, dst: u5, src: EvexPermSrc, rr: u2, out: u32) void {
+    switch (src) {
+        .old_dst => zmmQLoad(e, dst, rr, out),
+        .reg => |r| zmmQLoad(e, r, rr, out),
+        .snap => |base| {
+            e.get(base + rr);
+            e.set(out);
+        },
+        .mem => {
+            evexQuarterAddr(e, rr);
+            memLoad128(e);
+            e.set(out);
+        },
+    }
+}
+
+/// VPERM-style lane permutation across the 128-bit quarters of one or two
+/// source vectors. Each output lane takes source lane `idx & selmask`; with
+/// two sources the second supplies indices >= n. VPERMI2/T2, VPERMW and
+/// VPERMD/Q all reduce to this shape.
+fn emitEvexPermAcross(
+    e: *Emit,
+    ins: *const Insn,
+    pc: u64,
+    next: u64,
+    elem: u8,
+    selmask: u32,
+    idxsrc: EvexPermSrc,
+    d0: EvexPermSrc,
+    d1: ?EvexPermSrc,
+) void {
+    const ll = ins.evex_ll;
+    const quarters = evexQuarters(ins);
+    const per: u32 = 16 / elem;
+    const logper: u3 = switch (elem) {
+        1 => 4,
+        2 => 3,
+        4 => 2,
+        else => 1,
+    };
+    const sh: u3 = 4 - logper;
+    const dst: u5 = @intCast(ins.evex_reg);
+    if (ins.mem) {
+        evexMemBase(e, ins, next);
+        evexQuarterAddr(e, 0);
+        tlbRead(e, pc, @as(u8, 16) << @intCast(ll));
+    }
+    // Replicate the low byte of each idx lane across that lane's bytes.
+    const bmask: [16]u8 = switch (elem) {
+        1 => .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+        2 => .{ 0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14 },
+        4 => .{ 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12 },
+        else => .{ 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8 },
+    };
+    const ramp: [16]u8 = switch (elem) {
+        1 => .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        2 => .{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 },
+        4 => .{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 },
+        else => .{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 },
+    };
+    const nsrcq: u32 = if (d1 == null) quarters else @as(u32, quarters) * 2;
+    var q: u3 = 0;
+    while (q < quarters) : (q += 1) {
+        switch (idxsrc) {
+            .old_dst => zmmQLoad(e, dst, @intCast(q), l_vtmp3),
+            .reg => |r| zmmQLoad(e, r, @intCast(q), l_vtmp3),
+            .snap => |base| {
+                e.get(base + q);
+                e.set(l_vtmp3);
+            },
+            .mem => unreachable,
+        }
+        e.get(l_vtmp3);
+        e.get(l_vtmp3);
+        e.op(0xfd);
+        e.uleb(0x0d);
+        e.ops(&bmask);
+        e.set(l_vtmp3);
+        // idxm = idx & selmask
+        e.get(l_vtmp3);
+        avxConst(e, @splat(@as(u8, @intCast(selmask))));
+        e.op(0xfd);
+        e.uleb(0x4e);
+        e.set(l_vtmp3);
+        // within = ((idxm & (per-1)) << sh) + ramp
+        e.get(l_vtmp3);
+        avxConst(e, @splat(@as(u8, @intCast(per - 1))));
+        e.op(0xfd);
+        e.uleb(0x4e);
+        e.k32(sh);
+        e.op(0xfd);
+        e.uleb(0x6b);
+        avxConst(e, ramp);
+        e.op(0xfd);
+        e.uleb(0x6e);
+        e.set(l_vtmp4);
+        // qsel = (idxm >> logper) & (nsrcq-1)
+        e.get(l_vtmp3);
+        e.k32(logper);
+        e.op(0xfd);
+        e.uleb(0x6d);
+        avxConst(e, @splat(@as(u8, @intCast(nsrcq - 1))));
+        e.op(0xfd);
+        e.uleb(0x4e);
+        e.set(l_vtmp3);
+        zeroV128Local(e, l_vtmp5);
+        var r: u32 = 0;
+        while (r < nsrcq) : (r += 1) {
+            if (d1 != null and r >= quarters) {
+                evexSrcQuarter(e, dst, d1.?, @intCast(r - quarters), l_vtmp6);
+            } else evexSrcQuarter(e, dst, d0, @intCast(r), l_vtmp6);
+            e.get(l_vtmp6);
+            e.get(l_vtmp4);
+            e.op(0xfd);
+            e.uleb(0x0e); // i8x16.swizzle
+            e.set(l_vtmp2);
+            e.get(l_vtmp3);
+            avxConst(e, @splat(@as(u8, @intCast(r))));
+            e.op(0xfd);
+            e.uleb(0x23); // i8x16.eq
+            e.set(l_vtmp6);
+            avxBitselectV(e, l_vtmp5, l_vtmp2, l_vtmp6, l_vtmp5);
+        }
+        evexPermStoreMasked(e, ins, @intCast(q), elem, per, l_vtmp5);
+    }
+    var qz: u3 = q;
+    while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
+}
+
+fn emitEvexPermI2(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const form = ins.form;
+    const elem: u8 = switch (form) {
+        0, 6 => 1,
+        1, 7 => 2,
+        2, 4, 8, 10 => 4,
+        else => 8,
+    };
+    const n: u32 = (@as(u32, 16) << @intCast(ins.evex_ll)) / elem;
+    const a4: u5 = @intCast(ins.evex_v);
+    const b4: u5 = @intCast(ins.evex_rm);
+    const t2 = form >= 6;
+    const dst: u5 = @intCast(ins.evex_reg);
+    var idx: EvexPermSrc = if (t2) .{ .reg = a4 } else .old_dst;
+    var d0: EvexPermSrc = if (t2) .old_dst else .{ .reg = a4 };
+    if (t2) {
+        // VPERMT2 reads its table0 in the old destination, which the
+        // per-quarter stores overwrite. Snapshot the old quarters first.
+        const quarters = evexQuarters(ins);
+        var sq: u3 = 0;
+        while (sq < quarters) : (sq += 1) zmmQLoad(e, dst, @intCast(sq), l_vtmp7 + @as(u32, sq));
+        d0 = .{ .snap = l_vtmp7 };
+        idx = .{ .reg = a4 };
+    }
+    const d1: EvexPermSrc = if (ins.mem) .mem else .{ .reg = b4 };
+    emitEvexPermAcross(e, ins, pc, next, elem, 2 * n - 1, idx, d0, d1);
+}
+
+fn emitEvexPermW(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const n: u32 = (@as(u32, 16) << @intCast(ins.evex_ll)) / 2;
+    const a4: u5 = @intCast(ins.evex_v);
+    const b4: u5 = @intCast(ins.evex_rm);
+    const d0: EvexPermSrc = if (ins.mem) .mem else .{ .reg = b4 };
+    emitEvexPermAcross(e, ins, pc, next, 2, n - 1, .{ .reg = a4 }, d0, null);
+}
+
+fn emitEvexPshufB(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const ll = ins.evex_ll;
+    const quarters = evexQuarters(ins);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const a4: u5 = @intCast(ins.evex_v);
+    const b4: u5 = @intCast(ins.evex_rm);
+    if (ins.mem) {
+        evexMemBase(e, ins, next);
+        evexQuarterAddr(e, 0);
+        tlbRead(e, pc, @as(u8, 16) << @intCast(ll));
+    }
+    var q: u3 = 0;
+    while (q < quarters) : (q += 1) {
+        zmmQLoad(e, a4, @intCast(q), l_vtmp3);
+        if (ins.mem) {
+            evexQuarterAddr(e, @intCast(q));
+            memLoad128(e);
+            e.set(l_vtmp4);
+        } else zmmQLoad(e, b4, @intCast(q), l_vtmp4);
+        e.get(l_vtmp4);
+        e.set(l_vtmp5);
+        // idx = ctrl & 0x0f
+        e.get(l_vtmp5);
+        avxConst(e, @splat(@as(u8, 0x0f)));
+        e.op(0xfd);
+        e.uleb(0x4e);
+        e.set(l_vtmp5);
+        e.get(l_vtmp3);
+        e.get(l_vtmp5);
+        e.op(0xfd);
+        e.uleb(0x0e); // swizzle
+        e.set(l_vtmp2);
+        // high bit set in the control byte => zero.
+        e.get(l_vtmp4);
+        avxConst(e, [_]u8{0} ** 16);
+        e.op(0xfd);
+        e.uleb(0x25); // i8x16.lt_s
+        e.set(l_vtmp6);
+        zeroV128Local(e, l_vtmp5);
+        avxBitselectV(e, l_vtmp2, l_vtmp5, l_vtmp6, l_vtmp3);
+        evexPermStoreMasked(e, ins, @intCast(q), 1, 16, l_vtmp3);
+    }
+    var qz: u3 = q;
+    while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
+}
+
+fn emitEvexShuf(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const pd = ins.form == 1;
+    const elem: u8 = if (pd) 8 else 4;
+    const per: u32 = 16 / elem;
+    const quarters = evexQuarters(ins);
+    const dst: u5 = @intCast(ins.evex_reg);
+    const a4: u5 = @intCast(ins.evex_v);
+    const b4: u5 = @intCast(ins.evex_rm);
+    const mask = ins.evex_mask;
+    const outq = [4]u32{ l_vtmp2, l_vtmp3, l_vtmp4, l_vtmp5 };
+    if (ins.mem) {
+        evexMemBase(e, ins, next);
+        evexQuarterAddr(e, 0);
+        tlbRead(e, pc, @as(u8, 16) << @intCast(ins.evex_ll));
+    }
+    var q: u3 = 0;
+    while (q < quarters) : (q += 1) {
+        if (mask != 0 and ins.evex_zero) {
+            zeroV128Local(e, outq[q]);
+        } else zmmQLoad(e, dst, @intCast(q), outq[q]);
+    }
+    q = 0;
+    while (q < quarters) : (q += 1) {
+        var j: u32 = 0;
+        while (j < per) : (j += 1) {
+            const i = @as(u32, q) * per + j;
+            var src: u5 = a4;
+            var slot: u32 = 0;
+            if (pd) {
+                if (j == 0) {
+                    slot = @as(u32, q) * per + @as(u32, @intCast((ins.imm >> @intCast(2 * q)) & 1));
+                } else {
+                    src = b4;
+                    slot = @as(u32, q) * per + @as(u32, @intCast((ins.imm >> @intCast(2 * q + 1)) & 1));
+                }
+            } else {
+                src = if (j < 2) a4 else b4;
+                slot = @as(u32, q) * per + @as(u32, @intCast((ins.imm >> @intCast(2 * j)) & 3));
+            }
+            if (mask != 0) {
+                evexElemOn(e, kLocal(@intCast(mask)), i);
+                e.open(0x04, W.void_t);
+            }
+            if (ins.mem) {
+                evexMemElem(e, l_t0, slot * elem, elem);
+            } else evexElemLoad(e, src, slot, elem);
+            evexElemPut(e, outq[q], j, elem);
+            if (mask != 0) e.close();
+        }
+    }
+    q = 0;
+    while (q < quarters) : (q += 1) zmmQStore(e, dst, @intCast(q), outq[q]);
+    var qz: u3 = quarters;
+    while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
+}
+
+fn emitEvexPmovM(e: *Emit, ins: *const Insn, _: u64, _: u64) void {
+    const elem: u8 = switch (ins.form) {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        else => 8,
+    };
+    const quarters = evexQuarters(ins);
+    const per: u32 = 16 / elem;
+    const dst: u5 = @intCast(ins.evex_reg);
+    const kk = kLocal(@intCast(ins.evex_rm & 7));
+    var q: u3 = 0;
+    while (q < quarters) : (q += 1) {
+        evexElemMask(e, kk, @as(u32, q) * per, elem, l_vtmp3);
+        zmmQStore(e, dst, @intCast(q), l_vtmp3);
+    }
+    var qz: u3 = q;
+    while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
+}
+
+/// Load the element at runtime index `cnt` (i32 local) from a zmm register
+/// into l_t0, zero-extended to i64.
+fn evexRegElemDyn(e: *Emit, reg: u5, cnt: u32, elem: u8, quarters: u3) void {
+    const per: u32 = 16 / elem;
+    const logper: u3 = switch (elem) {
+        1 => 4,
+        2 => 3,
+        4 => 2,
+        else => 1,
+    };
+    const sh: u3 = 4 - logper;
+    const ramp: [16]u8 = switch (elem) {
+        1 => .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        2 => .{ 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1 },
+        4 => .{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 },
+        else => .{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 },
+    };
+    e.get(cnt);
+    e.k32(@intCast(per - 1));
+    e.op(W.i32_and);
+    e.k32(sh);
+    e.op(W.i32_shl);
+    e.op(0xfd);
+    e.uleb(0x0f); // i8x16.splat
+    avxConst(e, ramp);
+    e.op(0xfd);
+    e.uleb(0x6e);
+    e.set(l_vtmp5);
+    zmmQLoad(e, reg, 0, l_vtmp6);
+    var k: u3 = 1;
+    while (k < quarters) : (k += 1) {
+        zmmQLoad(e, reg, @intCast(k), l_vtmp2);
+        e.get(l_vtmp2);
+        e.get(l_vtmp6);
+        e.get(cnt);
+        e.k32(logper);
+        e.op(W.i32_shr_u);
+        e.k32(@intCast(k));
+        e.op(W.i32_eq);
+        e.op(W.select);
+        e.set(l_vtmp6);
+    }
+    e.get(l_vtmp6);
+    e.get(l_vtmp5);
+    e.op(0xfd);
+    e.uleb(0x0e); // swizzle
+    e.op(0xfd);
+    e.uleb(switch (elem) {
+        1 => 0x16, // i8x16.extract_lane_u
+        2 => 0x19, // i16x8.extract_lane_u
+        4 => 0x1b, // i32x4.extract_lane
+        else => 0x1d, // i64x2.extract_lane
+    });
+    e.uleb(0);
+    if (elem != 8) e.op(W.i64_ext_u);
+    e.set(l_t0);
+}
+
+fn emitEvexExpand(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const form = ins.form;
+    const elem: u8 = if (form == 0 or form == 2) 4 else 8;
+    const ll = ins.evex_ll;
+    const quarters = evexQuarters(ins);
+    const per: u32 = 16 / elem;
+    const n: u32 = (@as(u32, 16) << @intCast(ll)) / elem;
+    const dst: u5 = @intCast(ins.evex_reg);
+    const src: u5 = @intCast(ins.evex_rm);
+    const mask = ins.evex_mask;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_t1); // base
+    }
+    if (mask != 0 and ins.evex_zero) {
+        var zq: u3 = 0;
+        while (zq < quarters) : (zq += 1) zmmQZero(e, dst, @intCast(zq));
+    }
+    e.k32(0);
+    e.set(l_idx);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (mask != 0) {
+            evexElemOn(e, kLocal(@intCast(mask)), i);
+            e.open(0x04, W.void_t);
+        }
+        if (ins.mem) {
+            e.get(l_t1);
+            e.get(l_idx);
+            e.op(W.i64_ext_u);
+            if (elem != 1) {
+                e.k64(elem);
+                e.op(W.i64_mul);
+            }
+            e.op(W.i64_add);
+            e.set(l_va);
+            tlbRead(e, pc, elem);
+            memLoad(e, elem);
+            e.set(l_t0);
+        } else evexRegElemDyn(e, src, l_idx, elem, quarters);
+        const qq: u2 = @intCast(i / per);
+        // The zeroing pass above already cleared inactive lanes, so
+        // accumulate into the destination quarter rather than restarting
+        // from zero for every active lane.
+        zmmQLoad(e, dst, qq, l_vtmp3);
+        evexElemPut(e, l_vtmp3, i % per, elem);
+        zmmQStore(e, dst, qq, l_vtmp3);
+        e.get(l_idx);
+        e.k32(1);
+        e.op(0x6a); // i32.add
+        e.set(l_idx);
+        if (mask != 0) e.close();
+    }
+    var qz: u3 = quarters;
+    while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
+}
+
+fn emitEvexCompress(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const form = ins.form;
+    const elem: u8 = if (form == 0 or form == 2) 4 else 8;
+    const ll = ins.evex_ll;
+    const quarters = evexQuarters(ins);
+    const per: u32 = 16 / elem;
+    const n: u32 = (@as(u32, 16) << @intCast(ll)) / elem;
+    const logper: u3 = if (elem == 8) 1 else 2;
+    const src: u5 = @intCast(ins.evex_reg);
+    const dst: u5 = @intCast(ins.evex_rm);
+    const mask = ins.evex_mask;
+    if (ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_t1); // base
+        e.k32(0);
+        e.set(l_idx);
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (mask != 0) {
+                evexElemOn(e, kLocal(@intCast(mask)), i);
+                e.open(0x04, W.void_t);
+            }
+            evexElemLoad(e, src, i, elem);
+            e.get(l_t1);
+            e.get(l_idx);
+            e.op(W.i64_ext_u);
+            if (elem != 1) {
+                e.k64(elem);
+                e.op(W.i64_mul);
+            }
+            e.op(W.i64_add);
+            e.set(l_va);
+            tlbWriteCheck(e, pc, elem);
+            e.get(l_t0);
+            e.set(l_val);
+            memStore(e, elem);
+            e.get(l_idx);
+            e.k32(1);
+            e.op(0x6a);
+            e.set(l_idx);
+            if (mask != 0) e.close();
+        }
+        return;
+    }
+    if (mask != 0 and ins.evex_zero) {
+        var zq: u3 = 0;
+        while (zq < 4) : (zq += 1) zmmQZero(e, dst, @intCast(zq));
+    }
+    const laneids: [16]u8 = if (elem == 4)
+        .{ 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0 }
+    else
+        .{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 };
+    e.k32(0);
+    e.set(l_idx);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (mask != 0) {
+            evexElemOn(e, kLocal(@intCast(mask)), i);
+            e.open(0x04, W.void_t);
+        }
+        evexElemLoad(e, src, i, elem);
+        e.get(l_t0);
+        if (elem == 4) {
+            e.op(W.i32_wrap);
+            e.op(0xfd);
+            e.uleb(0x11); // i32x4.splat
+        } else {
+            e.op(0xfd);
+            e.uleb(0x12); // i64x2.splat
+        }
+        e.set(l_vtmp);
+        var qo: u3 = 0;
+        while (qo < quarters) : (qo += 1) {
+            e.get(l_idx);
+            e.k32(logper);
+            e.op(W.i32_shr_u);
+            e.k32(@intCast(qo));
+            e.op(W.i32_eq);
+            e.open(0x04, W.void_t);
+            // mask = (lane-id == cnt % per)
+            avxConst(e, laneids);
+            e.get(l_idx);
+            e.k32(@intCast(per - 1));
+            e.op(W.i32_and);
+            if (elem == 8) e.op(W.i64_ext_u);
+            e.op(0xfd);
+            e.uleb(if (elem == 4) 0x11 else 0x12);
+            e.op(0xfd);
+            e.uleb(if (elem == 4) 0x37 else 0xd6); // i32x4/i64x2.eq
+            e.set(l_vtmp6);
+            zmmQLoad(e, dst, @intCast(qo), l_vtmp4);
+            avxBitselectV(e, l_vtmp4, l_vtmp, l_vtmp6, l_vtmp4);
+            zmmQStore(e, dst, @intCast(qo), l_vtmp4);
+            e.close();
+        }
+        e.get(l_idx);
+        e.k32(1);
+        e.op(0x6a);
+        e.set(l_idx);
+        if (mask != 0) e.close();
+    }
+    var qz: u3 = quarters;
+    while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
+}
+
+fn evexElemLoad(e: *Emit, reg: u5, i: u32, elem: u8) void {
+    const per: u32 = 16 / elem;
+    const q: u2 = @intCast(i / per);
+    const idx = i % per;
+    zmmQLoad(e, reg, q, l_vtmp6);
+    e.get(l_vtmp6);
+    e.op(0xfd);
+    e.uleb(switch (elem) {
+        1 => 0x16,
+        2 => 0x19,
+        4 => 0x1b,
+        else => 0x1d,
+    });
+    e.uleb(idx);
+    if (elem != 8) e.op(W.i64_ext_u);
+    e.set(l_t0);
+}
+
+fn evexElemPut(e: *Emit, out: u32, idx: u32, elem: u8) void {
+    e.get(out);
+    e.get(l_t0);
+    if (elem != 8) e.op(W.i32_wrap);
+    e.simd(switch (elem) {
+        1 => 0x17,
+        2 => 0x1a,
+        4 => 0x1c,
+        else => 0x1e,
+    });
+    e.uleb(idx);
+    e.set(out);
+}
+
+fn evexMemElem(e: *Emit, base: u32, off: u32, elem: u8) void {
+    e.get(base);
+    if (off != 0) {
+        e.k64(off);
+        e.op(W.i64_add);
+    }
+    e.set(l_va);
+    memLoad(e, elem);
+    e.set(l_t0);
+}
+
+fn emitEvexPermMisc(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
+    const form = ins.form;
+    const ll = ins.evex_ll;
+    const quarters = evexQuarters(ins);
+    const elem: u8 = if (form & 1 != 0) 8 else 4;
+    const per: u32 = 16 / elem;
+    const n: u32 = (@as(u32, 16) << @intCast(ll)) / elem;
+    const dst: u5 = @intCast(ins.evex_reg);
+    const a4: u5 = @intCast(ins.evex_v);
+    const b4: u5 = @intCast(ins.evex_rm);
+    const outq = [4]u32{ l_vtmp2, l_vtmp3, l_vtmp4, l_vtmp5 };
+    // Source memory base (b or extract destination).
+    var mem = false;
+    if (form <= 17 and ins.mem) {
+        emitEa(e, ins, next, true);
+        e.set(l_t1);
+        evexQuarterAddr(e, 0); // l_t0 = base via meta? set l_t0 from l_t1
+        // tlbRead the full operand (16 or VL bytes)
+        const bytes: u8 = if (form >= 14) 16 else @as(u8, 16) << @intCast(ll);
+        e.get(l_t1);
+        e.set(l_va);
+        tlbRead(e, pc, bytes);
+        mem = true;
+    }
+    if (form >= 8 and form <= 13) {
+        var q: u3 = 0;
+        while (q < quarters) : (q += 1) {
+            if (ins.evex_mask != 0 and ins.evex_zero) {
+                zeroV128Local(e, outq[q]);
+            } else zmmQLoad(e, dst, @intCast(q), outq[q]);
+        }
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (ins.evex_mask != 0) {
+                evexElemOn(e, kLocal(@intCast(ins.evex_mask)), i);
+                e.open(0x04, W.void_t);
+            }
+            var sel: u32 = 0;
+            var from_b = false;
+            if (form <= 11) {
+                const lanes: u32 = @as(u32, 1) << @intCast(ll);
+                const l = i / per;
+                sel = (@as(u32, @truncate(ins.imm)) >> @intCast(2 * l)) & 3;
+                from_b = lanes != 1 and l * 2 >= lanes;
+                sel = sel * per + (i % per);
+            } else {
+                const sh: u32 = @intCast(ins.imm);
+                const k = (i + sh) % n;
+                from_b = i + sh < n;
+                sel = k;
+            }
+            if (from_b) {
+                if (mem) evexMemElem(e, l_t1, sel * elem, elem) else evexElemLoad(e, b4, sel, elem);
+            } else {
+                evexElemLoad(e, a4, sel, elem);
+            }
+            const qq: u2 = @intCast(i / per);
+            evexElemPut(e, outq[qq], i % per, elem);
+            if (ins.evex_mask != 0) e.close();
+        }
+    } else if (form >= 14 and form <= 17) {
+        // VINSERT F/I 32x4/64x2: merge masking reads the old destination,
+        // and the mask applies to every element (inactive -> old/zero).
+        var q: u3 = 0;
+        while (q < quarters) : (q += 1) {
+            if (ins.evex_mask != 0 and ins.evex_zero) {
+                zeroV128Local(e, outq[q]);
+            } else zmmQLoad(e, dst, @intCast(q), outq[q]);
+        }
+        const lanes: u32 = @as(u32, 1) << @intCast(ll);
+        const lane_sel: u32 = if (lanes == 1) 0 else (@as(u32, @truncate(ins.imm)) & (lanes - 1));
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (ins.evex_mask != 0) {
+                evexElemOn(e, kLocal(@intCast(ins.evex_mask)), i);
+                e.open(0x04, W.void_t);
+            }
+            if (i / per == lane_sel) {
+                if (mem) evexMemElem(e, l_t1, (i % per) * elem, elem) else evexElemLoad(e, b4, i % per, elem);
+            } else evexElemLoad(e, a4, i, elem);
+            const qq: u2 = @intCast(i / per);
+            evexElemPut(e, outq[qq], i % per, elem);
+            if (ins.evex_mask != 0) e.close();
+        }
+    } else {
+        // VEXTRACT F/I 32x4/64x2: one 128-bit lane of reg to r/m.
+        const src4: u5 = dst;
+        const lanes: u32 = @as(u32, 1) << @intCast(ll);
+        const lane_sel: u32 = if (lanes == 1) 0 else (@as(u32, @truncate(ins.imm)) & (lanes - 1));
+        if (!ins.mem) {
+            const dd: u5 = b4;
+            // Only the low 128-bit lane is preserved for merge masking;
+            // everything else is zeroed.
+            if (ins.evex_mask != 0 and ins.evex_zero) {
+                zeroV128Local(e, outq[0]);
+            } else zmmQLoad(e, dd, 0, outq[0]);
+            var qq: u3 = 1;
+            while (qq < quarters) : (qq += 1) zeroV128Local(e, outq[qq]);
+            var j: u32 = 0;
+            while (j < per) : (j += 1) {
+                if (ins.evex_mask != 0) {
+                    evexElemOn(e, kLocal(@intCast(ins.evex_mask)), j);
+                    e.open(0x04, W.void_t);
+                }
+                evexElemLoad(e, src4, lane_sel * per + j, elem);
+                evexElemPut(e, outq[0], j, elem);
+                if (ins.evex_mask != 0) e.close();
+            }
+            // zero everything above the low 128-bit lane
+            e.k64(0);
+            e.set(l_t0);
+            var z: u32 = per;
+            while (z < 64 / elem) : (z += 1) {
+                const zq: u2 = @intCast(z / per);
+                evexElemPut(e, outq[zq], z % per, elem);
+            }
+            var qz: u3 = 0;
+            while (qz < quarters) : (qz += 1) zmmQStore(e, dd, @intCast(qz), outq[qz]);
+            var qzz: u3 = quarters;
+            while (qzz < 4) : (qzz += 1) zmmQZero(e, dd, @intCast(qzz));
+            return;
+        }
+        // memory destination: pre-check active elements, then write
+        emitEa(e, ins, next, true);
+        e.set(l_t1);
+        var j: u32 = 0;
+        while (j < per) : (j += 1) {
+            if (ins.evex_mask != 0 and !ins.evex_zero) {
+                evexElemOn(e, kLocal(@intCast(ins.evex_mask)), j);
+                e.open(0x04, W.void_t);
+                e.get(l_t1);
+                if (j != 0) {
+                    e.k64(j * elem);
+                    e.op(W.i64_add);
+                }
+                e.set(l_va);
+                tlbWriteCheck(e, pc, elem);
+                e.close();
+            } else if (ins.evex_mask == 0) {
+                e.get(l_t1);
+                if (j != 0) {
+                    e.k64(j * elem);
+                    e.op(W.i64_add);
+                }
+                e.set(l_va);
+                tlbWriteCheck(e, pc, elem);
+            }
+        }
+        j = 0;
+        while (j < per) : (j += 1) {
+            const on = ins.evex_mask == 0;
+            if (ins.evex_mask != 0) {
+                evexElemOn(e, kLocal(@intCast(ins.evex_mask)), j);
+                e.open(0x04, W.void_t);
+            }
+            _ = on;
+            e.get(l_t1);
+            if (j != 0) {
+                e.k64(j * elem);
+                e.op(W.i64_add);
+            }
+            e.set(l_va);
+            evexElemLoad(e, src4, lane_sel * per + j, elem);
+            e.get(l_t0);
+            e.set(l_val);
+            memStore(e, elem);
+            if (ins.evex_mask != 0) e.close();
+        }
+        return;
+    }
+    var q: u3 = 0;
+    while (q < quarters) : (q += 1) zmmQStore(e, dst, @intCast(q), outq[q]);
+    var qz: u3 = quarters;
+    while (qz < 4) : (qz += 1) zmmQZero(e, dst, @intCast(qz));
+}
+
 fn emitEvexPermil(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const quarters = evexQuarters(ins);
     const elem: u8 = if (ins.form & 1 != 0) 8 else 4;
@@ -5026,7 +5822,14 @@ fn emitEvex2(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const sub: decode.Evex2 = @enumFromInt(ins.aux);
     switch (sub) {
         .bcast => emitEvexBcast(e, ins, pc, next),
-        .perm => if (ins.form <= 3) emitEvexPermD(e, ins, pc, next) else emitEvexPermil(e, ins, pc, next),
+        .perm => if (ins.form <= 3) emitEvexPermD(e, ins, pc, next) else if (ins.form <= 7) emitEvexPermil(e, ins, pc, next) else emitEvexPermMisc(e, ins, pc, next),
+        .permi2 => emitEvexPermI2(e, ins, pc, next),
+        .permw => emitEvexPermW(e, ins, pc, next),
+        .pshufb => emitEvexPshufB(e, ins, pc, next),
+        .pmovm => emitEvexPmovM(e, ins, pc, next),
+        .shuf => emitEvexShuf(e, ins, pc, next),
+        .expand => emitEvexExpand(e, ins, pc, next),
+        .compress => emitEvexCompress(e, ins, pc, next),
         else => unreachable,
     }
 }
@@ -7066,13 +7869,57 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
                         rbits |= @as(u16, 1) << @intCast(em);
                     }
                 }
-            } else if (esub == .perm and ins.form <= 7) {
+            } else if (esub == .perm and ins.form <= 21) {
                 if (er < 16) wbits |= @as(u16, 1) << @intCast(er);
                 if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
                 if (ins.form <= 3 or ins.form >= 6) {
                     const ev: u5 = @intCast(ins.evex_v);
                     if (ev < 16) rbits |= @as(u16, 1) << @intCast(ev);
                 }
+                // extract forms write the register r/m destination
+                if (ins.form >= 18 and !ins.mem and em < 16) wbits |= @as(u16, 1) << @intCast(em);
+            } else if (esub == .permi2) {
+                if (er < 16) {
+                    wbits |= @as(u16, 1) << @intCast(er);
+                    rbits |= @as(u16, 1) << @intCast(er); // old dst is a table/idx
+                }
+                if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
+                const ev: u5 = @intCast(ins.evex_v);
+                if (ev < 16) rbits |= @as(u16, 1) << @intCast(ev);
+            } else if (esub == .expand) {
+                if (er < 16) {
+                    wbits |= @as(u16, 1) << @intCast(er);
+                    rbits |= @as(u16, 1) << @intCast(er);
+                }
+                if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
+            } else if (esub == .compress) {
+                const ev: u5 = @intCast(ins.evex_reg);
+                if (ev < 16) rbits |= @as(u16, 1) << @intCast(ev); // source
+                if (ins.mem) {
+                    // memory destination, no vector write
+                } else if (em < 16) {
+                    wbits |= @as(u16, 1) << @intCast(em);
+                    rbits |= @as(u16, 1) << @intCast(em); // merge
+                }
+            } else if (esub == .pmovm) {
+                if (er < 16) wbits |= @as(u16, 1) << @intCast(er);
+                k_r |= @as(u8, 1) << @intCast(ins.evex_rm & 7);
+            } else if (esub == .shuf) {
+                if (er < 16) {
+                    wbits |= @as(u16, 1) << @intCast(er);
+                    rbits |= @as(u16, 1) << @intCast(er); // merge
+                }
+                if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
+                const ev: u5 = @intCast(ins.evex_v);
+                if (ev < 16) rbits |= @as(u16, 1) << @intCast(ev);
+            } else if (esub == .pshufb or esub == .permw) {
+                if (er < 16) {
+                    wbits |= @as(u16, 1) << @intCast(er);
+                    if (esub == .permw) rbits |= @as(u16, 1) << @intCast(er);
+                }
+                if (!ins.mem and em < 16) rbits |= @as(u16, 1) << @intCast(em);
+                const ev: u5 = @intCast(ins.evex_v);
+                if (ev < 16) rbits |= @as(u16, 1) << @intCast(ev);
             }
             xmm_r |= rbits;
             xmm_w |= wbits;
@@ -7159,7 +8006,7 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
         // The v128 scratch locals and the k0..k7 i64 locals are declared
         // whenever SIMD is available; a block may touch only registers
         // 16..31 (memory-backed) or only k.
-        e.ops(&.{ 0x04, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm * 2 + 6, W.v128_t, 0x08, W.i64_t });
+        e.ops(&.{ 0x04, n_i64_locals, W.i64_t, 0x01, W.i32_t, n_xmm * 2 + 10, W.v128_t, 0x08, W.i64_t });
     } else {
         e.ops(&.{ 0x02, n_i64_locals, W.i64_t, 0x01, W.i32_t });
     }

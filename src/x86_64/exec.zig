@@ -4551,22 +4551,23 @@ fn evex2Perm(s: St, ins: *const Insn) Error!Exit {
         }
     } else if (form >= 14 and form <= 17) {
         const a = zmmGet(s.r, @intCast(ins.evex_v));
-        out = a;
+        // Merge masking reads the old destination register, not SRC1;
+        // every element follows the mask, not just the inserted lane.
+        if (ins.evex_zero) {
+            out = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+        } else out = zmmGet(s.r, dst);
         const lanes = evexVlBytes(ins) / 16;
         const lane_sel: u32 = if (lanes == 1) 0 else @intCast(ins.imm & (lanes - 1));
         const per: u8 = 16 / elem;
-        var j: u32 = 0;
-        while (j < per) : (j += 1) {
-            const i = lane_sel * per + j;
-            if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
-                if (ins.evex_zero) lanePut(&out, i, elem, 0);
-                continue;
-            }
-            const v: u64 = if (ins.mem)
-                try common.readMem(s, eaOf(s, ins) +% j * elem, elem, ins.pfx.seg)
+        const b = if (ins.mem) null else zmmGet(s.r, @intCast(ins.evex_rm));
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) continue;
+            const v: u64 = if (i / per == lane_sel)
+                (if (b) |bb| laneGet(bb, i % per, elem) else try common.readMem(s, eaOf(s, ins) +% (i % per) * elem, elem, ins.pfx.seg))
             else
-                laneGet(zmmGet(s.r, @intCast(ins.evex_rm)), j, elem);
-            lanePut(&out, i, elem, if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) laneGet(a, i, elem) else v);
+                laneGet(a, i, elem);
+            lanePut(&out, i, elem, v);
         }
     } else if (form >= 18 and form <= 21) {
         const src = zmmGet(s.r, @intCast(ins.evex_reg));
@@ -4610,9 +4611,9 @@ fn evex2Perm(s: St, ins: *const Insn) Error!Exit {
 fn evex2PermI2(s: St, ins: *const Insn) Error!Exit {
     const form = ins.form;
     const elem: u8 = switch (form) {
-        0, 4, 6, 10 => 1,
-        1, 5, 7, 11 => 2,
-        2, 8 => 4,
+        0, 6 => 1,
+        1, 7 => 2,
+        2, 4, 8, 10 => 4,
         else => 8,
     };
     const n = evexLanes(ins, elem);
@@ -4773,6 +4774,43 @@ fn evex2Bcast(s: St, ins: *const Insn) Error!Exit {
             continue;
         }
         lanePut(&out, i, elem, q);
+    }
+    zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
+    return .next;
+}
+
+fn evex2Shuf(s: St, ins: *const Insn) Error!Exit {
+    const pd = ins.form == 1;
+    const elem: u8 = if (pd) 8 else 4;
+    const per: u32 = 16 / elem;
+    const n = evexLanes(ins, elem);
+    const a = zmmGet(s.r, @intCast(ins.evex_v));
+    const b = try evexReadOperand(s, ins, elem, n);
+    const dst: u5 = @intCast(ins.evex_reg);
+    var out = zmmGet(s.r, dst);
+    var i: u32 = 0;
+    while (i < n) : (i += 1) {
+        if (ins.evex_mask != 0 and !evexOn(s.r, ins.evex_mask, i)) {
+            if (ins.evex_zero) lanePut(&out, i, elem, 0);
+            continue;
+        }
+        const lane = i / per;
+        const j = i % per;
+        const v: u64 = if (pd) blk: {
+            if (j == 0) {
+                const idx: u32 = @intCast((ins.imm >> @intCast(2 * lane)) & 1);
+                break :blk laneGet(a, lane * per + idx, 8);
+            } else {
+                const idx: u32 = @intCast((ins.imm >> @intCast(2 * lane + 1)) & 1);
+                break :blk laneGet(b, lane * per + idx, 8);
+            }
+        } else blk: {
+            // dword j: 0,1 from a (imm bits 2j); 2,3 from b.
+            const src = if (j < 2) a else b;
+            const idx: u32 = @intCast((ins.imm >> @intCast(2 * j)) & 3);
+            break :blk laneGet(src, lane * per + idx, 4);
+        };
+        lanePut(&out, i, elem, v);
     }
     zmmPutVl(s.r, dst, out, @intCast(ins.evex_ll));
     return .next;
@@ -5323,6 +5361,7 @@ fn evex2Op(s: St, ins: *const Insn) Error!Exit {
         .compress => evex2Compress(s, ins),
         .bcast => evex2Bcast(s, ins),
         .pshufb => evex2PshufB(s, ins),
+        .shuf => evex2Shuf(s, ins),
         .pshufd => evex2PshufD(s, ins),
         .gather => evex2GatherScatter(s, ins, false),
         .scatter => evex2GatherScatter(s, ins, true),

@@ -1088,6 +1088,22 @@ packed FP hands back. A mixed EVEX FP loop still benefits from
 compiled integer scaffolding (Callgrind 260.54 -> 41.17, paired B/A
 0.629). NaN payload/sign remains canonical (residual).
 
+### Stage 4ak: EVEX non-FP permute/compress/expand (2026-12-01)
+
+Translated VPERMI2/T2 B/W/D/Q/PS/PD (VPERMT2 snapshots the old
+destination into `l_vtmp7..10` before the per-quarter stores),
+VSHUFF/VSHUFI 32X4/64X2, VALIGND/Q, VINSERT/VEXTRACT F/I, compress/
+expand D/Q/PS/PD (reg+mem, merge/zero), VPMOVM2* and VPMOV*2M,
+VPSHUFB 512 and VPERMW. EVEX VSHUFPS/PD was added to the decoder and
+interpreter. Interpreter fixes: VPERMI2*/T2* PS/PD element size and
+VINSERT merge source (old DEST). New oracle `ssebench-evexperm2`.
+`ssebench-evexperm2` loop: 99.77% compiled, paired B/A 0.300,
+Ir/guest 277.22 -> 51.07. `ssebench-evex6`: 99.96% compiled, B/A
+0.162, 260.81 -> 28.57. Capped 7-Zip 616.9 MIPS at 100% compiled.
+Aliasing destination/table encodings and the remaining non-FP groups
+(shift/ternlog/abs/sat/madd/gather/scatter/conflict/lzcnt/fpclass/
+range/narrowing) still hand back.
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*
