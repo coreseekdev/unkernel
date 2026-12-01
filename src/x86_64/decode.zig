@@ -1821,11 +1821,12 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 if (pp == 2 and !w) {
                     form = op;
                     evex2 = .bwnarrow;
-                    tuple_bytes = switch (op) {
+                    const bw_src: u16 = switch (op) {
                         0x20 => 2,
                         0x21 => 4,
                         else => 8,
                     };
+                    tuple_bytes = @intCast((@as(u16, 16) << @as(u4, @intCast(ll0))) / bw_src);
                     matched = true;
                 } else if (pp == 1 and !w) {
                     form = op - 0x20;
@@ -1918,11 +1919,12 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 if (pp == 2 and !w and (op == 0x10 or op == 0x11 or op == 0x12)) {
                     form = op;
                     evex2 = .bwnarrow;
-                    tuple_bytes = switch (op) {
+                    const bw_src: u16 = switch (op) {
                         0x10 => 2,
                         0x11 => 4,
                         else => 8,
                     };
+                    tuple_bytes = @intCast((@as(u16, 16) << @as(u4, @intCast(ll0))) / bw_src);
                     matched = true;
                     // fall through to the end of this arm
                 } else {
