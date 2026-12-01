@@ -1076,6 +1076,18 @@ VINSERT/EXTRACT, compress/expand and VPMOV*2M remain. Extended loop:
 266.41 -> 28.50 Ir/guest (9.35x), paired B/A 0.168 (5.95x). evex2
 97.9%; AVX2 99.63%; 7-Zip 4G 630.4 MIPS.
 
+### Stage 4aj: packed-float exactness and the JIT decision (2026-12-01)
+
+SSE/AVX packed FP now uses per-lane fpu.F32/F64 with RC, DAZ/FTZ,
+DE and sticky flags for add/sub/mul/div/sqrt/min/max, all CMPPS/PD
+predicates and DPPS/DPPD; ROUNDPS/PD were already exact, and EVEX
+was already exact. The JIT stopped translating packed FP: the inline
+wasm path cannot be exact, and the exact helper/spill route measures
+1.184x the interpreter on ssebench-f32 (paired B/A 1.122-1.218), so
+packed FP hands back. A mixed EVEX FP loop still benefits from
+compiled integer scaffolding (Callgrind 260.54 -> 41.17, paired B/A
+0.629). NaN payload/sign remains canonical (residual).
+
 ### Hardware-exact decoded-tier gaps (scope)
 
 - **CVTSS2SI/CVTSD2SI non-truncating rounding:** *done (Stage 4h).*

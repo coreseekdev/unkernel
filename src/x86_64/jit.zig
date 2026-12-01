@@ -1263,7 +1263,7 @@ pub fn supported(ins: *const Insn) bool {
         .sse => blk: {
             if (!simd_ok) break :blk false;
             break :blk switch (ins.sse) {
-                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw, .pshufb, .pminub, .pmaxub, .pminsw, .pmaxsw, .paddusb, .paddsw, .psubusb, .psubsw, .packsswb, .packuswb, .packssdw, .packusdw, .pmullw, .pmuludq, .pmaddwd, .addps, .subps, .mulps, .divps, .minps, .maxps, .sqrtps, .shufps => true,
+                .movups, .movupd, .movdqu, .movaps, .movapd, .movdqa, .pxor, .movss, .movsd, .paddb, .paddw, .paddd, .paddq, .psubb, .psubw, .psubd, .psubq, .pand, .por, .pcmpeqb, .pcmpeqw, .pcmpeqd, .pcmpgtb, .pcmpgtw, .pcmpgtd, .punpcklbw, .punpcklwd, .punpckldq, .punpcklqdq, .punpckhbw, .punpckhwd, .punpckhdq, .punpckhqdq, .pshufd, .pshuflw, .pshufhw, .pshufb, .pminub, .pmaxub, .pminsw, .pmaxsw, .paddusb, .paddsw, .psubusb, .psubsw, .packsswb, .packuswb, .packssdw, .packusdw, .pmullw, .pmuludq, .pmaddwd, .shufps => true,
                 .psllw, .pslld, .psllq, .psrlw, .psrld, .psrlq, .psraw, .psrad => true,
                 .phaddw,
                 .phaddd,
@@ -1473,10 +1473,6 @@ pub fn supported(ins: *const Insn) bool {
                 .vpsignb,
                 .vpsignw,
                 .vpsignd,
-                .vaddps,
-                .vsubps,
-                .vmulps,
-                .vdivps,
                 .vshufps,
                 => true,
                 .evex_int => evexJitOk(ins) and ins.form <= 9,
