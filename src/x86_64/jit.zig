@@ -1495,8 +1495,9 @@ pub fn supported(ins: *const Insn) bool {
             const sub: decode.Evex2 = @enumFromInt(ins.aux);
             break :blk switch (sub) {
                 .bcast => evexJitOk(ins) and
-                    (ins.form == 2 or ins.form == 3 or ins.form == 6 or ins.form == 7) and
-                    (ins.mem or ins.form >= 6 or ins.evex_rm < 16),
+                    (ins.form <= 3 or
+                        ((ins.form == 4 or ins.form == 5) and ins.evex_rm < 8) or
+                        (ins.form >= 6 and (ins.mem or ins.evex_rm < 16))),
                 .perm => evexJitOk(ins) and ins.form <= 21,
                 .permi2 => evexJitOk(ins) and ins.form <= 11,
                 .permw => evexJitOk(ins) and ins.form == 0,
@@ -4785,7 +4786,12 @@ fn emitEvexCmp(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
 
 fn emitEvexBcast(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
     const quarters = evexQuarters(ins);
-    const elem: u8 = if (ins.form == 3 or ins.form == 7) 8 else 4;
+    const elem: u8 = switch (ins.form) {
+        0, 8 => 1,
+        1, 9 => 2,
+        2, 5, 6 => 4,
+        else => 8,
+    };
     const per_q: u32 = 16 / elem;
     const mask = ins.evex_mask;
     const dst: u5 = @intCast(ins.evex_reg);
@@ -4794,7 +4800,14 @@ fn emitEvexBcast(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
         e.set(l_va);
         tlbRead(e, pc, elem);
         memLoad(e, elem);
-        if (elem == 4) e.op(W.i32_wrap);
+        if (elem != 8) e.op(W.i32_wrap);
+    } else if (ins.form == 4 or ins.form == 5) {
+        // VPBROADCASTMB2Q / VPBROADCASTMW2D: low 8/16 mask bits, zero
+        // extended, into every lane.
+        e.get(kLocal(@intCast(ins.evex_rm & 7)));
+        e.k64(if (ins.form == 4) 0xff else 0xffff);
+        e.op(W.i64_and);
+        if (elem != 8) e.op(W.i32_wrap);
     } else if (ins.form >= 6) {
         // EVEX 0F38 58/59: broadcast the low element of an XMM register
         // (registers 16..31 take the ABI's zmm16_lo word).
@@ -4805,15 +4818,22 @@ fn emitEvexBcast(e: *Emit, ins: *const Insn, pc: u64, next: u64) void {
             e.get(l_vtmp3);
         }
         e.op(0xfd);
-        e.uleb(if (elem == 8) 0x1d else 0x1b);
+        e.uleb(if (elem == 8) 0x1d else if (elem == 4) 0x1b else if (elem == 2) 0x19 else 0x16);
         e.uleb(0);
+        if (elem != 8) e.op(W.i64_ext_u);
+        if (elem != 8) e.op(W.i32_wrap);
     } else {
-        // EVEX 0F38 7C/7D: broadcast from a GPR.
+        // EVEX 0F38 7A/7B/7C/7D: broadcast from a GPR / memory.
         getReg(e, @intCast(ins.evex_rm), elem, true);
-        if (elem == 4) e.op(W.i32_wrap);
+        if (elem != 8) e.op(W.i32_wrap);
     }
     e.op(0xfd);
-    e.uleb(if (elem == 8) 0x12 else 0x11); // i64x2/i32x4.splat
+    e.uleb(switch (elem) {
+        1 => 0x0f, // i8x16.splat
+        2 => 0x10, // i16x8.splat
+        4 => 0x11, // i32x4.splat
+        else => 0x12, // i64x2.splat
+    });
     e.set(l_vtmp5);
     var q: u3 = 0;
     while (q < quarters) : (q += 1) {
@@ -9644,8 +9664,10 @@ fn emitModule(entry: anytype, u: usize, link: anytype, v: usize, mc: *ModuleCost
             if (esub == .bcast) {
                 if (er < 16) wbits |= @as(u16, 1) << @intCast(er);
                 if (!ins.mem) {
-                    if (ins.form == 2 or ins.form == 3) {
+                    if (ins.form <= 3) {
                         gprs |= @as(u16, 1) << ins.rm; // GPR broadcast source
+                    } else if (ins.form == 4 or ins.form == 5) {
+                        k_r |= @as(u8, 1) << @intCast(ins.evex_rm & 7);
                     } else if (em < 16) {
                         rbits |= @as(u16, 1) << @intCast(em);
                     }

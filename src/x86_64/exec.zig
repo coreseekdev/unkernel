@@ -2210,6 +2210,33 @@ fn vecShiftBytes(v: Vec, off: u32) Vec {
 
 /// Exact packed F32 lane: RC, DAZ, DE, FTZ, and sticky flags, matching
 /// the scalar path. `op`: 0 add, 1 sub, 2 mul, 3 div, 4 min, 5 max, 6 sqrt.
+/// x86 NaN propagation for packed arithmetic/sqrt: prefer SRC1's quieted
+/// NaN, then SRC2's, and use the negative "real indefinite" QNaN for
+/// invalid operations that have no NaN operand.
+fn f32NanPost(op: u8, ab: u32, bb: u32, res: u32) u32 {
+    if (op == 6) {
+        if (nanF32(bb)) return bb | 0x0040_0000;
+        if (nanF32(res)) return 0xffc0_0000;
+        return res;
+    }
+    if (nanF32(ab)) return ab | 0x0040_0000;
+    if (nanF32(bb)) return bb | 0x0040_0000;
+    if (nanF32(res)) return 0xffc0_0000;
+    return res;
+}
+
+fn f64NanPost(op: u8, ab: u64, bb: u64, res: u64) u64 {
+    if (op == 6) {
+        if (nanF64(bb)) return bb | 0x0008_0000_0000_0000;
+        if (nanF64(res)) return 0xfff8_0000_0000_0000;
+        return res;
+    }
+    if (nanF64(ab)) return ab | 0x0008_0000_0000_0000;
+    if (nanF64(bb)) return bb | 0x0008_0000_0000_0000;
+    if (nanF64(res)) return 0xfff8_0000_0000_0000;
+    return res;
+}
+
 fn fp32LaneExact(r: *Regs, op: u8, ab: u32, bb: u32) u32 {
     const daz = r.mxcsr & 0x40 != 0;
     const a0 = dazF32(ab, r);
@@ -2242,7 +2269,7 @@ fn fp32LaneExact(r: *Regs, op: u8, ab: u32, bb: u32) u32 {
         out &= 0x8000_0000;
         r.mxcsr |= 0x30;
     }
-    return out;
+    return f32NanPost(op, ab, bb, out);
 }
 
 fn fp64LaneExact(r: *Regs, op: u8, ab: u64, bb: u64) u64 {
@@ -2277,7 +2304,7 @@ fn fp64LaneExact(r: *Regs, op: u8, ab: u64, bb: u64) u64 {
         out &= 0x8000_0000_0000_0000;
         r.mxcsr |= 0x30;
     }
-    return out;
+    return f64NanPost(op, ab, bb, out);
 }
 
 fn cmp32LaneExact(r: *Regs, pred: u8, ab: u32, bb: u32) bool {
@@ -3524,7 +3551,7 @@ fn evexFpLane(s: St, form: u8, ab: u64, bb: u64, rm: u32, sae: bool, fl: *u32) u
             out &= 0x8000_0000;
             if (!sae) r.mxcsr |= 0x30;
         }
-        return out;
+        return f32NanPost(op, a, b, out);
     }
     const a = ab;
     const b = bb;
@@ -3555,7 +3582,7 @@ fn evexFpLane(s: St, form: u8, ab: u64, bb: u64, rm: u32, sae: bool, fl: *u32) u
         out &= 0x8000_0000_0000_0000;
         if (!sae) r.mxcsr |= 0x30;
     }
-    return out;
+    return f64NanPost(op, a, b, out);
 }
 
 fn evexFpExec(s: St, ins: *const Insn) Error!Exit {
@@ -4258,6 +4285,7 @@ fn evex2Sqrt(s: St, ins: *const Insn) Error!Exit {
                 res &= 0x8000_0000;
                 if (!sae) s.r.mxcsr |= 0x30;
             }
+            res = f32NanPost(6, 0, a, @truncate(res));
         } else {
             if (!sae and !(s.r.mxcsr & 0x40 != 0) and denormF64(raw) and !nanF64(raw))
                 s.r.mxcsr |= 0x02;
@@ -4268,6 +4296,7 @@ fn evex2Sqrt(s: St, ins: *const Insn) Error!Exit {
                 res &= 0x8000_0000_0000_0000;
                 if (!sae) s.r.mxcsr |= 0x30;
             }
+            res = f64NanPost(6, 0, raw, res);
         }
         lanePut(&out, i, elem, res);
     }
@@ -4717,15 +4746,25 @@ fn evex2Compress(s: St, ins: *const Insn) Error!Exit {
 fn evex2Bcast(s: St, ins: *const Insn) Error!Exit {
     const form = ins.form;
     if (form >= 6) {
-        // VPBROADCASTD/Q from xmm/m32 or xmm/m64.
-        const elem: u8 = if (form == 7) 8 else 4;
+        // VPBROADCASTB/W/D/Q from xmm/m8/m16/m32/m64.
+        const elem: u8 = switch (form) {
+            6 => 4,
+            7 => 8,
+            8 => 1,
+            else => 2,
+        };
         const n = evexLanes(ins, elem);
         const q: u64 = if (ins.mem)
             try common.readMem(s, eaOf(s, ins), elem, ins.pfx.seg)
         else blk: {
             const rr = ins.evex_rm;
             const lo = if (rr < 16) s.r.xmm[rr][0] else s.r.zmm16_lo[rr - 16][0];
-            break :blk if (elem == 8) lo else (lo & 0xffff_ffff);
+            break :blk switch (elem) {
+                1 => lo & 0xff,
+                2 => lo & 0xffff,
+                4 => lo & 0xffff_ffff,
+                else => lo,
+            };
         };
         const dst: u5 = @intCast(ins.evex_reg);
         const old = zmmGet(s.r, dst);

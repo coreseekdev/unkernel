@@ -2124,6 +2124,16 @@ fn evexOp(d: *Dec) common.DecodeError!void {
                 tuple_bytes = if (w) 8 else 4;
                 matched = true;
             },
+            // VPBROADCASTB/W from xmm/m8/m16 (the GPR-source forms 7A/7B
+            // are handled above).
+            0x78, 0x79 => {
+                if (pp != 1 or w) return common.invalid(d.s, d.raw);
+                if (ins.evex_v != 0) return common.invalid(d.s, d.raw);
+                form = if (op == 0x79) 9 else 8;
+                evex2 = .bcast;
+                tuple_bytes = if (op == 0x79) 2 else 1;
+                matched = true;
+            },
             else => {},
         }
     } else if (map == 3) {

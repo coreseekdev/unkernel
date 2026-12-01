@@ -211,15 +211,6 @@ int main(){
   memset(oc,0,sizeof(oc)); memset(ob,0,sizeof(ob)); memset(op,0,sizeof(op));
   memset(os,0,sizeof(os)); memset(om,0,sizeof(om)); memset(osm,0,sizeof(osm));
   cmp3(oc,in); blend3(ob,in); pmov3(op,in); shift3(os,in); misc3(om,in); small3(osm,in);
-  /* Normalize packed-softfloat NaN sign/payload (documented deviation). */
-  for(int i=0;i<1408/4;i++){
-    uint32_t w=((uint32_t*)om)[i];
-    if((w&0x7f800000u)==0x7f800000u && (w&0x007fffffu)!=0) ((uint32_t*)om)[i]=0x7fc00000u;
-  }
-  for(int i=0;i<384/4;i++){
-    uint32_t w=((uint32_t*)osm)[i];
-    if((w&0x7f800000u)==0x7f800000u && (w&0x007fffffu)!=0) ((uint32_t*)osm)[i]=0x7fc00000u;
-  }
   uint64_t g[5]={0x9e3779b97f4a7c15ULL,0x9e3779b97f4a7c15ULL,0x9e3779b97f4a7c15ULL,0x9e3779b97f4a7c15ULL,0x9e3779b97f4a7c15ULL};
   for(int i=0;i<256;i++){g[0]=mix(g[0]^oc[i]);h=mix(h^oc[i]);}
   for(int i=0;i<512;i++){g[1]=mix(g[1]^ob[i]);h=mix(h^ob[i]);}
