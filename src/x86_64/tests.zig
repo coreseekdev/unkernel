@@ -5366,3 +5366,23 @@ test "x86_64: AVX-512 BW 128/256 forms" {
         _ = m.regs.k[1];
     }
 }
+
+test "x86_64: x87 fdivp exact division by one" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 1);
+    // [0x20000] = 1/3 (f80), [0x20010] = 1.0
+    const third = [_]u8{ 0xab, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xfd, 0x3f };
+    const one = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f };
+    @memcpy(m.at(0x20000)[0..10], &third);
+    @memcpy(m.at(0x20010)[0..10], &one);
+    m.code(0x1000, &([_]u8{
+        0x48, 0xc7, 0xc0, 0x00, 0x00, 0x02, 0x00, // mov rax,0x20000
+        0xdb, 0x68, 0x10, // fldt 16(%rax)   -> st0 = 1.0
+        0xdb, 0x28, // fldt (%rax)       -> st0 = 1/3, st1 = 1.0
+        0xde, 0xf1, // fdivp %st,%st(1)  -> st0 = (1/3)/1.0
+        0xdb, 0x78, 0x20, // fstpt 32(%rax)
+    } ++ syscall));
+    try t.expectEqual(EV_SYSCALL, m.run(100));
+    try t.expectEqualSlices(u8, &third, m.at(0x20020)[0..10]);
+}

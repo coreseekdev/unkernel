@@ -692,14 +692,17 @@ the abridged tag word; the harness starts with FNINIT state
 `test/x86-64-ssebench-x87.c` is a native-oracle fixture for arithmetic,
 conversions in all rounding modes, comparisons, stack/tag/overflow/
 underflow, env/BCD, FXTRACT/FPREM/FPREM1/FSCALE/FRNDINT/FSQRT and
-integer loads; native == interpreter == JIT. `tests.zig` adds a
-decode/execute regression covering one encoding per x87 family.
+integer loads, and `test/x86-64-ssebench-x87arith.c` exercises the
+add/sub/mul/div matrix in all four FCW.RC modes; native == interpreter ==
+JIT. `tests.zig` adds a decode/execute regression covering one encoding
+per x87 family and an exact-division case (the 1-ulp `1/(1/3)` result).
 
-**CPUID:** FPU stays **clear**. The remaining gaps are bit-exact
-transcendental finite-argument results, FCW.RC for arithmetic (results
-are round-to-nearest-even), f80 denormal arithmetic results (flushed to
-zero by the vendored soft-float), best-effort FIP/FDP and the 14-byte
-env format. These are documented in `.agents/x86_64-isa.md`.
+**CPUID:** FPU stays **clear**. The arithmetic core (add/sub/mul/div and
+the integer/reverse/pop forms) now matches the hardware oracle bit for
+bit in every FCW.RC mode, including f80 denormal results. The remaining
+gaps are bit-exact transcendental finite-argument results, best-effort
+FIP/FDP and the 14-byte env format. These are documented in
+`.agents/x86_64-isa.md`.
 
 ### Stage 4p: SSE3/SSSE3/SSE4.1/SSE4.2 completeness (2026-11-30)
 
